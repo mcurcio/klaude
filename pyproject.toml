@@ -1,0 +1,58 @@
+[project]
+name = "klaude-api"
+# The released version lives in the git tag semantic-release makes (.releaserc.json), never in this file. The
+# package is not published: the API image copies src/klaude_api into its site-packages.
+version = "0.0.0"
+description = "klaude's control API: setup status, metrics and an optional sign-in page beside Claude Code on Kubernetes"
+license = "MIT"
+requires-python = ">=3.13"
+# Standard library only at run time (tests/api/test_stdlib_only.py holds it).
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "mypy>=1.18",
+    "pytest>=8.4",
+    "pytest-timeout>=2.4",
+    "pytest-xdist>=3.8",
+    "pyyaml>=6.0",
+    "ruff>=0.13",
+    "types-pyyaml>=6.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.8.18,<0.10"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "S", "PT", "PL", "C4", "PIE", "RET", "TID", "TC"]
+ignore = [
+    "PLR2004", # magic values in comparisons: tests compare against literals
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S603", "S607"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.mypy]
+strict = true
+python_version = "3.13"
+files = ["src", "tests"]
+mypy_path = "src"
+warn_unreachable = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# importlib mode: test directories need no __init__.py and same-named test files never collide.
+addopts = ["--import-mode=importlib", "--strict-markers"]
+timeout = 300
+markers = [
+    "docker: needs a Docker daemon (builds or runs klaude's images)",
+    "network: reaches Claude Code's release site on the internet",
+]

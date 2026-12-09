@@ -1,0 +1,145 @@
+# Default values for klaude. Every key is optional; `helm install` works with none set.
+# values.schema.json validates every key (unknown keys are refused).
+
+# Override the chart name in resource names, or the whole resource name prefix.
+nameOverride: ""
+fullnameOverride: ""
+
+# Claude Code itself. No klaude image contains it: the pod's first init container downloads this version for
+# the node's architecture from downloadBaseUrl, checks its SHA-256 and places it on a volume both containers
+# mount read-only. The defaults are the version this klaude release was tested with. To run another version,
+# set version and both checksums (from <downloadBaseUrl>/<version>/manifest.json, platforms linux-x64 and
+# linux-arm64); only the running node's checksum is required.
+claudeCode:
+  version: "2.1.332"
+  sha256:
+    amd64: a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026
+    arm64: 50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0
+  downloadBaseUrl: https://downloads.claude.ai/claude-code-releases
+
+# The Claude Code server container (`claude remote-control`).
+server:
+  image:
+    repository: ghcr.io/mcurcio/klaude-server
+    # Defaults to the chart's appVersion.
+    tag: ""
+    # When set (sha256:...), the image is pulled by digest.
+    digest: ""
+    pullPolicy: IfNotPresent
+  # The name Remote Control sessions carry (each spawned session is named <prefix>-...). Default: the release's
+  # full name.
+  sessionNamePrefix: ""
+  # When set, the pod's hostname (the machine name Remote Control shows) is <prefix>-<version>, the Claude Code
+  # version's dots as dashes, e.g. "claude-2-1-332". Default: the pod name.
+  hostnamePrefix: ""
+  # The sessions' working directory, relative to the home volume; created and trusted at start.
+  workspaceDir: workspace
+  # Extra environment for the server (Kubernetes EnvVar objects), e.g. keys an MCP server's headers reference.
+  # The schema refuses CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and
+  # DISABLE_GROWTHBOOK: each one disables Remote Control.
+  extraEnv: []
+  # The size cap of the server's /tmp (an emptyDir on the node's disk).
+  tmpSize: 8Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+      ephemeral-storage: 4Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+      ephemeral-storage: 10Gi
+
+# Git for the sessions.
+git:
+  # The commit identity (git's GIT_AUTHOR_* and GIT_COMMITTER_* variables); unset when empty.
+  authorName: ""
+  authorEmail: ""
+  # A Secret key holding a GitHub token, given to the server as GH_TOKEN and GITHUB_TOKEN, with a git credential
+  # helper for https://github.com that reads it from the environment. Unset when name is empty.
+  tokenSecret:
+    name: ""
+    key: token
+
+# MCP servers registered at user scope on every start, by name. Header values may hold ${VAR} references, which
+# Claude Code expands from the server's environment (see server.extraEnv) when it connects, so a key never lands
+# on the home volume. Example:
+#   mcpServers:
+#     tools:
+#       url: https://mcp.example.com/mcp
+#       headers:
+#         Authorization: Bearer ${TOOLS_API_KEY}
+mcpServers: {}
+
+# The control API sidecar: setup status, health, and the optional sign-in page.
+api:
+  image:
+    repository: ghcr.io/mcurcio/klaude-api
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  # Health, status and (when enabled) the sign-in routes. The Service sends service.port here.
+  port: 8080
+  signIn:
+    # The routes that start a sign-in. Whoever opens the link they return approves it with their own claude.ai
+    # account and then controls this server, so enable them only behind your own authentication (an
+    # authenticating proxy in front of the Service, and networkPolicy.apiFrom admitting only that proxy).
+    # While disabled, sign in once with: kubectl exec -it <pod> -c server -- claude auth login
+    enabled: false
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      # A sign-in runs the Claude Code CLI inside this container.
+      memory: 1Gi
+
+# The install step (the init container that downloads Claude Code).
+install:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+# The API's Prometheus metrics, on their own port: klaude_setup_ready{next_step} and klaude_setup_check_success.
+metrics:
+  port: 9090
+  # A Prometheus Operator PodMonitor (needs its CRD).
+  podMonitor:
+    enabled: false
+    # The scrape interval; empty uses Prometheus' own.
+    interval: ""
+    labels: {}
+
+service:
+  type: ClusterIP
+  port: 80
+
+# The server's home (Claude Code's login and settings, and the workspace).
+persistence:
+  # Mount this existing PVC instead; the chart then creates none.
+  existingClaim: ""
+  # Otherwise the chart creates a PVC of this size, kept when the release is uninstalled.
+  size: 20Gi
+  # Empty uses the cluster's default StorageClass.
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+
+# A NetworkPolicy for the pod's ingress (egress is not restricted: the server reaches Anthropic, git hosts and
+# its MCP servers). With both lists empty, nothing reaches the pod.
+networkPolicy:
+  enabled: true
+  # Peers (NetworkPolicyPeer objects) admitted to the API port, e.g. your authenticating proxy.
+  apiFrom: []
+  # Peers admitted to the metrics port, e.g. your Prometheus.
+  metricsFrom: []
+
+# Annotations on the Deployment, e.g. a reloader's, so a rotated Secret rolls the pod.
+deploymentAnnotations: {}
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+imagePullSecrets: []

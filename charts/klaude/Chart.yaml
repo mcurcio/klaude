@@ -1,0 +1,16 @@
+apiVersion: v2
+name: klaude
+description: Claude Code on Kubernetes - a Remote Control server with a control API sidecar
+type: application
+# Placeholders, never edited by hand: the release job packages the chart with the release tag's version as both
+# (`helm package --version V --app-version V`), and both image tags default to the appVersion.
+version: 0.0.0
+appVersion: 0.0.0
+# The API runs as a native sidecar (an init container with restartPolicy: Always).
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/mcurcio/klaude
+sources:
+  - https://github.com/mcurcio/klaude
+keywords:
+  - claude-code
+  - remote-control

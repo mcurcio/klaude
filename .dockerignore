@@ -1,0 +1,6 @@
+# The images are built from their inputs only: everything is excluded, then the build's inputs let back in.
+*
+!images/server/
+!src/klaude_api/
+**/__pycache__/
+**/*.py[cod]

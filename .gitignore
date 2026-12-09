@@ -1,0 +1,23 @@
+# Agent and editor working state stays local.
+.claude/
+.vscode/
+.idea/
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.cache/
+
+# Node (release tooling)
+node_modules/
+
+# Helm (a packaged chart; the release packages it in CI)
+*.tgz
