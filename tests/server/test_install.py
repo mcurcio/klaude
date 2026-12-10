@@ -399,8 +399,8 @@ def test_the_real_claude_asks_to_enable_remote_control_only_without_remote_dialo
 def test_the_real_claude_is_started_by_the_sign_in_alone(server_image: str, chart_default_claude: Path) -> None:
     """The entrypoint over the real CLI, from a home holding only a made-up sign-in, with no network: the real
     `claude mcp` runs before anything is trusted, and `claude remote-control` starts and keeps the declared answers in
-    the file it rewrites. It ends at the CLI's account check, which comes before both of its prompts and needs a real sign-in, so this
-    does not show the prompts being skipped."""
+    the file it rewrites. It ends at the CLI's account check, which comes before both of its prompts
+    and needs a real sign-in, so this does not show the prompts being skipped."""
     login = {
         "accessToken": "made-up",
         "refreshToken": "made-up",
