@@ -357,10 +357,19 @@ jobs:
         run: |
           for name in server api; do
             if [ "$name" = server ]; then ref=$SERVER; else ref=$API; fi
-            if manifest=$(docker buildx imagetools inspect "$ref:$VERSION" --format '{{json .Manifest}}' 2> /dev/null); then
+            if manifest=$(docker buildx imagetools inspect "$ref:$VERSION" --format '{{json .Manifest}}' 2> "$RUNNER_TEMP/inspect.err"); then
               digest=$(printf '%s' "$manifest" | jq -r .digest)
               echo "$ref:$VERSION already exists at $digest: not pushed again."
               echo "${name}_digest=$digest" >> "$GITHUB_OUTPUT"
+            else
+              # Only a missing tag means "push it": any other error (a timeout, a refusal) would move the tag.
+              case "$(cat "$RUNNER_TEMP/inspect.err")" in
+                *": not found"*) ;;
+                *)
+                  cat "$RUNNER_TEMP/inspect.err" >&2
+                  echo "::error::Could not tell whether $ref:$VERSION exists; re-run this job."
+                  exit 1 ;;
+              esac
             fi
           done
       # The images' OCI labels are the Dockerfile's (per target); the build arg VERSION stamps the version label.
@@ -453,13 +462,20 @@ jobs:
             *) echo "::error::publish-images gave no image digests"; exit 1 ;;
           esac
           printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io --username "$ACTOR" --password-stdin
-          # helm pull writes into an existing directory only: without one it fails after the download and this
-          # would push the version a second time.
+          # helm pull writes into an existing directory only. Only a missing version means "push it": any other
+          # error (a timeout, a refusal, a missing destination) would push the version a second time and move its tag.
           if out=$(helm pull "oci://ghcr.io/$owner/charts/klaude" --version "$VERSION" --destination "$(mktemp -d)" 2>&1)
           then
             printf '%s\n' "$out"
             echo "Chart $VERSION already exists: not pushed again."
           else
+            case "$out" in
+              *": not found"*) ;;
+              *)
+                printf '%s\n' "$out" >&2
+                echo "::error::Could not tell whether chart $VERSION exists; re-run this job."
+                exit 1 ;;
+            esac
             sh .github/scripts/pin-chart-images.sh charts/klaude/values.yaml \
               "ghcr.io/$owner/klaude-server" "$SERVER_DIGEST" "ghcr.io/$owner/klaude-api" "$API_DIGEST"
             helm package charts/klaude --version "$VERSION" --app-version "$VERSION" --destination "$RUNNER_TEMP/chart"
@@ -521,11 +537,13 @@ jobs:
           export DOCKER_CONFIG="$anonymous/docker" HELM_REGISTRY_CONFIG="$anonymous/registry.json"
           mkdir "$DOCKER_CONFIG" "$anonymous/chart"
           failed=0
-          refused=0
-          # pull <artifact> <command...>: runs the pull, and on failure names the artifact and the tool's error.
+          refused=
+          # pull <package> <artifact> <command...>: runs the pull, and on failure names the artifact and the tool's
+          # error. Only the registry's own refusal (an HTTP 401 or 403, or its denied/unauthorized error codes) counts
+          # as a refusal; a local error such as a file's "permission denied" does not.
           pull() {
-            local artifact=$1 out
-            shift
+            local package=$1 artifact=$2 out
+            shift 2
             if out=$("$@" 2>&1); then
               printf '%s\n' "$out"
               return
@@ -533,18 +551,19 @@ jobs:
             printf '%s\n' "$out" >&2
             failed=1
             case "$out" in
-              *" 401"*|*" 403"*|*nauthorized*|*denied*|*orbidden*)
-                refused=1
+              *"status code 401"*|*"status code 403"*|*"401 Unauthorized"*|*"403 Forbidden"*|*"denied: "*|*"unauthorized: "*)
+                refused="${refused:+$refused, }$package"
                 echo "::error::$artifact: the registry refused an anonymous pull: $(printf '%s' "$out" | tail -n 1)" ;;
               *) echo "::error::$artifact could not be pulled: $(printf '%s' "$out" | tail -n 1)" ;;
             esac
           }
-          pull "Chart oci://ghcr.io/$owner/charts/klaude:$VERSION" \
+          pull charts/klaude "Chart oci://ghcr.io/$owner/charts/klaude:$VERSION" \
             helm pull "oci://ghcr.io/$owner/charts/klaude" --version "$VERSION" --destination "$anonymous/chart"
-          for image in "ghcr.io/$owner/klaude-server:$VERSION" "ghcr.io/$owner/klaude-api:$VERSION"; do
-            pull "Image $image" docker buildx imagetools inspect "$image"
+          for package in klaude-server klaude-api; do
+            pull "$package" "Image ghcr.io/$owner/$package:$VERSION" \
+              docker buildx imagetools inspect "ghcr.io/$owner/$package:$VERSION"
           done
-          if [ "$refused" != 0 ]; then
-            echo "::error::Make the klaude-server, klaude-api and charts/klaude packages public, then re-run this job."
+          if [ -n "$refused" ]; then
+            echo "::error::Make these packages public, then re-run this job: $refused."
           fi
           exit "$failed"
