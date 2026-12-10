@@ -98,8 +98,12 @@ code, its git token, its MCP servers). Approve only a link you started yourself.
 
 ### Taking control back
 
-If the wrong account signed in, or you no longer want this server controlled from the Claude apps, sign it out and
-restart it:
+If the wrong account signed in, or you no longer want this server controlled from the Claude apps:
+
+**First, if the sign-in page is enabled, close it** (`api.signIn.enabled: false`, then `helm upgrade`). Otherwise
+whoever could reach it before can sign in again as soon as the server is signed out.
+
+Then sign the server out and restart it:
 
 ```bash
 kubectl exec deploy/klaude -n klaude -c server -- claude auth logout
@@ -109,8 +113,7 @@ kubectl rollout restart deploy/klaude -n klaude
 `claude auth logout` removes the stored login and asks Anthropic to revoke it; when Anthropic does not confirm that,
 it says so and names the page where you can revoke it yourself. Do not skip the restart: whether a Remote Control
 server that is already running stops when its login is removed has not been verified. The new pod waits signed out,
-and runs no Remote Control until someone signs in again. If the sign-in page is enabled, close it first, or whoever
-could reach it before can sign in again.
+and runs no Remote Control until someone signs in again.
 
 To stop everything at once, scale to zero. This keeps the login on the config volume, so the server comes back under
 the same account when you scale up again (or run `helm upgrade`, which sets one replica):

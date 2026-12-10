@@ -2,7 +2,8 @@
 klaude {{ .Chart.AppVersion }} is installed as {{ $fullname }} in namespace {{ .Release.Namespace }}.
 
 The pod is Ready once the control API serves, signed in or not. Signing in is the only setup step: Claude
-Code's Remote Control server then starts by itself and shows up in the Claude apps.
+Code's Remote Control server then starts by itself and should show up in the Claude apps. If it does not, the
+server container's log says why.
 {{- if .Values.api.signIn.enabled }}
 
 Sign in through the API's sign-in page:
