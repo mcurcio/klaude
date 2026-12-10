@@ -1,10 +1,20 @@
 // klaude's sign-in page. It follows the sign-in by waiting on the API
 // (GET ...?after=<state> returns when the state changes), never on a timer.
-// Every server string is set with textContent; the link's href comes only
-// from the API's `url`.
+// Every server string is set with textContent. The only address it opens is
+// the API's `url`, which the API has checked against Anthropic's sign-in hosts.
 "use strict";
 
-const SECTIONS = ["checking", "ready", "starting", "awaiting", "submitting", "ended", "problem"];
+const SECTIONS = [
+  "checking",
+  "ready",
+  "ended",
+  "grant", // what approving grants: shown with every way to open Claude's page
+  "signed-out",
+  "starting",
+  "awaiting",
+  "submitting",
+  "problem",
+];
 const ACTIVE = new Set(["starting", "awaiting_code", "submitting"]);
 const REASONS = {
   spawn_error: "The Claude Code CLI could not be started.",
@@ -18,15 +28,43 @@ const REASONS = {
 // Bumped by every new flow, so an older wait loop stops rendering.
 let generation = 0;
 let attemptId = null;
+// The tab a click on "Sign in" opened, until it is sent to the link; null when there is none (or it was blocked).
+let claudeTab = null;
 
 function $(id) {
   return document.getElementById(id);
 }
 
-function show(name) {
+function show(...names) {
   for (const section of SECTIONS) {
-    $(section).hidden = section !== name;
+    $(section).hidden = !names.includes(section);
   }
+  if (!names.includes("starting") && !names.includes("awaiting")) {
+    closeTab(); // no link is coming for it
+  }
+}
+
+// Called in the click itself: a tab opened later, when the link has arrived, would be blocked as a popup.
+function openTab() {
+  claudeTab = window.open("", "_blank");
+  if (claudeTab !== null) {
+    claudeTab.opener = null; // Claude's page gets no handle on this one
+    claudeTab.document.title = "Opening Claude…";
+  }
+}
+
+function sendTab(url) {
+  if (claudeTab !== null && !claudeTab.closed) {
+    claudeTab.location.replace(url);
+  }
+  claudeTab = null;
+}
+
+function closeTab() {
+  if (claudeTab !== null) {
+    claudeTab.close();
+  }
+  claudeTab = null;
 }
 
 function problem(text) {
@@ -56,23 +94,32 @@ function failed(error) {
 }
 
 async function load() {
-  generation += 1;
+  const mine = ++generation;
   show("checking");
   const result = await api("GET", "/api/v1/status");
   if (result.status !== 200 || result.data === null) {
     problem("The setup check failed. See the control API's logs.");
     return;
   }
-  const setup = result.data.setup;
+  const { setup, login } = result.data;
   if (setup.ready) {
     show("ready");
+  } else if (ACTIVE.has(login.state)) {
+    // A reload, or a phone that dropped the page while Claude's was in front: take the code for the same sign-in.
+    const running = await api("GET", `/api/v1/login/${encodeURIComponent(login.attempt)}`);
+    if (running.status !== 200 || running.data === null) {
+      problem("The sign-in was lost. Reload the page to start again.");
+      return;
+    }
+    await follow(running.data, mine);
   } else {
-    // Signing in is the only step.
-    await startLogin();
+    show("grant", "signed-out");
   }
 }
 
-async function startLogin() {
+// The click on "Sign in".
+async function signIn() {
+  openTab();
   const mine = ++generation;
   show("starting");
   const result = await api("POST", "/api/v1/login");
@@ -123,8 +170,9 @@ function render(view) {
         $("login-link").href = view.url;
         $("code").value = "";
         $("code-error").hidden = true;
-        show("awaiting");
+        show("grant", "awaiting");
         $("code").focus();
+        sendTab(view.url);
       }
       $("expires").textContent = view.expires_in_s === null ? "" : `The link expires in about ${Math.ceil(view.expires_in_s / 60)} min.`;
       break;
@@ -151,11 +199,14 @@ function ended(reason, detail, exitStatus) {
   const pre = $("ended-detail");
   pre.textContent = detail || "";
   pre.hidden = !detail;
-  show("ended");
+  show("ended", "grant", "signed-out");
 }
 
 async function submitCode(event) {
   event.preventDefault();
+  if ($("code-submit").disabled) {
+    return; // already being submitted: a paste submits without the button
+  }
   const code = $("code").value.trim();
   $("code-submit").disabled = true;
   try {
@@ -163,6 +214,7 @@ async function submitCode(event) {
     if (result.status === 400 && result.data && result.data.error === "invalid_code") {
       $("code-error").textContent = "That is not a whole code. Paste all of it, including the part after #.";
       $("code-error").hidden = false;
+      $("code").select(); // the next paste replaces it
       return;
     }
     if (result.status !== 202 || result.data === null) {
@@ -180,8 +232,13 @@ document.addEventListener("DOMContentLoaded", () => {
   $("code-form").addEventListener("submit", (event) => {
     submitCode(event).catch(failed);
   });
-  $("retry").addEventListener("click", () => {
-    startLogin().catch(failed);
+  $("code").addEventListener("input", (event) => {
+    if (event.inputType === "insertFromPaste") {
+      $("code-form").requestSubmit();
+    }
+  });
+  $("sign-in").addEventListener("click", () => {
+    signIn().catch(failed);
   });
   $("reload").addEventListener("click", () => {
     window.location.reload();

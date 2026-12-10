@@ -1,7 +1,7 @@
 """Pure text functions over the Claude Code CLI's output.
 
 Strips terminal escapes, finds the sign-in link and keeps a bounded tail for
-error details. The link is the one thing the page shows from the CLI that a
+error details, without any email address. The link is the one thing the page shows from the CLI that a
 session could forge (it can write the CLI's settings), so only a URL on the
 pinned binary's own sign-in hosts is ever returned.
 """
@@ -36,6 +36,12 @@ _CONTROL: Final = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 # An https URL ends at whitespace, a quote, '<' or '>', and only a URL followed by one
 # of them counts: at the end of the output so far, the CLI may not have written all of it.
 _HTTPS_URL: Final = re.compile(r"https://[^\s\"'<>\x1b\x07]+(?=[\s\"'<>])")
+
+
+# A word of the output, and an email address in one, plain or percent-encoded (a link's login_hint).
+_WORD: Final = re.compile(r"[^\s\"<>]+")
+_ADDRESS: Final = re.compile(r".(?:@|%40).")
+_REDACTED: Final = "[redacted]"
 
 
 def strip_ansi(text: str) -> str:
@@ -76,5 +82,7 @@ def find_login_url(raw: str) -> str | None:
 
 
 def screen_tail(raw: str) -> str:
-    """strip_ansi(raw)[-SCREEN_TAIL_CHARS:]"""
-    return strip_ansi(raw)[-SCREEN_TAIL_CHARS:]
+    """The last SCREEN_TAIL_CHARS of strip_ansi(raw), with every word that holds an email address (so a sign-in
+    link that carries one) replaced. Redacted before it is cut, so no part of an address survives the cut."""
+    text = _WORD.sub(lambda m: _REDACTED if _ADDRESS.search(m.group()) else m.group(), strip_ansi(raw))
+    return text[-SCREEN_TAIL_CHARS:]

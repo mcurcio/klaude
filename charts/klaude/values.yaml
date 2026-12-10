@@ -101,6 +101,15 @@ api:
     # authenticating proxy in front of the Service, and networkPolicy.apiFrom admitting only that proxy).
     # While disabled, sign in once with: kubectl exec -it <pod> -c server -- claude auth login
     enabled: false
+    # The address Claude's login page is pre-filled with, e.g. someone@example.com. It does not restrict who can sign
+    # in, and Claude Code cannot send the email itself: Claude's own page does, when it signs you in by email.
+    # Used by the sign-in page and its API only. No page text, log, metric or status shows it, only the sign-in link.
+    email: ""
+    # The same address from a Secret key, to keep it out of your values. Unset when name is empty; set this or
+    # email, not both.
+    emailSecret:
+      name: ""
+      key: email
   resources:
     requests:
       cpu: 50m

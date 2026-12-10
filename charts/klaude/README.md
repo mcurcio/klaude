@@ -92,10 +92,15 @@ Control?" and workspace-trust questions for you, so there is no second confirmat
 approves the link can, from the Claude apps, run Claude Code on this server with everything it can reach (its code,
 its git token, its MCP servers' keys).
 
-**Warning.** With `api.signIn.enabled: true` the API starts a sign-in on request and returns its link.
+**Warning.** With `api.signIn.enabled: true` the API serves a sign-in page, starts a sign-in on request and returns its link.
 Whoever approves that link, with their own claude.ai account, then controls this server. Enable
 the routes only behind your own authentication: an authenticating proxy in front of the Service, with `networkPolicy.apiFrom` admitting only
 that proxy (and its public host name in `api.allowedHosts` when it passes that on as `Host`; so too a ClusterIP, LoadBalancer IP, Ingress or Gateway name that clients use). A NetworkPolicy is only enforced when the cluster's network plugin supports NetworkPolicy.
+
+On that page, "Sign in" opens Claude's page in a new tab; approve there and paste the code it shows back. Set
+`api.signIn.email` (or `api.signIn.emailSecret`) to find your address already filled in on Claude's page. It is a
+convenience, not a restriction: any claude.ai account can still approve. Claude's own page sends any sign-in
+email, never klaude or Claude Code, and the code always has to be pasted.
 
 ## Values
 
@@ -129,7 +134,10 @@ that proxy (and its public host name in `api.allowedHosts` when it passes that o
 | `api.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
 | `api.port` | integer | `8080` | Health, status and (when enabled) the sign-in routes; the Service sends `service.port` here. |
 | `api.allowedHosts` | list of string | `[]` | Every other `Host` the API answers: DNS names (lower case) or IP addresses, no port (any port is accepted). List every name or address a client uses in its URL to reach the API: the Service's ClusterIP, a LoadBalancer Service's IP or host name, and the host name of an Ingress, a Gateway (HTTPRoute) or your authenticating proxy that passes it on as `Host`. The API always answers `localhost`, loopback addresses, the pod's own IPs and the Service's names `<service>`, `<service>.<namespace>.svc` and `<service>.<namespace>.svc.<clusterDomain>` (never `<service>.<namespace>`, which with a namespace such as `ai` or `dev` is a registrable internet name); any other `Host` gets 421 `bad_host`, a DNS-rebinding defence ([docs/api.md](../../docs/api.md#the-host-header)). |
-| `api.signIn.enabled` | boolean | `false` | The routes that start a sign-in. See the warning above. |
+| `api.signIn.enabled` | boolean | `false` | The sign-in page and the routes that start a sign-in. See the warning above. |
+| `api.signIn.email` | string | `""` | The address Claude's login page is pre-filled with (`claude auth login --email`). It does not restrict who can sign in, and Claude Code cannot send the email itself. One address, not starting with `-`. Used only while `api.signIn.enabled`. |
+| `api.signIn.emailSecret.name` | string | `""` | A Secret holding that address, instead of `api.signIn.email` (setting both is refused). Its value must be the address alone, without a line break. Unset when empty. |
+| `api.signIn.emailSecret.key` | string | `email` | The key in that Secret. |
 | `api.resources` | ResourceRequirements | requests 50m CPU, 128Mi memory; limit 1Gi memory | The API container's resources (a sign-in runs Claude Code inside it). |
 | `install.resources` | ResourceRequirements | requests 50m CPU, 64Mi memory; limit 256Mi memory | The install step's resources. |
 | `metrics.port` | integer | `9090` | The API's Prometheus metrics, on their own port: `klaude_setup_ready{next_step}` and `klaude_setup_check_success`. |

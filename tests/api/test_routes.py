@@ -196,7 +196,6 @@ def test_a_sign_in_end_to_end(server: Server) -> None:
     assert view["login"] == {
         "attempt": None,
         "state": "idle",
-        "url": None,
         "reason": None,
         "exit_status": None,
         "detail": None,
@@ -219,6 +218,15 @@ def test_a_sign_in_end_to_end(server: Server) -> None:
     assert view["url"] == LOGIN_URL
     assert isinstance(view["expires_in_s"], int)
     assert 0 < view["expires_in_s"] <= 600
+
+    # The status route reports the attempt, never its link.
+    status, reported = server.get_json("/api/v1/status")
+    assert status == 200
+    login = reported["login"]
+    assert isinstance(login, dict)
+    assert (login["attempt"], login["state"]) == (attempt, "awaiting_code")
+    assert "url" not in login
+    assert LOGIN_URL not in json.dumps(reported)
 
     status, refused = server.post_json(f"/api/v1/login/{attempt}/code", {"code": "abc"})
     assert (status, refused) == (400, {"error": "invalid_code"})

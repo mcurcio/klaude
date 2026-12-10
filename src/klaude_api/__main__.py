@@ -65,7 +65,7 @@ def main(environ: Mapping[str, str] | None = None, flags: IsolationFlags | None 
     Then Settings.from_env(os.environ when None); a SettingsError exits 2 with its message.
     Then builds ReadyScriptProbe(settings.ready_script, claude_config_dir=...)
     and, ONLY when settings.sign_in is set, a LoginService spawning
-    PipeLoginProcess.spawn(sign_in.claude_bin, claude_home=..., claude_config_dir=...);
+    PipeLoginProcess.spawn(sign_in.claude_bin, email=..., claude_home=..., claude_config_dir=...);
     with sign-in off no service and no spawn callable exist. Serves the v1
     routes on settings.port and the metrics route on settings.metrics_port,
     both answering only a Host on loopback or in settings.allowed_hosts;
@@ -90,6 +90,7 @@ def main(environ: Mapping[str, str] | None = None, flags: IsolationFlags | None 
             spawn=functools.partial(
                 PipeLoginProcess.spawn,
                 settings.sign_in.claude_bin,
+                email=settings.sign_in.email,
                 claude_home=settings.claude_home,
                 claude_config_dir=settings.claude_config_dir,
             ),

@@ -19,6 +19,9 @@
 {{- fail (printf "server.extraEnv must not set %s: the chart sets it (use the matching chart value)" .name) }}
 {{- end }}
 {{- end }}
+{{- if and .Values.api.signIn.email .Values.api.signIn.emailSecret.name }}
+{{- fail "api.signIn.email and api.signIn.emailSecret.name are both set: set one" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -140,6 +143,16 @@ spec:
               value: {{ $configDir }}
             - name: KLAUDE_API_SIGN_IN
               value: {{ ternary "true" "false" $signIn | quote }}
+            {{- if and $signIn .Values.api.signIn.email }}
+            - name: KLAUDE_API_SIGN_IN_EMAIL
+              value: {{ .Values.api.signIn.email | quote }}
+            {{- else if and $signIn .Values.api.signIn.emailSecret.name }}
+            - name: KLAUDE_API_SIGN_IN_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.api.signIn.emailSecret.name | quote }}
+                  key: {{ .Values.api.signIn.emailSecret.key | quote }}
+            {{- end }}
             # The Host names the API answers for besides loopback (DNS-rebinding defence): the pod's own IPs, which the
             # kubelet's probes and a PodMonitor's scrape send, and the Service's names plus api.allowedHosts.
             - name: KLAUDE_API_POD_IPS

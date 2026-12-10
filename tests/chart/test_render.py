@@ -99,6 +99,41 @@ def test_sign_in_on() -> None:
     assert mounts["claude"] == {"name": "claude", "mountPath": "/opt/klaude/claude", "readOnly": True}
 
 
+EMAIL_ENV = "KLAUDE_API_SIGN_IN_EMAIL"
+
+
+def _sign_in_env(sign_in: dict[str, object]) -> dict[str, Any]:
+    return _env(_container(_pod(render({"api": {"signIn": sign_in}})), "api"))
+
+
+def test_no_sign_in_email_by_default() -> None:
+    assert EMAIL_ENV not in _sign_in_env({"enabled": True})
+
+
+def test_sign_in_email() -> None:
+    assert _sign_in_env({"enabled": True, "email": "someone@example.com"})[EMAIL_ENV] == "someone@example.com"
+
+
+def test_sign_in_email_from_a_secret() -> None:
+    env = _sign_in_env({"enabled": True, "emailSecret": {"name": "sign-in"}})
+    assert env[EMAIL_ENV] == {"secretKeyRef": {"name": "sign-in", "key": "email"}}
+
+
+@pytest.mark.parametrize("email", [{"email": "someone@example.com"}, {"emailSecret": {"name": "sign-in"}}])
+def test_sign_in_email_is_not_passed_with_sign_in_off(email: dict[str, object]) -> None:
+    assert EMAIL_ENV not in _sign_in_env(email)
+
+
+def test_the_server_container_gets_no_sign_in_email() -> None:
+    pod = _pod(render({"api": {"signIn": {"enabled": True, "email": "someone@example.com"}}}))
+    assert "someone@example.com" not in json.dumps(_container(pod, "server"))
+
+
+def test_refuses_two_sources_of_the_sign_in_email() -> None:
+    sign_in = {"enabled": True, "email": "someone@example.com", "emailSecret": {"name": "sign-in"}}
+    assert "set one" in render_error({"api": {"signIn": sign_in}})
+
+
 # -- A4: pod shape and security ------------------------------------------------------
 
 

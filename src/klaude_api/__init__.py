@@ -26,6 +26,7 @@ __all__ = [
     "ENV_PORT",
     "ENV_READY_SCRIPT",
     "ENV_SIGN_IN",
+    "ENV_SIGN_IN_EMAIL",
     "LABEL_NEXT_STEP",
     "METRIC_SETUP_CHECK_SUCCESS",
     "METRIC_SETUP_READY",
@@ -56,6 +57,8 @@ ENV_CLAUDE_HOME: Final = "KLAUDE_API_CLAUDE_HOME"
 ENV_CLAUDE_CONFIG_DIR: Final = "KLAUDE_API_CLAUDE_CONFIG_DIR"
 # "true" or "false"; absent means "false". Only "true" registers the sign-in routes.
 ENV_SIGN_IN: Final = "KLAUDE_API_SIGN_IN"
+# The address Claude's login page is pre-filled with. Absent or empty: none. Read only when sign-in is enabled.
+ENV_SIGN_IN_EMAIL: Final = "KLAUDE_API_SIGN_IN_EMAIL"
 # Shared with the server image: absolute path of the installed Claude Code binary (set by both images).
 # Read only when sign-in is enabled.
 ENV_CLAUDE_BIN: Final = "KLAUDE_CLAUDE_BIN"
@@ -74,7 +77,7 @@ CLAUDE_CONFIG_DIR: Final = "CLAUDE_CONFIG_DIR"
 # -- Routes on ENV_PORT --------------------------------------------------------------
 
 ROUTE_HEALTHZ: Final = "/healthz"  # GET: the pod's readiness and liveness; runs nothing
-ROUTE_STATUS: Final = "/api/v1/status"  # GET: {"setup": SetupView[, "login": LoginView]}
+ROUTE_STATUS: Final = "/api/v1/status"  # GET: {"setup": SetupView[, "login": LoginView without its url]}
 # The sign-in routes below are registered only when ENV_SIGN_IN is "true"; otherwise they answer 404.
 ROUTE_INDEX: Final = "/"  # GET: the sign-in page
 ROUTE_APP_JS: Final = "/app.js"

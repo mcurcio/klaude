@@ -22,37 +22,39 @@
         container's log says why.</p>
     </section>
 
+    <section id="ended" hidden>
+      <p class="error" id="ended-reason"></p>
+      <pre id="ended-detail" hidden></pre>
+    </section>
+
+    <section id="grant" hidden>
+      <p>Signing in also turns on Remote Control for this server: whoever approves on Claude's page can run Claude Code
+        here from their Claude apps, with everything this server can reach.</p>
+    </section>
+
+    <section id="signed-out" hidden>
+      <p><button type="button" id="sign-in">Sign in</button></p>
+      <p class="muted">Opens Claude's page in a new tab. Approve there, then paste the code it shows back here.</p>
+    </section>
+
     <section id="starting" hidden>
       <p>Starting the sign-in…</p>
     </section>
 
     <section id="awaiting" hidden>
-      <p>Signing in also turns on Remote Control for this server: whoever approves the link can run Claude Code here
-        from their Claude apps, with everything this server can reach.</p>
-      <ol>
-        <li>Open the sign-in link and approve it:
-          <a id="login-link" target="_blank" rel="noopener noreferrer">Sign in to Claude</a></li>
-        <li>Copy the code the page shows after you approve.</li>
-        <li>
-          <form id="code-form">
-            <label for="code">Paste the whole code, including the part after #</label>
-            <input id="code" name="code" type="text" autocomplete="off" spellcheck="false" required>
-            <button type="submit" id="code-submit">Submit</button>
-          </form>
-          <p id="code-error" class="error" hidden></p>
-        </li>
-      </ol>
+      <p>Approve on Claude's page. If it did not open in a new tab:
+        <a id="login-link" target="_blank" rel="noopener noreferrer">open Claude's sign-in page</a>.</p>
+      <form id="code-form">
+        <label for="code">Then paste the whole code it shows, including the part after #</label>
+        <input id="code" name="code" type="text" autocomplete="off" spellcheck="false" required>
+        <button type="submit" id="code-submit">Submit</button>
+      </form>
+      <p id="code-error" class="error" hidden></p>
       <p class="muted" id="expires"></p>
     </section>
 
     <section id="submitting" hidden>
       <p>Checking the code…</p>
-    </section>
-
-    <section id="ended" hidden>
-      <p class="error" id="ended-reason"></p>
-      <pre id="ended-detail" hidden></pre>
-      <button type="button" id="retry">Try again</button>
     </section>
 
     <section id="problem" hidden>

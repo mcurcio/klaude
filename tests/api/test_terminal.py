@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from klaude_api.terminal import SCREEN_TAIL_CHARS, find_login_url, screen_tail, strip_ansi
-from tests.api.fake_claude import LOGIN_URL, SCREEN
+from tests.api.fake_claude import LOGIN_URL, SCREEN, login_url, screen
 
 PLATFORM_URL = "https://platform.claude.com/oauth/authorize?client_id=x&state=y"
 
@@ -59,6 +59,31 @@ def test_strip_ansi_removes_escapes_and_controls_but_keeps_newlines() -> None:
 
 def test_strip_ansi_removes_the_osc8_target() -> None:
     assert LOGIN_URL not in strip_ansi(f"\x1b]8;;{LOGIN_URL}\x07link\x1b]8;;\x07")
+
+
+@pytest.mark.parametrize("text", ["someone@example.com", "'someone@example.com',", "someone%40example.com"])
+def test_screen_tail_holds_no_address(text: str) -> None:
+    assert screen_tail(f"Login failed for {text} today\n") == "Login failed for [redacted] today\n"
+
+
+def test_screen_tail_redacts_a_link_that_carries_an_address() -> None:
+    url = login_url("someone@example.com")
+    for raw in (screen(url), f"visit: {url}", f"visit: \x1b]8;;{url}"):
+        tail = screen_tail(raw)
+        assert "example.com" not in tail
+        assert "someone" not in tail
+        assert "visit:" in tail
+
+
+def test_screen_tail_redacts_before_it_cuts() -> None:
+    # The cut falls inside the address: what is left of it must be gone too.
+    tail = screen_tail("someone@example.com " + "x" * (SCREEN_TAIL_CHARS - 5))
+    assert "com" not in tail
+
+
+def test_screen_tail_keeps_a_link_and_text_without_an_address() -> None:
+    text = f"visit: {LOGIN_URL} or @someone\n"
+    assert screen_tail(text) == text
 
 
 def test_screen_tail_is_stripped_and_bounded() -> None:
