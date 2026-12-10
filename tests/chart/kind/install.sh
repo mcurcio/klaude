@@ -130,7 +130,10 @@ port=$forwarded_port
 status=$(curl -fsS "http://127.0.0.1:$port/api/v1/status")
 [[ $(jq -r '.setup.next_step' <<<"$status") == login ]] || fail "status: next_step is not login: $status"
 [[ $(jq 'has("login")' <<<"$status") == false ]] || fail "status carries a sign-in attempt: $status"
-code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$port/api/v1/login")
+# A request the route would accept were it on (a JSON body with its length, a same-origin Origin), so a 404 can only
+# mean the route is off: a bare POST is refused for its missing length (411) before any route is looked up.
+code=$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+  -H "Origin: http://127.0.0.1:$port" --data '{}' "http://127.0.0.1:$port/api/v1/login")
 [[ "$code" == 404 ]] || fail "POST /api/v1/login answered $code with the sign-in routes off"
 echo "ok: status says login; the sign-in route is off"
 
