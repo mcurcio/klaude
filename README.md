@@ -6,7 +6,8 @@ Remote Control server in a pod, so you can drive coding sessions on your cluster
 - **the server image** (`ghcr.io/mcurcio/klaude-server`): the runtime for `claude remote-control` (git, tini, the
   start and ready scripts, and the install step that fetches Claude Code);
 - **the control API image** (`ghcr.io/mcurcio/klaude-api`): a small sidecar that reports whether the server's
-  one-time setup is done, as a status route and Prometheus metrics, and can serve a sign-in page;
+  one-time setup is done, as a status route and Prometheus metrics, and, when you turn it on
+  (`api.signIn.enabled`), starts a sign-in and returns its link, with a page around it;
 - **the Helm chart** (`oci://ghcr.io/mcurcio/charts/klaude`): the pod, its home volume, a Service and a
   NetworkPolicy.
 
@@ -41,6 +42,14 @@ signs in. While the server container restarts (it exits on a connection it canno
 Ready; the Service publishes the pod's address anyway (`publishNotReadyAddresses`), so the API stays reachable
 then too.
 
+## Requirements
+
+- Kubernetes 1.29 or later (the API runs as a native sidecar).
+- Helm 3.8 or later (the chart is an OCI artifact).
+- A default StorageClass, or an existing claim for `persistence.existingClaim`.
+- linux/amd64 or linux/arm64 nodes.
+- Outbound HTTPS from the pod to `downloads.claude.ai` (the install step) and to Anthropic's services.
+
 ## Quickstart
 
 ```bash
@@ -51,13 +60,15 @@ Pick `<version>` from the [releases](https://github.com/mcurcio/klaude/releases)
 volume for the server's home (its login, settings and workspace) on your default StorageClass; set
 `persistence.existingClaim` to use your own.
 
-The home volume is kept when you `helm uninstall` (it holds the login). A new release of the same name cannot
-adopt it: reinstall with `--set persistence.existingClaim=<release>-home` (`klaude-home` above), or delete the
-claim first to start fresh.
+The home volume is kept when you `helm uninstall` (it holds the login). Installing a release of the same name in
+the same namespace again adopts it (Helm 3.2 or later). A release under another name, or a changed
+`nameOverride` or `fullnameOverride`, names a new claim and starts on an empty home: point
+`persistence.existingClaim` at the old claim (`klaude-home` above) to keep it, or delete the claim to start fresh.
 
 ### First sign-in
 
-The sign-in page is off by default, so sign in once from a shell in the server container:
+The sign-in routes are off by default (see [Enabling the sign-in page](#enabling-the-sign-in-page) to turn them
+on), so sign in once from a shell in the server container:
 
 ```bash
 kubectl exec -it deploy/klaude -n klaude -c server -- claude auth login
@@ -90,8 +101,28 @@ checkouts). Enable it only behind your own authentication:
   OIDC identity provider) in front of the klaude Service, and
 - set `networkPolicy.apiFrom` so that only that proxy reaches the API port.
 
+Or reach it only through `kubectl port-forward`, which needs no proxy: leave `networkPolicy.apiFrom` empty, so
+nothing in the cluster reaches the API port, and Kubernetes' own authorization decides who may open the
+port-forward (anyone who can port-forward to the pod can sign the server in):
+
+```bash
+kubectl port-forward -n klaude svc/klaude 8080:80     # then open http://localhost:8080/
+```
+
 The chart renders no Ingress or route: how the page is exposed is your installation's choice. A NetworkPolicy is
 only as good as your network plugin's support for it.
+
+Without the page, the link comes from two calls: `GET /api/v1/status` carries no link by itself.
+
+```bash
+attempt=$(curl -fsS -X POST -H 'Content-Type: application/json' -H 'Origin: http://localhost:8080' \
+  --data '{}' http://localhost:8080/api/v1/login | jq -r .attempt)
+curl -fsS "http://localhost:8080/api/v1/login/$attempt?after=starting" | jq -r .url
+```
+
+The second call waits up to 10 seconds for the link (repeat it while the state is `starting`). Open the link,
+approve it, and send the code back as [docs/api.md](docs/api.md#sign-in-routes-apisigninenabled-true-only)
+describes.
 
 ## Status and metrics
 
@@ -136,7 +167,8 @@ claudeCode:
 ```
 
 The pod restarts with the new version on the next `helm upgrade`. Claude Code's own auto-updater is turned off:
-the pinned, checked binary is the only one that runs.
+the pinned, checked binary is the only one that runs. A klaude release's default moves only when a maintainer
+bumps it by hand (no bot watches Claude Code's releases), so set the version yourself to take a newer one sooner.
 
 ## Security model
 
@@ -171,4 +203,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 ## Licence
 
 klaude is released under the [MIT licence](LICENSE). Claude Code is not part of klaude and is covered by
-Anthropic's own terms.
+Anthropic's own terms: see Claude Code's
+[legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance).
+
+The images are built on Debian-based Python images and add Debian packages (git, tini, inotify-tools, jq, curl),
+each under its own licence; an image's `/usr/share/doc/<package>/copyright` files hold them, and Debian publishes
+every package's source.

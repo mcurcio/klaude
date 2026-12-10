@@ -21,7 +21,7 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy
 uv run pytest -n auto tests/api                   # the control API, on the host: no Docker, no network
-shellcheck images/server/*.sh tests/server/*.sh tests/api/*.sh tests/chart/kind/*.sh
+shellcheck images/server/*.sh tests/server/*.sh tests/api/*.sh tests/chart/kind/*.sh .github/scripts/*.sh
 actionlint                                        # the workflows (https://github.com/rhysd/actionlint)
 ```
 
@@ -96,10 +96,47 @@ Releases are automatic: on every merge to `main` that passes CI, [semantic-relea
 works out the version from the commits, tags the merged commit and publishes the GitHub Release with the release
 notes. It commits nothing to `main`: there is no `CHANGELOG.md`, and the notes live only on the GitHub Release. The
 same workflow run then builds both images for amd64 and arm64 from the tagged commit, pushes them to GHCR tagged
-with the version, packages and pushes the chart with that version, and lists all three, by digest, on the GitHub
-Release. Every push to `main` also publishes the images tagged `sha-<short commit>`.
+with the version, packages and pushes the chart with that version (its image defaults set to the two images it
+just pushed, by digest), and lists all three, by digest, on the GitHub Release. Every push to `main` also publishes
+the images tagged `sha-<short commit>`. The run ends by pulling all three without credentials, so a release nobody
+else can install fails it.
 
 No file carries the version: the tag and the release are the only places it lives. Never tag or
 edit a version by hand. The `0.x` line starts from a seed tag, `v0.0.0`: with no version tag semantic-release
 would cut 1.0.0, so when none exists the release job tags the root commit `v0.0.0` before semantic-release runs,
 and the first `feat` releases 0.1.0.
+
+### When a release run fails part-way
+
+The publishing jobs take the version from the release tag on the commit, not from semantic-release's run, and
+never push a version that already exists: they keep it and reuse its digest. So **re-run the failed run** (all
+jobs, or only the failed ones). semantic-release finds the tag already there and releases nothing new; the
+publishing jobs publish what is missing, create the GitHub Release if semantic-release failed before it, and
+replace the release notes' artifact list. Re-run that run, not a later one: a later push to `main` does not
+publish an earlier tag.
+
+### Package visibility
+
+GHCR makes a new package private. After the first release, the repository's owner makes the three packages
+(`klaude-server`, `klaude-api` and `charts/klaude`) public, once, outside this repository, and re-runs the failed
+run: until then its last step fails, as no one else could install the release.
+
+### Publishing from a fork
+
+The workflow publishes under the fork owner's GHCR namespace (`ghcr.io/<owner>/...`), and the chart it releases
+defaults to those images. A chart taken from this repository's source rather than from a release still names
+`ghcr.io/mcurcio/...`: set `server.image.repository` and `api.image.repository` to your own.
+
+## Adding an API route
+
+The routes are one table, `src/klaude_api/routes.py`; `Route` and the router are in `src/klaude_api/web.py`. A new
+route:
+
+- is a row in that table, under `/api/v1/` (a change that breaks a v1 caller is a new version prefix), mapping one
+  HTTP shape onto one service or probe call; its rules live in the service, not the route;
+- is documented in [docs/api.md](docs/api.md), with every status it answers;
+- has tests through the real router (`tests/api/test_routes.py`) and, for a new service, its own;
+- states, in its pull request and its docs, who may call it and why that is safe. The API has no authentication
+  of its own: anything in the pod, and anything the NetworkPolicy and the installer's proxy admit, can call every
+  route, and the cross-site guard only protects browsers. The sign-in routes are the example: off by default
+  (`api.signIn.enabled`), documented as needing an authenticating proxy or a port-forward in front.
