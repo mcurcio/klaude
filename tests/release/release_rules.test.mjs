@@ -1,12 +1,18 @@
-// What each pull request title releases, and the release notes it gets: .releaserc.json's rules run through the pinned
-// commit-analyzer and release-notes-generator.
+// What each pull request title releases, and the release notes it gets: .releaserc.json's rules run through the
+// commit-analyzer and release-notes-generator that the release job loads.
 // CI's check job runs this with `node --test 'tests/release/*.test.mjs'`; pytest does not collect it.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
-import { analyzeCommits } from "@semantic-release/commit-analyzer";
-import { generateNotes } from "@semantic-release/release-notes-generator";
+// semantic-release looks for a plugin from inside @semantic-release/core first, so a copy nested there wins over the
+// one package.json pins. Resolve both plugins from the same place, or these tests judge a copy no release uses.
+const core = createRequire(createRequire(import.meta.url).resolve("@semantic-release/core"));
+const load = (plugin) => import(pathToFileURL(core.resolve(plugin)).href);
+const { analyzeCommits } = await load("@semantic-release/commit-analyzer");
+const { generateNotes } = await load("@semantic-release/release-notes-generator");
 
 const config = JSON.parse(readFileSync(new URL("../../.releaserc.json", import.meta.url), "utf8"));
 const pluginConfig = (name) => config.plugins.find((plugin) => Array.isArray(plugin) && plugin[0] === name)[1];
@@ -53,7 +59,7 @@ for (const [message, expected] of cases) {
   });
 }
 
-// Only the release job on main writes notes, so a preset that the pinned generator cannot render must fail here.
+// Only the release job on main writes notes, so a preset that its generator cannot render must fail here.
 test("the notes show every breaking change and the configured sections", async () => {
   const messages = [
     "feat!: drop a flag\n\nBREAKING CHANGE: the flag is gone",
