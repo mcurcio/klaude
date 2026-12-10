@@ -82,7 +82,7 @@ are **squash-merged with the pull request's title as the commit message**, so th
 
 A breaking change raises the minor version only while the project is on `0.x`: that rule
 (`{"breaking": true, "release": "minor"}` in `.releaserc.json`) is deleted when the project goes 1.0.
-`tests/release/release_rules.test.mjs` runs these rules through the pinned release plugins in CI.
+`tests/release/release_rules.test.mjs` runs these rules through the plugins a release loads, in CI.
 
 `build(deps)` is for what the images run: a base image bump (Dependabot uses that prefix), and a bump of the
 chart's default Claude Code version (`claudeCode.version` with both checksums from the release's
