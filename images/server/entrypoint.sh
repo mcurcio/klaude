@@ -6,8 +6,12 @@
 # `tini -- klaude-entrypoint` (tini reaps the server's children and forwards SIGTERM).
 #
 # Environment:
-#   HOME                                       set by the image (/home/claude); the persistent volume
-#   KLAUDE_WORKSPACE_DIR                       required; relative to HOME (no leading '/', no '..')
+#   HOME                                       set by the image (/home/claude)
+#   CLAUDE_CONFIG_DIR                          set by the image (/home/claude/.claude); Claude Code's own variable:
+#                                              all its state, .claude.json and the sign-in included (the chart's
+#                                              config volume)
+#   KLAUDE_WORKSPACE_DIR                       required; relative to HOME (no leading '/', no '..'); the chart's
+#                                              workspace volume is mounted there
 #   CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX  required; Claude Code reads it as the prefix of every session
 #                                              the server spawns, and it is also the server's --name
 #   KLAUDE_MCP_SERVERS                         optional; a JSON object {"<name>": <Claude Code MCP server JSON>}
@@ -21,15 +25,16 @@
 #
 # Steps, in order:
 #   1. Validate the required variables (exit 2 naming the variable).
-#   2. Create $HOME/$KLAUDE_WORKSPACE_DIR and $HOME/.claude.
+#   2. Create $HOME/$KLAUDE_WORKSPACE_DIR and $CLAUDE_CONFIG_DIR (each a no-op where a volume is mounted).
 #   3. Declare workspace trust: projects["$HOME/$KLAUDE_WORKSPACE_DIR"].hasTrustDialogAccepted = true in
-#      $HOME/.claude.json, only when missing, through a temporary file renamed into place; every other key kept.
+#      $CLAUDE_CONFIG_DIR/.claude.json, only when missing, through a temporary file renamed into place; every other
+#      key kept.
 #   4. When GH_TOKEN is non-empty, give the server's environment (GIT_CONFIG_COUNT/KEY/VALUE, which outrank every
 #      config file) the credential helper list for https://github.com: an empty entry, which drops any helper a
-#      config file on the home volume names (a storing one would write the token to disk), then the helper that
+#      config file in the home names (a storing one would write the token to disk), then the helper that
 #      prints username=x-access-token and password=$GH_TOKEN for `get`, read at use time.
 #   5. Wait for setup: run klaude-ready; exit 1 means wait, any other non-zero status exits the entrypoint with
-#      it. Waiting is on file events (inotifywait on $HOME and $HOME/.claude), never a sleep loop; the watch is
+#      it. Waiting is on file events (inotifywait on $CLAUDE_CONFIG_DIR), never a sleep loop; the watch is
 #      established before each check, so a change between the check and the wait is never missed. It logs one
 #      line when it starts waiting (naming the next step) and one when setup is complete.
 #   6. Register each KLAUDE_MCP_SERVERS entry: `claude mcp remove --scope user <name>` (its failure ignored),
@@ -72,10 +77,10 @@ mcp_servers=${KLAUDE_MCP_SERVERS:-}
 jq -ne --argjson servers "$mcp_servers" '$servers | type == "object"' >/dev/null 2>&1 ||
     fail 2 "KLAUDE_MCP_SERVERS must be a JSON object"
 
-# 2. The workspace and Claude Code's settings directory.
+# 2. The workspace and Claude Code's state directory (klaude-ready has checked CLAUDE_CONFIG_DIR is absolute).
 workspace="$HOME/$KLAUDE_WORKSPACE_DIR"
-config="$HOME/.claude.json"
-mkdir -p -- "$workspace" "$HOME/.claude"
+config="$CLAUDE_CONFIG_DIR/.claude.json"
+mkdir -p -- "$workspace" "$CLAUDE_CONFIG_DIR"
 
 # 3. Workspace trust, declared: the entry Claude Code itself writes when someone accepts its trust prompt for the
 # directory (trust is inherited by subdirectories). Written only when missing, atomically, keeping every other key.
@@ -91,7 +96,7 @@ if ! jq -e --arg dir "$workspace" '.projects[$dir].hasTrustDialogAccepted == tru
 fi
 
 # 4. git's credential helper for https://github.com, in the environment the server and its sessions inherit, not
-# in a config file: nothing on the home volume can then add to it. The empty entry first resets the helper list
+# in a config file: nothing in the home can then add to it. The empty entry first resets the helper list
 # for github.com, so a helper from ~/.gitconfig (a `store` one would save the token on approval) is never asked.
 # The helper names the variable, never its value, so the token is read at use time.
 if [ -n "${GH_TOKEN:-}" ]; then
@@ -110,12 +115,13 @@ fi
 
 # 5. Wait for the one-time setup, on file events. One inotifywait monitor runs for the whole wait and is
 # established before each check after the first, so a change made while a check runs still queues an event.
-# Every event triggers one more check, which is cheap and reads files only.
+# Every event triggers one more check, which is cheap and reads files only. Both files the check reads are in
+# CLAUDE_CONFIG_DIR.
 if [ "$status" -ne 0 ]; then
     [ "$status" -eq 1 ] || exit "$status"
     events_dir=$(mktemp -d)
     mkfifo "$events_dir/events"
-    inotifywait -m -e close_write,moved_to,create,delete --format '%e %w%f' "$HOME" "$HOME/.claude" \
+    inotifywait -m -e close_write,moved_to,create,delete --format '%e %w%f' "$CLAUDE_CONFIG_DIR" \
         >"$events_dir/events" 2>&1 &
     watcher=$!
     exec 3<"$events_dir/events"
@@ -123,7 +129,7 @@ if [ "$status" -ne 0 ]; then
     while IFS= read -r line <&3; do
         [ "$line" != "Watches established." ] || break
     done
-    [ "${line:-}" = "Watches established." ] || fail 1 "could not watch $HOME for setup changes"
+    [ "${line:-}" = "Watches established." ] || fail 1 "could not watch $CLAUDE_CONFIG_DIR for setup changes"
 
     log "waiting for setup (next step: $next_step)"
     while :; do
@@ -131,7 +137,7 @@ if [ "$status" -ne 0 ]; then
         check_setup || status=$?
         [ "$status" -ne 0 ] || break
         [ "$status" -eq 1 ] || exit "$status"
-        IFS= read -r line <&3 || fail 1 "the watch on $HOME for setup changes ended"
+        IFS= read -r line <&3 || fail 1 "the watch on $CLAUDE_CONFIG_DIR for setup changes ended"
     done
     kill "$watcher" 2>/dev/null || true
     exec 3<&-

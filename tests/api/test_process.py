@@ -54,7 +54,7 @@ def spawned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[P
     monkeypatch.setenv(SENTINEL, "leak")
     home = tmp_path / "home"
     home.mkdir()
-    process = PipeLoginProcess.spawn(write_wrapper(tmp_path), claude_home=home)
+    process = PipeLoginProcess.spawn(write_wrapper(tmp_path), claude_home=home, claude_config_dir=home / ".claude")
     yield process, home
     process.kill()
     process.wait(WAIT_S)
@@ -80,7 +80,7 @@ def test_the_child_gets_only_its_own_environment_in_root(
     assert wait_for_link(process) is not None
     record = json.loads((home / CHILD_RECORD).read_text())
     assert SENTINEL not in record["env"]
-    assert {"HOME", "PATH", "TERM", "DISABLE_AUTOUPDATER"} <= set(record["env"])
+    assert {"HOME", "CLAUDE_CONFIG_DIR", "PATH", "TERM", "DISABLE_AUTOUPDATER"} <= set(record["env"])
     assert record["cwd"] == "/"
     assert record["argv"] == ["auth", "login"]
 
@@ -120,7 +120,7 @@ def test_output_is_bounded(tmp_path: Path) -> None:
     script = tmp_path / "noisy"
     script.write_text("#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' x\necho END\n")
     script.chmod(0o755)
-    process = PipeLoginProcess.spawn(script, claude_home=tmp_path)
+    process = PipeLoginProcess.spawn(script, claude_home=tmp_path, claude_config_dir=tmp_path)
     assert process.wait(WAIT_S) == 0
     assert wait_for_text(process, "END")
     assert len(process.output().encode()) <= PipeLoginProcess.MAX_OUTPUT_BYTES
@@ -128,7 +128,7 @@ def test_output_is_bounded(tmp_path: Path) -> None:
 
 def test_a_missing_binary_is_a_spawn_error(tmp_path: Path) -> None:
     with pytest.raises(SpawnError):
-        PipeLoginProcess.spawn(tmp_path / "missing", claude_home=tmp_path)
+        PipeLoginProcess.spawn(tmp_path / "missing", claude_home=tmp_path, claude_config_dir=tmp_path)
 
 
 def test_kill_reaches_a_child_that_ignores_sigterm_after_the_cli_exits(tmp_path: Path) -> None:
@@ -144,7 +144,7 @@ def test_kill_reaches_a_child_that_ignores_sigterm_after_the_cli_exits(tmp_path:
         "exec sleep 60\n"
     )
     script.chmod(0o755)
-    process = PipeLoginProcess.spawn(script, claude_home=tmp_path)
+    process = PipeLoginProcess.spawn(script, claude_home=tmp_path, claude_config_dir=tmp_path)
     assert wait_for_text(process, "ready")
     child = int((tmp_path / "child.pid").read_text())
     process.kill()

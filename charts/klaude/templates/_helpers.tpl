@@ -61,10 +61,31 @@ Call with (dict "image" .Values.<x>.image "root" $).
 {{- end -}}
 
 {{/*
-The home volume's claim: persistence.existingClaim, or the one the chart creates.
+The claim of one of the server's volumes (a key of persistence: config or workspace): its existingClaim, or the one
+the chart creates, <fullname>-<volume>. Call with (dict "volume" "config" "root" $).
 */}}
 {{- define "klaude.claimName" -}}
-{{- default (printf "%s-home" (include "klaude.fullname" .)) .Values.persistence.existingClaim -}}
+{{- $persistence := index .root.Values.persistence .volume -}}
+{{- default (printf "%s-%s" (include "klaude.fullname" .root) .volume) $persistence.existingClaim -}}
+{{- end -}}
+
+{{/*
+Refuses persistence values the chart would otherwise misread: the single home volume's keys this chart replaced
+(the schema lets them through so this message, not a generic schema error, reaches the user), and an existingClaim
+on a disabled volume (which would silently become an emptyDir).
+*/}}
+{{- define "klaude.checkPersistence" -}}
+{{- range $key := list "existingClaim" "size" "storageClass" "accessModes" }}
+{{- if hasKey $.Values.persistence $key }}
+{{- fail (printf "persistence.%s was removed: the chart has two volumes, persistence.config (the home, with Claude Code's state) and persistence.workspace (the code), each with enabled, existingClaim, size, storageClass and accessModes. See \"Upgrading from 0.1\" in the chart's README" $key) }}
+{{- end }}
+{{- end }}
+{{- range $volume := list "config" "workspace" }}
+{{- $persistence := index $.Values.persistence $volume }}
+{{- if and $persistence.existingClaim (not $persistence.enabled) }}
+{{- fail (printf "persistence.%s.existingClaim is set but persistence.%s.enabled is false: the volume would be an emptyDir and the claim unused. Set enabled: true, or remove existingClaim" $volume $volume) }}
+{{- end }}
+{{- end }}
 {{- end -}}
 
 {{/*

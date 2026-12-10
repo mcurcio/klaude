@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
 
-from klaude_api import ENV_WORKSPACE_DIR
+from klaude_api import CLAUDE_CONFIG_DIR, ENV_WORKSPACE_DIR
 
 if TYPE_CHECKING:
     from pathlib import Path, PurePosixPath
@@ -62,14 +62,21 @@ class SetupProbe(Protocol):
 
 
 class ReadyScriptProbe:
-    """Runs the ready script with the Claude Code home and reads its answer."""
+    """Runs the ready script with the Claude Code home and state directory and reads its answer."""
 
     def __init__(
-        self, script: Path, *, claude_home: Path, workspace_dir: PurePosixPath, timeout_s: float = 10.0
+        self,
+        script: Path,
+        *,
+        claude_home: Path,
+        claude_config_dir: Path,
+        workspace_dir: PurePosixPath,
+        timeout_s: float = 10.0,
     ) -> None:
         self._script = script
         self._env = {
             "HOME": str(claude_home),
+            CLAUDE_CONFIG_DIR: str(claude_config_dir),
             "PATH": _CHILD_PATH,
             ENV_WORKSPACE_DIR: str(workspace_dir),
         }
@@ -77,8 +84,8 @@ class ReadyScriptProbe:
 
     def check(self) -> SetupStatus:
         """Runs ['/bin/sh', str(script)] with env exactly {HOME: str(claude_home),
-        PATH: '/usr/bin:/bin', KLAUDE_WORKSPACE_DIR: str(workspace_dir)},
-        cwd '/', and no stdin.
+        CLAUDE_CONFIG_DIR: str(claude_config_dir), PATH: '/usr/bin:/bin',
+        KLAUDE_WORKSPACE_DIR: str(workspace_dir)}, cwd '/', and no stdin.
 
         Exit 0 -> SetupStatus(None).
         Exit 1 with stdout.strip() equal to one SetupStep value -> that step.

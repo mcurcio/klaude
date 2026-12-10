@@ -36,7 +36,8 @@ server:
   # When set, the pod's hostname (the machine name Remote Control shows) is <prefix>-<version>, the Claude Code
   # version's dots as dashes, e.g. "claude-2-1-332". Default: the pod name.
   hostnamePrefix: ""
-  # The sessions' working directory, relative to the home volume; created and trusted at start.
+  # The sessions' working directory, relative to the home (/home/claude): the workspace volume is mounted there, and
+  # it is trusted at start.
   workspaceDir: workspace
   # Extra environment for the server (Kubernetes EnvVar objects), e.g. keys an MCP server's headers reference.
   # The schema refuses CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and
@@ -67,7 +68,7 @@ git:
 
 # MCP servers registered at user scope on every start, by name. Header values may hold ${VAR} references, which
 # Claude Code expands from the server's environment (see server.extraEnv) when it connects, so a key never lands
-# on the home volume. An entry Claude Code refuses stops the server (its log names the entry), rather than running
+# on the config volume. An entry Claude Code refuses stops the server (its log names the entry), rather than running
 # without it. Example:
 #   mcpServers:
 #     tools:
@@ -132,18 +133,34 @@ service:
   type: ClusterIP
   port: 80
 
-# The server's home (Claude Code's login and settings, and the workspace).
+# The server's two volumes, each configured on its own: config is the home, workspace the code inside it.
+#
+# Each volume: with enabled, the chart mounts existingClaim, or creates a PVC (<fullname>-config,
+# <fullname>-workspace) of size, kept when the release is uninstalled; size can only grow after install (on a
+# StorageClass that allows expansion). An empty storageClass uses the cluster's default. storageClass and
+# accessModes are fixed at install: to change them, move the data to a new claim and set existingClaim. Without
+# enabled, the volume is an emptyDir: its data lasts only as long as the pod.
 persistence:
-  # Mount this existing PVC instead; the chart then creates none.
-  existingClaim: ""
-  # Otherwise the chart creates a PVC of this size, kept when the release is uninstalled. It can only grow after
-  # install (on a StorageClass that allows expansion).
-  size: 20Gi
-  # Empty uses the cluster's default StorageClass. storageClass and accessModes are fixed at install: to change
-  # them, move the home to a new claim and set existingClaim.
-  storageClass: ""
-  accessModes:
-    - ReadWriteOnce
+  # The home, /home/claude: Claude Code's state in ~/.claude (CLAUDE_CONFIG_DIR: the sign-in, settings,
+  # .claude.json, MCP servers and the sessions' history), and whatever else the sessions keep in the home (dotfiles
+  # such as ~/.gitconfig, tool caches). Mounted in the server, and in the API, read-only unless api.signIn.enabled.
+  # Claude Code deletes session transcripts older than its cleanupPeriodDays setting (30 days by default).
+  config:
+    enabled: true
+    existingClaim: ""
+    size: 10Gi
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+  # The sessions' code: mounted at /home/claude/<server.workspaceDir>, inside the home, in the server only. Two
+  # existing ReadWriteOnce claims must be attachable on the same node.
+  workspace:
+    enabled: true
+    existingClaim: ""
+    size: 20Gi
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
 
 # A NetworkPolicy for the pod's ingress (egress is not restricted: the server reaches Anthropic, git hosts and
 # its MCP servers). With both lists empty, nothing reaches the pod.

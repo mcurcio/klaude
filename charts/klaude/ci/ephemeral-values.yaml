@@ -1,0 +1,6 @@
+# Neither volume on a PVC: both are emptyDirs, gone with the pod (the chart creates no claim).
+persistence:
+  config:
+    enabled: false
+  workspace:
+    enabled: false

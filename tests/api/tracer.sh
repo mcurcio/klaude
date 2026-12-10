@@ -4,10 +4,13 @@
 #
 #   sh tests/api/tracer.sh <api-image> <claude-binary>
 #
-# The container runs as the chart runs it: read-only root, its own /tmp, a
-# fresh (empty) Claude Code home, the binary mounted read-only where the
-# install step puts it, sign-in on, and the image's OWN ready script: a fresh
-# home must report `login`, so the API and the server image share one judge.
+# The container runs as the chart runs it: read-only root, its own /tmp, the
+# home's paths as the chart lays them out, with only CLAUDE_CONFIG_DIR writable
+# (a fresh, empty <home>/.claude; the rest of the home read-only, so a CLI that
+# writes its state outside CLAUDE_CONFIG_DIR, where the API and klaude-ready do
+# not look, fails here), the binary mounted read-only where the install step
+# puts it, sign-in on, and the image's OWN ready script: a fresh config
+# directory must report `login`, so the API and the server image share one judge.
 # It passes only when the attempt reaches awaiting_code with a link on one of
 # the API's LOGIN_HOSTS (read from the image, so the list has one home) whose
 # path holds /oauth/authorize, and the container then exits 0 on `docker stop`.
@@ -19,7 +22,8 @@ binary=${2:?usage: tracer.sh <api-image> <claude-binary>}
 port=18081
 metrics_port=19091
 base="http://127.0.0.1:${port}"
-home=/klaude-home
+home=/home/claude
+config="$home/.claude"
 
 binary_dir=$(cd "$(dirname "$binary")" && pwd)
 binary="$binary_dir/$(basename "$binary")"
@@ -48,13 +52,14 @@ hosts=$(docker run --rm --entrypoint python "$image" -I -c \
 
 cid=$(docker run -d \
   --read-only --tmpfs /tmp \
-  --tmpfs "$home:uid=10001,gid=10001" \
+  --tmpfs "$config:uid=10001,gid=10001" \
   -v "$binary:/opt/klaude/claude/bin/claude:ro" \
   -p "127.0.0.1:${port}:8080" \
   -e KLAUDE_API_PORT=8080 \
   -e KLAUDE_API_METRICS_PORT=9090 \
   -p "127.0.0.1:${metrics_port}:9090" \
   -e KLAUDE_API_CLAUDE_HOME="$home" \
+  -e KLAUDE_API_CLAUDE_CONFIG_DIR="$config" \
   -e KLAUDE_WORKSPACE_DIR=workspace \
   -e KLAUDE_API_SIGN_IN=true \
   "$image")

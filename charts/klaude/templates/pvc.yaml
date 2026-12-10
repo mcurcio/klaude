@@ -1,20 +1,26 @@
-{{- if not .Values.persistence.existingClaim }}
+{{- include "klaude.checkPersistence" . }}
+{{- /* One claim per enabled volume without an existingClaim: config (the home, Claude Code's state) and workspace (the code). */}}
+{{- range $volume := keys .Values.persistence | sortAlpha }}
+{{- $persistence := index $.Values.persistence $volume }}
+{{- if and $persistence.enabled (not $persistence.existingClaim) }}
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ include "klaude.claimName" . }}
+  name: {{ include "klaude.claimName" (dict "volume" $volume "root" $) }}
   labels:
-    {{- include "klaude.labels" . | nindent 4 }}
+    {{- include "klaude.labels" $ | nindent 4 }}
   annotations:
-    # The home holds the sign-in and the workspace: `helm uninstall` leaves it in place.
+    # The sign-in and the code outlive the release: `helm uninstall` leaves the claim in place.
     helm.sh/resource-policy: keep
 spec:
   accessModes:
-    {{- toYaml .Values.persistence.accessModes | nindent 4 }}
-  {{- with .Values.persistence.storageClass }}
+    {{- toYaml $persistence.accessModes | nindent 4 }}
+  {{- with $persistence.storageClass }}
   storageClassName: {{ . | quote }}
   {{- end }}
   resources:
     requests:
-      storage: {{ .Values.persistence.size | quote }}
+      storage: {{ $persistence.size | quote }}
+{{- end }}
 {{- end }}
