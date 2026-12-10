@@ -93,13 +93,13 @@ dependencies, the release tooling and GitHub Actions use `build(deps-dev)` and `
 ## Releases
 
 Releases are automatic: on every merge to `main` that passes CI, [semantic-release](https://semantic-release.gitbook.io)
-works out the version from the commits, adds its notes to `CHANGELOG.md`, commits that file alone to `main` as
-`chore(release): <version> [skip ci]`, tags that commit and publishes the GitHub Release with the same notes. The
+works out the version from the commits, tags the merged commit and publishes the GitHub Release with the release
+notes. It commits nothing to `main`: there is no `CHANGELOG.md`, and the notes live only on the GitHub Release. The
 same workflow run then builds both images for amd64 and arm64 from the tagged commit, pushes them to GHCR tagged
 with the version, packages and pushes the chart with that version, and lists all three, by digest, on the GitHub
 Release. Every push to `main` also publishes the images tagged `sha-<short commit>`.
 
-No file carries the version: the tag, the release and `CHANGELOG.md` are the only places it lives. Never tag or
+No file carries the version: the tag and the release are the only places it lives. Never tag or
 edit a version by hand. The `0.x` line starts from a seed tag, `v0.0.0`: with no version tag semantic-release
 would cut 1.0.0, so when none exists the release job tags the root commit `v0.0.0` before semantic-release runs,
 and the first `feat` releases 0.1.0.
