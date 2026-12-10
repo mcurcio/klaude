@@ -22,6 +22,7 @@ from klaude_api.web import (
     make_server,
     serve,
 )
+from tests.api.listeners import listening_on_all_interfaces
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -249,15 +250,39 @@ def test_a_rebinding_shaped_request_through_the_loopback_is_refused(method: str,
 
 def test_serve_binds_every_listener_before_serving_any() -> None:
     lines: list[str] = []
-    with closing(socket.socket()) as free, closing(socket.socket()) as taken:
+    with closing(socket.socket()) as free, closing(listening_on_all_interfaces()) as taken:
         free.bind(("0.0.0.0", 0))  # noqa: S104 - the address serve() binds
         free_port = free.getsockname()[1]
         free.close()
-        taken.bind(("0.0.0.0", 0))  # noqa: S104
-        taken.listen()
         with pytest.raises(OSError):  # noqa: PT011 - any bind failure
             serve([(ROUTER, free_port), (ROUTER, taken.getsockname()[1])], log=lines.append)
     assert lines == []
     # The first listener's socket was closed again: its port binds.
-    with closing(socket.socket()) as again:
-        again.bind(("0.0.0.0", free_port))  # noqa: S104
+    with closing(listening_on_all_interfaces(free_port)):
+        pass
+
+
+@pytest.mark.skipif(not socket.has_ipv6, reason="no IPv6 on this host")
+def test_serve_answers_on_ipv6_and_ipv4() -> None:
+    """The kubelet probes the pod's primary IP, IPv6 on an IPv6-only or IPv6-first cluster."""
+    with closing(socket.socket()) as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    lines: list[str] = []
+    threading.Thread(target=serve, args=([(ROUTER, port)],), kwargs={"log": lines.append}, daemon=True).start()
+
+    def status(address: str) -> int:
+        for _ in range(50):
+            try:
+                conn = http.client.HTTPConnection(address, port, timeout=5)
+                conn.request("GET", "/things/a", headers={"Host": f"localhost:{port}"})
+                return conn.getresponse().status
+            except ConnectionRefusedError:
+                threading.Event().wait(0.1)
+            finally:
+                conn.close()
+        return 0
+
+    assert status("::1") == HTTPStatus.OK
+    # An IPv4 peer arrives IPv4-mapped; the loopback guard still knows it.
+    assert status("127.0.0.1") == HTTPStatus.OK

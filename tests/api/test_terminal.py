@@ -40,6 +40,18 @@ def test_no_allowed_url_gives_none(raw: str) -> None:
     assert find_login_url(raw) is None
 
 
+@pytest.mark.parametrize("cut", [40, 70, len(PLATFORM_URL) - 1, len(PLATFORM_URL)])
+def test_a_link_the_output_has_not_finished_is_not_found_yet(cut: int) -> None:
+    # The CLI's write can be split across pipe reads: a URL running to the end
+    # of the output so far may be a prefix of the real link.
+    assert find_login_url(f"visit: {PLATFORM_URL[:cut]}") is None
+    assert find_login_url(f"visit: {PLATFORM_URL}\n") == PLATFORM_URL
+
+
+def test_an_osc8_link_without_its_terminator_is_not_found_yet() -> None:
+    assert find_login_url(f"visit: \x1b]8;;{LOGIN_URL[:60]}") is None
+
+
 def test_strip_ansi_removes_escapes_and_controls_but_keeps_newlines() -> None:
     raw = "\x1b[31mred\x1b[0m\r\n\x1b]0;title\x07\x1b]8;;https://x\x1b\\t\x1b=ab\x00c\tz\x9b\n"
     assert strip_ansi(raw) == "red\ntabcz\n"

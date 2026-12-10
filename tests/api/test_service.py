@@ -31,6 +31,7 @@ class FakeProcess:
         self._status: int | None = None
         self.kills = 0
         self.codes_written = 0
+        self.ignore_kill = False  # a CLI that ignores SIGTERM
 
     def emit(self, text: str) -> None:
         with self._changed:
@@ -60,14 +61,15 @@ class FakeProcess:
     def write_code(self, code: LoginCode) -> None:
         self.codes_written += 1
 
-    def wait(self, timeout_s: float) -> int | None:
+    def wait(self, timeout_s: float | None) -> int | None:
         with self._changed:
-            self._changed.wait_for(lambda: self._status is not None, max(timeout_s, 0.0))
+            self._changed.wait_for(lambda: self._status is not None, None if timeout_s is None else max(timeout_s, 0.0))
             return self._status
 
     def kill(self) -> None:
         self.kills += 1
-        self.exit(-15)
+        if not self.ignore_kill:
+            self.exit(-15)
 
 
 class FakeProbe:
@@ -159,6 +161,32 @@ def test_no_code_before_the_deadline_expires_and_kills() -> None:
     with pytest.raises(NotAwaitingCode) as raised:
         h.service.submit_code(attempt_id, LoginCode.parse(EXPECTED_CODE))
     assert raised.value.state is LoginState.EXPIRED
+
+
+def test_a_cli_still_running_after_the_code_times_out_at_submit_s() -> None:
+    # The code deadline is far beyond the test's wait: the attempt must end at
+    # the SUBMITTING deadline, not the AWAITING_CODE one it replaced.
+    h = Harness(Timeouts(start_s=WAIT_S, code_s=600.0, submit_s=0.2))
+    attempt_id, process = h.awaiting_code()
+    h.service.submit_code(attempt_id, LoginCode.parse(EXPECTED_CODE))
+    h.until(attempt_id, LoginState.FAILED)
+    assert h.service.current().reason is FailureReason.TIMEOUT
+    assert process.kills == 1
+
+
+def test_a_new_attempt_waits_until_the_last_process_is_gone() -> None:
+    h = Harness(Timeouts(start_s=WAIT_S, code_s=0.2, submit_s=WAIT_S))
+    attempt_id, process = h.awaiting_code()
+    process.ignore_kill = True
+    h.until(attempt_id, LoginState.EXPIRED)
+    starter = threading.Thread(target=h.service.start)
+    starter.start()
+    starter.join(0.3)
+    assert len(h.processes) == 1, "a second CLI started while the first still ran"
+    process.exit(-9)
+    starter.join(WAIT_S)
+    assert len(h.processes) == 2
+    h.service.shutdown()
 
 
 def test_no_link_before_the_deadline_fails_no_link() -> None:

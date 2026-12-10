@@ -104,20 +104,28 @@ class LoginService:
         """Returns (attempt, created).
 
         - An active attempt is returned unchanged, with created False.
-        - Otherwise probe.check() must report next_step == LOGIN, or
+        - Otherwise the previous attempt's process is waited for (up to
+          _REAP_S), and probe.check() must report next_step == LOGIN, or
           AlreadyLoggedIn is raised (SetupCheckError propagates).
-        - Applies Started and spawns the process; a SpawnError becomes
-          Aborted(SPAWN_ERROR, None). Then starts one supervisor thread.
+        - Applies Started and spawns the process; a SpawnError, or a previous
+          process still running, becomes Aborted(SPAWN_ERROR, None). Then starts one supervisor thread.
         """
         with self._starting:
             with self._changed:
                 if self._attempt.state in ACTIVE_STATES:
                     return self._attempt, False
+                previous = self._process
+            # An ended attempt's process was killed or has exited; wait until it
+            # is gone, so two CLIs never write the same home.
+            previous_gone = previous is None or previous.wait(_REAP_S) is not None
             if self._probe.check().next_step is not SetupStep.LOGIN:
                 raise AlreadyLoggedIn("the login step is done")
             with self._changed:
                 attempt_id = self._new_id()
                 self._apply(Started(attempt_id, self._clock()))
+                if not previous_gone:
+                    self._log(f"login {attempt_id} the previous attempt's process is still running")
+                    return self._apply(Aborted(FailureReason.SPAWN_ERROR, None)), True
                 try:
                     process = self._spawn()
                 except SpawnError:
@@ -221,30 +229,40 @@ class LoginService:
         return False
 
     def _await_exit(self, attempt_id: str, process: LoginProcess) -> None:
-        """Until the process exits or the CURRENT deadline passes."""
-        while True:
+        """Until the process exits or the CURRENT deadline passes.
+
+        A reaper thread waits for the exit and wakes the Condition, so a deadline
+        that moves (a code submitted: SUBMITTING's shorter deadline) is seen at
+        once, not after the wait for the old one.
+        """
+        exited: list[int] = []
+
+        def reap() -> None:
+            status = process.wait(None)
+            assert status is not None  # noqa: S101 - wait(None) returns only on the exit
             with self._changed:
-                if not self._is_current(attempt_id):
-                    return
-                deadline = self._attempt.deadline
-            timeout = _REAP_S if deadline is None else deadline - self._clock()
-            status = process.wait(max(timeout, 0.0))
-            if status is not None:
-                logged_in = status == 0 and self._logged_in(attempt_id)
-                with self._changed:
-                    if self._is_current(attempt_id):
-                        self._apply(ProcessExited(status, logged_in, process.output()))
-                return
-            with self._changed:
+                exited.append(status)
+                self._changed.notify_all()
+
+        threading.Thread(target=reap, name=f"login-{attempt_id}-reap", daemon=True).start()
+        with self._changed:
+            while not exited:
                 if not self._is_current(attempt_id):
                     return
                 deadline = self._attempt.deadline
                 if deadline is None:
-                    return  # ended elsewhere and the process did not go: nothing to wait for
-                if self._clock() >= deadline:
+                    return  # ended elsewhere (shutdown): it killed the process, the reaper reaps it
+                remaining = deadline - self._clock()
+                if remaining <= 0:
                     process.kill()
                     self._apply(DeadlinePassed(process.output()))
-            # loop: reap the killed process, or wait to a deadline that moved
+                    return
+                self._changed.wait(remaining)
+        status = exited[0]
+        logged_in = status == 0 and self._logged_in(attempt_id)
+        with self._changed:
+            if self._is_current(attempt_id):
+                self._apply(ProcessExited(status, logged_in, process.output()))
 
     def _logged_in(self, attempt_id: str) -> bool:
         try:

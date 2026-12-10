@@ -30,6 +30,7 @@ from klaude_api.__main__ import InterpreterNotIsolated, main, require_isolated
 from klaude_api.process import PipeLoginProcess
 from klaude_api.service import LoginService
 from klaude_api.web import Request, Router
+from tests.api.listeners import listening_on_all_interfaces
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -188,9 +189,7 @@ def test_sign_in_on_builds_the_service_and_sigterm_shuts_it_down(
 
 @pytest.mark.usefixtures("restore_sigterm")
 def test_a_port_in_use_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    with closing(socket.socket()) as taken:
-        taken.bind(("0.0.0.0", 0))  # noqa: S104 - the address serve() binds
-        taken.listen()
+    with closing(listening_on_all_interfaces()) as taken:
         environ = environ_for(tmp_path, port=free_port(), metrics_port=taken.getsockname()[1])
         with pytest.raises(SystemExit) as exited:
             main(environ=environ, flags=Flags())

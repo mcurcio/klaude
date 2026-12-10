@@ -52,12 +52,12 @@ class LoginProcess(Protocol):
         """Writes code.value + '\\n' and flushes; stdin stays open."""
         ...
 
-    def wait(self, timeout_s: float) -> int | None:
-        """The exit status, or None at the timeout."""
+    def wait(self, timeout_s: float | None) -> int | None:
+        """The exit status, or None at the timeout; a None timeout waits for the exit."""
         ...
 
     def kill(self) -> None:
-        """SIGTERM to the process group, SIGKILL after 2 s; idempotent."""
+        """SIGTERM to the process group, SIGKILL to the group after 2 s; idempotent."""
         ...
 
 
@@ -168,9 +168,9 @@ class PipeLoginProcess:
             stdin.write((code.value + "\n").encode("ascii"))
             stdin.flush()
 
-    def wait(self, timeout_s: float) -> int | None:
+    def wait(self, timeout_s: float | None) -> int | None:
         try:
-            status = self._popen.wait(max(timeout_s, 0.0))
+            status = self._popen.wait(None if timeout_s is None else max(timeout_s, 0.0))
         except subprocess.TimeoutExpired:
             return None
         # The process is gone: nothing more can be written to it.
@@ -193,8 +193,9 @@ class PipeLoginProcess:
         timer.start()
 
     def _kill_hard(self) -> None:
-        if self._popen.poll() is None:
-            self._signal_group(signal.SIGKILL)
+        # The whole group, even when the leader has gone: a child it started
+        # may have ignored the SIGTERM.
+        self._signal_group(signal.SIGKILL)
 
     def _signal_group(self, sig: signal.Signals) -> None:
         # start_new_session made the child its own process group leader.

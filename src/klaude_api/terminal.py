@@ -33,8 +33,9 @@ _CSI: Final = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _ESC_PAIR: Final = re.compile(r"\x1b[\x20-\x7e]?")
 # Every C0 and C1 control character and DEL, except the newline.
 _CONTROL: Final = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
-# An https URL ends at whitespace, a quote, '<', '>', ESC or BEL.
-_HTTPS_URL: Final = re.compile(r"https://[^\s\"'<>\x1b\x07]+")
+# An https URL ends at whitespace, a quote, '<' or '>', and only a URL followed by one
+# of them counts: at the end of the output so far, the CLI may not have written all of it.
+_HTTPS_URL: Final = re.compile(r"https://[^\s\"'<>\x1b\x07]+(?=[\s\"'<>])")
 
 
 def strip_ansi(text: str) -> str:
@@ -61,7 +62,9 @@ def find_login_url(raw: str) -> str | None:
 
     Candidates, in order: every OSC 8 hyperlink target in the RAW output, then
     every https URL in strip_ansi(raw). A URL ends at whitespace, a quote,
-    '<', '>', ESC or BEL. Allowed: scheme https, no userinfo, no port, host
+    '<' or '>', and one that runs to the end of the output is not a candidate
+    yet (a write split across reads would give a truncated link); an OSC 8
+    target is complete only with its terminator. Allowed: scheme https, no userinfo, no port, host
     (lower-cased) in LOGIN_HOSTS, path containing '/oauth/authorize'.
     """
     candidates = [m.group(1) for m in _OSC8.finditer(raw)]

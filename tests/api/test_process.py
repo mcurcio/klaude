@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import time
 from typing import TYPE_CHECKING
 
@@ -127,3 +129,32 @@ def test_output_is_bounded(tmp_path: Path) -> None:
 def test_a_missing_binary_is_a_spawn_error(tmp_path: Path) -> None:
     with pytest.raises(SpawnError):
         PipeLoginProcess.spawn(tmp_path / "missing", claude_home=tmp_path)
+
+
+def test_kill_reaches_a_child_that_ignores_sigterm_after_the_cli_exits(tmp_path: Path) -> None:
+    # The CLI goes on SIGTERM; a child it started ignores it and must still be
+    # stopped by the SIGKILL to the group.
+    script = tmp_path / "claude"
+    script.write_text(
+        "#!/bin/sh\n"
+        # The child writes its pid only once it ignores SIGTERM.
+        'sh -c \'trap "" TERM; echo $$ > "$HOME/child.pid"; exec sleep 60\' &\n'
+        'while [ ! -s "$HOME/child.pid" ]; do sleep 0.05; done\n'
+        "echo ready\n"
+        "exec sleep 60\n"
+    )
+    script.chmod(0o755)
+    process = PipeLoginProcess.spawn(script, claude_home=tmp_path)
+    assert wait_for_text(process, "ready")
+    child = int((tmp_path / "child.pid").read_text())
+    process.kill()
+    assert process.wait(WAIT_S) is not None
+    end = time.monotonic() + WAIT_S
+    while time.monotonic() < end:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    os.kill(child, signal.SIGKILL)
+    pytest.fail("the child that ignored SIGTERM outlived kill()")

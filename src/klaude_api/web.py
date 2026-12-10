@@ -12,9 +12,11 @@ a path's query or a body.
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import re
+import socket
 import sys
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -53,8 +55,13 @@ SECURITY_HEADERS: Final[tuple[tuple[str, str], ...]] = (
 )
 
 _JSON: Final = "application/json"
-# IPv4 only: an IPv6-only cluster cannot reach the API (a known limit).
-_ALL_INTERFACES: Final = "0.0.0.0"  # noqa: S104 - the pod's network policy decides who reaches it
+# Every interface, IPv6 and IPv4 on one dual-stack socket (the kubelet probes the pod's primary IP, which is IPv6
+# on an IPv6-only or IPv6-first cluster); IPv4 alone where the kernel has no IPv6. The pod's network policy
+# decides who reaches it.
+_ALL_INTERFACES_V6: Final = "::"
+_ALL_INTERFACES_V4: Final = "0.0.0.0"  # noqa: S104
+# The errors of a kernel without IPv6, the only ones that fall back to IPv4.
+_NO_IPV6: Final = frozenset({errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT})
 _SOCKET_TIMEOUT_S: Final = 10.0
 _PARAM: Final = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _LITERAL: Final = re.compile(r"[A-Za-z0-9._~-]+")
@@ -299,6 +306,16 @@ def _handler_class(router: Router, log: Callable[[str], None]) -> type[BaseHTTPR
     return _Handler
 
 
+class _DualStackServer(ThreadingHTTPServer):
+    """An IPv6 listener that also takes IPv4 (as IPv4-mapped peers, which the loopback guard maps back)."""
+
+    address_family = socket.AF_INET6
+
+    def server_bind(self) -> None:
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
 def make_server(router: Router, *, host: str, port: int, log: Callable[[str], None]) -> ThreadingHTTPServer:
     """The handler reads at most MAX_BODY_BYTES, by Content-Length. A larger
     body -> 413 payload_too_large, left unread. A body without a length on an
@@ -307,13 +324,24 @@ def make_server(router: Router, *, host: str, port: int, log: Callable[[str], No
     Each connection gets a 10 s socket timeout. The only log line is
     'request <METHOD> <route name> <status>'. Threads are daemon threads.
     """
-    server = ThreadingHTTPServer((host, port), _handler_class(router, log))
+    server_class = _DualStackServer if ":" in host else ThreadingHTTPServer
+    server = server_class((host, port), _handler_class(router, log))
     server.daemon_threads = True
     return server
 
 
+def _bind_all_interfaces(router: Router, port: int, log: Callable[[str], None]) -> ThreadingHTTPServer:
+    try:
+        return make_server(router, host=_ALL_INTERFACES_V6, port=port, log=log)
+    except OSError as exc:
+        if exc.errno not in _NO_IPV6:
+            raise
+    return make_server(router, host=_ALL_INTERFACES_V4, port=port, log=log)
+
+
 def serve(listeners: Sequence[tuple[Router, int]], *, log: Callable[[str], None]) -> NoReturn:
-    """Serves each (router, port) on 0.0.0.0, each on its own daemon thread,
+    """Serves each (router, port) on every interface (IPv6 and IPv4; IPv4 alone
+    without IPv6), each on its own daemon thread,
     and blocks the calling thread forever (a signal handler ends it).
 
     Every listener is bound with make_server before any is served: an OSError
@@ -323,7 +351,7 @@ def serve(listeners: Sequence[tuple[Router, int]], *, log: Callable[[str], None]
     servers: list[ThreadingHTTPServer] = []
     try:
         for router, port in listeners:
-            servers.append(make_server(router, host=_ALL_INTERFACES, port=port, log=log))
+            servers.append(_bind_all_interfaces(router, port, log))
     except OSError:
         for server in servers:
             server.server_close()
