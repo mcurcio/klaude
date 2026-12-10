@@ -85,7 +85,8 @@ Signing in is the only setup step. The sign-in routes are off by default, so sig
 kubectl exec -it deploy/<release name> -n <namespace> -c server -- claude auth login
 ```
 
-The server then starts Remote Control by itself and shows up in the Claude apps.
+The server then starts Remote Control by itself and should show up in the Claude apps; if it does not, the server
+container's log says why.
 
 **Signing in also turns on Remote Control for this server.** klaude answers Claude Code's own "Enable Remote
 Control?" and workspace-trust questions for you, so there is no second confirmation: the claude.ai account that
