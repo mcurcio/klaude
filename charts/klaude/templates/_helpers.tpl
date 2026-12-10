@@ -100,12 +100,14 @@ headers omitted when empty.
 {{- end -}}
 
 {{/*
-The API's KLAUDE_API_ALLOWED_HOSTS: the Service's DNS names (<svc>, <svc>.<ns>, <svc>.<ns>.svc,
-<svc>.<ns>.svc.<clusterDomain>), then api.allowedHosts, comma-separated. The API adds loopback and the pod's IPs.
+The API's KLAUDE_API_ALLOWED_HOSTS: the Service's DNS names (<svc>, <svc>.<ns>.svc, <svc>.<ns>.svc.<clusterDomain>),
+then api.allowedHosts, comma-separated. The API adds loopback and the pod's IPs. Never <svc>.<ns>: with a namespace
+that is a public top-level domain (ai, dev, io...) it is a registrable internet name whose owner could re-point it
+at the API (DNS rebinding).
 */}}
 {{- define "klaude.apiAllowedHosts" -}}
 {{- $service := include "klaude.fullname" . -}}
 {{- $namespace := .Release.Namespace -}}
-{{- $hosts := list $service (printf "%s.%s" $service $namespace) (printf "%s.%s.svc" $service $namespace) (printf "%s.%s.svc.%s" $service $namespace .Values.clusterDomain) -}}
+{{- $hosts := list $service (printf "%s.%s.svc" $service $namespace) (printf "%s.%s.svc.%s" $service $namespace .Values.clusterDomain) -}}
 {{- concat $hosts .Values.api.allowedHosts | uniq | join "," -}}
 {{- end -}}

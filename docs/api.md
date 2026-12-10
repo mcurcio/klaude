@@ -21,10 +21,16 @@ one `Host` is, with any port or none:
 - `localhost` or a loopback address (`kubectl port-forward`, a caller inside the pod);
 - one of the pod's own IP addresses (the chart reads them from the downward API's `status.podIPs`): the kubelet's
   probes and a PodMonitor's scrape name the pod's IP;
-- one of the Service's names: `<service>`, `<service>.<namespace>`, `<service>.<namespace>.svc` and
-  `<service>.<namespace>.svc.<clusterDomain>`;
-- an entry of the chart value `api.allowedHosts`: every other name clients use, such as your authenticating
-  proxy's public host name when it passes that on as `Host`.
+- one of the Service's names: `<service>`, `<service>.<namespace>.svc` and
+  `<service>.<namespace>.svc.<clusterDomain>`. Never `<service>.<namespace>`: when the namespace is a public
+  top-level domain (`ai`, `dev`, `io`...), that is a name anyone can register on the internet and point at the
+  API's address;
+- an entry of the chart value `api.allowedHosts`: every other name or address clients use.
+
+So list in `api.allowedHosts` whatever a client names in its URL to reach the API other than the above: the
+Service's ClusterIP, a LoadBalancer Service's IP or host name, and the host name of an Ingress or a Gateway
+(HTTPRoute) in front of it, or of your authenticating proxy, when it passes that name on as `Host` (most do by
+default). Until you do, those requests get 421 `bad_host`.
 
 Names compare case-insensitively and exactly: no wildcards, and a trailing dot is a different name. Any other
 `Host` gets 421 `bad_host` (Misdirected Request: RFC 9110's status for a request this server is not configured to

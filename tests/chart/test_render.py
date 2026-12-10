@@ -271,12 +271,12 @@ def test_api_env() -> None:
         "KLAUDE_WORKSPACE_DIR": "workspace",
         "KLAUDE_API_SIGN_IN": "false",
         "KLAUDE_API_POD_IPS": {"fieldRef": {"fieldPath": "status.podIPs"}},
-        "KLAUDE_API_ALLOWED_HOSTS": "t-klaude,t-klaude.default,t-klaude.default.svc,t-klaude.default.svc.cluster.local",
+        "KLAUDE_API_ALLOWED_HOSTS": "t-klaude,t-klaude.default.svc,t-klaude.default.svc.cluster.local",
     }
 
 
 def test_api_allowed_hosts_are_the_service_names_then_the_installer_hosts() -> None:
-    """The Service's four DNS names in the release's namespace and cluster domain, then api.allowedHosts."""
+    """The Service's three DNS names in the release's namespace and cluster domain, then api.allowedHosts."""
     docs = render(
         {
             "clusterDomain": "cluster.example",
@@ -290,7 +290,6 @@ def test_api_allowed_hosts_are_the_service_names_then_the_installer_hosts() -> N
     assert _env(_container(_pod(docs), "api"))["KLAUDE_API_ALLOWED_HOSTS"] == ",".join(
         [
             name,
-            f"{name}.tools",
             f"{name}.tools.svc",
             f"{name}.tools.svc.cluster.example",
             "api.example.test",
@@ -298,6 +297,15 @@ def test_api_allowed_hosts_are_the_service_names_then_the_installer_hosts() -> N
             "2001:db8::10",
         ]
     )
+
+
+def test_api_allowed_hosts_omit_service_dot_namespace() -> None:
+    """<service>.<namespace> is no allowed host: with a namespace that is a public top-level domain it is a
+    registrable internet name, which its owner could re-point at the API (DNS rebinding)."""
+    docs = render({}, release="r", namespace="ai")
+    (service,) = by_kind(docs, "Service")
+    hosts = _env(_container(_pod(docs), "api"))["KLAUDE_API_ALLOWED_HOSTS"].split(",")
+    assert f"{service['metadata']['name']}.ai" not in hosts
 
 
 def test_hostname_from_prefix_and_version() -> None:

@@ -9,8 +9,8 @@
 #   - the Service's EndpointSlice holds the pod with its port resolved to api.port (the API is a native sidecar);
 #   - `claude --version` in the server starts with the chart's Claude Code version, and the binary is read-only;
 #   - the API's status says the next step is login and carries no sign-in attempt; the sign-in route is off (404);
-#   - the API answers a Host naming the Service (all four DNS forms) or an api.allowedHosts entry, and refuses a
-#     DNS-rebinding Host (421 bad_host);
+#   - the API answers a Host naming the Service (its three DNS forms) or an api.allowedHosts entry, and refuses a
+#     DNS-rebinding Host and <service>.<namespace>, a registrable name when the namespace is a TLD (421 bad_host);
 #   - the metrics say klaude_setup_ready{next_step="login"} 0 and klaude_setup_check_success 1, also to a Host naming
 #     the pod's IP (as a PodMonitor's scrape does);
 #   - the server logs that it is waiting for setup;
@@ -156,16 +156,17 @@ status_for_host() {
   curl -sS -o /dev/null -w '%{http_code}' -H "Host: $3" "http://127.0.0.1:$1$2"
 }
 allowed_extra=$(jq -r '.api.allowedHosts[0]' <<<"$values")
-for host in "$release" "$release.$namespace" "$release.$namespace.svc" "$release.$namespace.svc.cluster.local" \
-  "$allowed_extra"; do
+for host in "$release" "$release.$namespace.svc" "$release.$namespace.svc.cluster.local" "$allowed_extra"; do
   for named in "$host" "$host:$api_port"; do
     code=$(status_for_host "$port" /api/v1/status "$named")
     [[ "$code" == 200 ]] || fail "a Host of $named answered $code, want 200"
   done
 done
-code=$(status_for_host "$port" /api/v1/status "rebind.attacker.example:$port")
-[[ "$code" == 421 ]] || fail "a rebinding Host answered $code, want 421"
-echo "ok: the API answers the Service's names and api.allowedHosts, and refuses a rebinding Host"
+for host in "rebind.attacker.example:$port" "$release.$namespace"; do
+  code=$(status_for_host "$port" /api/v1/status "$host")
+  [[ "$code" == 421 ]] || fail "a Host of $host answered $code, want 421"
+done
+echo "ok: the API answers the Service's names and api.allowedHosts, refuses a rebinding Host and <svc>.<ns>"
 
 pod=$(kubectl -n "$namespace" get pod -l "app.kubernetes.io/instance=$release" -o jsonpath='{.items[0].metadata.name}')
 port_forward "pod/$pod" "$metrics_port"

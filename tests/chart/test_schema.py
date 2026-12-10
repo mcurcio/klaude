@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import re
+
 import pytest
 
-from tests.chart.conftest import by_kind, render, render_error
+from klaude_api.web import HostAllowlist
+from tests.chart.conftest import CHART, by_kind, render, render_error
 
 SCHEMA_ERROR = "values don't meet the specifications of the schema"
 
@@ -76,9 +80,70 @@ def test_refuses_an_allowed_host_that_is_no_dns_name_or_ip(host: str) -> None:
     _refused({"api": {"allowedHosts": [host]}})
 
 
-@pytest.mark.parametrize("host", ["api.example.test", "localhost", "192.0.2.10", "2001:db8::10", "::ffff:192.0.2.10"])
+# Colon-holding strings that are no IPv6 address (HostAllowlist.entry refuses each, so helm template must too).
+NOT_IPV6 = [
+    "::::",
+    ":::",
+    "1:::2",
+    "1::2::3",
+    ":1",
+    "1:",
+    "1:2:3:4:5:6:7",
+    "1:2:3:4:5:6:7:8:9",
+    "1:2:3:4:5:6:7::8",
+    "12345::",
+    "g::1",
+    "::1.2.3",
+    "::1.2.3.256",
+    "::1.2.3.04",
+    "::1.2.3.4:5",
+    "1.2.3.4::",
+    "1:2:3:4:5:6:7:1.2.3.4",
+    "::ffff:1.2.3.4.5",
+]
+IPV6 = [
+    "::",
+    "::1",
+    "1::",
+    "2001:db8::10",
+    "2001:DB8::10",
+    "1:2:3:4:5:6:7:8",
+    "1::2:3:4:5:6:7",
+    "1:2:3:4:5:6::",
+    "0001:0db8:0000:0000:0000:0000:0000:0010",
+    "::ffff:192.0.2.10",
+    "64:ff9b::192.0.2.10",
+    "1:2:3:4:5:6:1.2.3.4",
+    "::1.2.3.4",
+]
+
+
+# A zone (fe80::1%eth0) never appears in a Host header unescaped, so the schema refuses it though Python parses it.
+@pytest.mark.parametrize("host", [*NOT_IPV6, "fe80::1%eth0"])
+def test_refuses_an_allowed_host_that_is_no_ipv6_address(host: str) -> None:
+    _refused({"api": {"allowedHosts": [host]}})
+
+
+@pytest.mark.parametrize("host", ["api.example.test", "localhost", "192.0.2.10", *IPV6])
 def test_accepts_an_allowed_host(host: str) -> None:
     render({"api": {"allowedHosts": [host]}})
+
+
+def test_ipv6_pattern_agrees_with_the_api() -> None:
+    """The schema's IPv6 pattern matches exactly the colon-holding entries the API's parser takes."""
+    schema = json.loads((CHART / "values.schema.json").read_text())
+    (_, ipv6) = schema["properties"]["api"]["properties"]["allowedHosts"]["items"]["anyOf"]
+    pattern = re.compile(ipv6["pattern"])
+
+    def parsed(host: str) -> bool:
+        try:
+            HostAllowlist.entry(host)
+        except ValueError:
+            return False
+        return True
+
+    for host in [*NOT_IPV6, *IPV6]:
+        assert bool(pattern.fullmatch(host)) == parsed(host), host
 
 
 @pytest.mark.parametrize("domain", ["", "cluster.local.", "Cluster.Local", "-cluster"])

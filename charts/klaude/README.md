@@ -57,7 +57,7 @@ then finish the setup as the project README describes ("Finishing the setup").
 Whoever opens that link approves it with their own claude.ai account and then controls this server: its
 Remote Control sessions, its git token and its MCP servers' keys. Enable the routes only behind your own
 authentication: an authenticating proxy in front of the Service, with `networkPolicy.apiFrom` admitting only
-that proxy (and its public host name in `api.allowedHosts` when it passes that on as `Host`). A NetworkPolicy is only enforced when the cluster's network plugin supports NetworkPolicy.
+that proxy (and its public host name in `api.allowedHosts` when it passes that on as `Host`; so too a ClusterIP, LoadBalancer IP, Ingress or Gateway name that clients use). A NetworkPolicy is only enforced when the cluster's network plugin supports NetworkPolicy.
 
 ## Values
 
@@ -90,7 +90,7 @@ that proxy (and its public host name in `api.allowedHosts` when it passes that o
 | `api.image.digest` | string | the release's image | `sha256:<64 hex>`; when set the image is pulled by digest. `""` pulls by tag. |
 | `api.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
 | `api.port` | integer | `8080` | Health, status and (when enabled) the sign-in routes; the Service sends `service.port` here. |
-| `api.allowedHosts` | list of string | `[]` | Every other `Host` the API answers, e.g. your authenticating proxy's public host name: DNS names (lower case) or IP addresses, no port (any port is accepted). The API always answers `localhost`, loopback addresses, the pod's own IPs and the Service's names (`<service>`, `<service>.<namespace>`, `<service>.<namespace>.svc`, `<service>.<namespace>.svc.<clusterDomain>`); any other `Host` gets 421 `bad_host`, a DNS-rebinding defence ([docs/api.md](../../docs/api.md#the-host-header)). |
+| `api.allowedHosts` | list of string | `[]` | Every other `Host` the API answers: DNS names (lower case) or IP addresses, no port (any port is accepted). List every name or address a client uses in its URL to reach the API: the Service's ClusterIP, a LoadBalancer Service's IP or host name, and the host name of an Ingress, a Gateway (HTTPRoute) or your authenticating proxy that passes it on as `Host`. The API always answers `localhost`, loopback addresses, the pod's own IPs and the Service's names `<service>`, `<service>.<namespace>.svc` and `<service>.<namespace>.svc.<clusterDomain>` (never `<service>.<namespace>`, which with a namespace such as `ai` or `dev` is a registrable internet name); any other `Host` gets 421 `bad_host`, a DNS-rebinding defence ([docs/api.md](../../docs/api.md#the-host-header)). |
 | `api.signIn.enabled` | boolean | `false` | The routes that start a sign-in. See the warning above. |
 | `api.resources` | ResourceRequirements | requests 50m CPU, 128Mi memory; limit 1Gi memory | The API container's resources (a sign-in runs Claude Code inside it). |
 | `install.resources` | ResourceRequirements | requests 50m CPU, 64Mi memory; limit 256Mi memory | The install step's resources. |

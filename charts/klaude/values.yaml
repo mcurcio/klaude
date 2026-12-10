@@ -88,9 +88,11 @@ api:
   port: 8080
   # The API answers only requests whose Host names it (a DNS-rebinding defence); any other gets 421 bad_host.
   # It always answers for localhost, loopback addresses, the pod's own IPs (the kubelet's probes, a PodMonitor's
-  # scrape) and the Service's names (<service>, <service>.<namespace>, <service>.<namespace>.svc and
-  # <service>.<namespace>.svc.<clusterDomain>). List here every other name clients use to reach it, e.g. your
-  # authenticating proxy's public host name: DNS names or IP addresses, without a port (any port is accepted).
+  # scrape) and the Service's names (<service>, <service>.<namespace>.svc and <service>.<namespace>.svc.<clusterDomain>;
+  # never <service>.<namespace>, a registrable internet name when the namespace is a TLD such as ai or dev). List
+  # here every other name or address clients use to reach it: the Service's ClusterIP, a LoadBalancer IP, an Ingress
+  # or Gateway host name, your authenticating proxy's public host name. DNS names or IP addresses, without a port
+  # (any port is accepted).
   allowedHosts: []
   signIn:
     # The routes that start a sign-in. Whoever opens the link they return approves it with their own claude.ai
