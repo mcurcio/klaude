@@ -1,0 +1,481 @@
+"""The rendered objects' shapes, through the real `helm template`."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+import pytest
+import yaml
+
+from tests.chart.conftest import CHART, by_kind, render, render_error
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+CI_VALUES = sorted((CHART / "ci").glob("*.yaml"))
+DEFAULT_KINDS = {"ServiceAccount", "PersistentVolumeClaim", "Service", "Deployment", "NetworkPolicy"}
+CHART_VALUES: dict[str, Any] = yaml.safe_load((CHART / "values.yaml").read_text())
+
+
+def _pod(docs: list[dict[str, Any]]) -> dict[str, Any]:
+    (deployment,) = by_kind(docs, "Deployment")
+    pod: dict[str, Any] = deployment["spec"]["template"]["spec"]
+    return pod
+
+
+def _container(pod: dict[str, Any], name: str) -> dict[str, Any]:
+    (container,) = [c for c in pod["initContainers"] + pod["containers"] if c["name"] == name]
+    found: dict[str, Any] = container
+    return found
+
+
+def _env(container: dict[str, Any]) -> dict[str, Any]:
+    return {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
+
+
+def _mounts(container: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {m["name"]: m for m in container["volumeMounts"]}
+
+
+# -- A1: which objects ------------------------------------------------------------
+
+
+def test_defaults_render_exactly_the_base_objects() -> None:
+    assert sorted(d["kind"] for d in render()) == sorted(DEFAULT_KINDS)
+
+
+@pytest.mark.parametrize("values_file", CI_VALUES, ids=[p.name for p in CI_VALUES])
+def test_ci_values_render_only_known_kinds(values_file: Path) -> None:
+    kinds = {d["kind"] for d in render(yaml.safe_load(values_file.read_text()))}
+    assert kinds <= DEFAULT_KINDS | {"PodMonitor"}
+    assert not kinds & {"Ingress", "HTTPRoute", "Gateway", "PrometheusRule"}
+
+
+def test_every_object_carries_the_labels_and_full_name() -> None:
+    for doc in render(release="demo"):
+        labels = doc["metadata"]["labels"]
+        assert labels["app.kubernetes.io/name"] == "klaude"
+        assert labels["app.kubernetes.io/instance"] == "demo"
+        assert labels["app.kubernetes.io/managed-by"] == "Helm"
+        assert labels["app.kubernetes.io/version"] == "0.0.0"
+        assert labels["helm.sh/chart"] == "klaude-0.0.0"
+        assert doc["metadata"]["name"].startswith("demo-klaude")
+
+
+@pytest.mark.parametrize(
+    ("release", "values", "fullname"),
+    [
+        ("demo", {}, "demo-klaude"),
+        ("my-klaude", {}, "my-klaude"),
+        ("demo", {"nameOverride": "assistant"}, "demo-assistant"),
+        ("demo", {"fullnameOverride": "assistant"}, "assistant"),
+    ],
+)
+def test_full_name(release: str, values: dict[str, object], fullname: str) -> None:
+    (service,) = by_kind(render(values, release=release), "Service")
+    assert service["metadata"]["name"] == fullname
+
+
+# -- A2: sign-in routes off by default -------------------------------------------------
+
+
+def test_sign_in_off_by_default() -> None:
+    api = _container(_pod(render()), "api")
+    assert _env(api)["KLAUDE_API_SIGN_IN"] == "false"
+    mounts = _mounts(api)
+    assert mounts["home"]["readOnly"] is True
+    assert "claude" not in mounts
+
+
+def test_sign_in_on() -> None:
+    api = _container(_pod(render({"api": {"signIn": {"enabled": True}}})), "api")
+    assert _env(api)["KLAUDE_API_SIGN_IN"] == "true"
+    mounts = _mounts(api)
+    assert mounts["home"]["readOnly"] is False
+    assert mounts["claude"] == {"name": "claude", "mountPath": "/opt/klaude/claude", "readOnly": True}
+
+
+# -- A4: pod shape and security ------------------------------------------------------
+
+
+def test_one_replica_recreated() -> None:
+    (deployment,) = by_kind(render(), "Deployment")
+    assert deployment["spec"]["replicas"] == 1
+    assert deployment["spec"]["strategy"] == {"type": "Recreate"}
+
+
+def test_pod_security() -> None:
+    pod = _pod(render())
+    assert pod["securityContext"] == {
+        "runAsUser": 10001,
+        "runAsGroup": 10001,
+        "runAsNonRoot": True,
+        "fsGroup": 10001,
+        "fsGroupChangePolicy": "OnRootMismatch",
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["enableServiceLinks"] is False
+    assert "hostname" not in pod
+    (account,) = by_kind(render(), "ServiceAccount")
+    assert account["automountServiceAccountToken"] is False
+    assert pod["serviceAccountName"] == account["metadata"]["name"]
+
+
+@pytest.mark.parametrize(("name", "read_only_root"), [("install", True), ("api", True), ("server", False)])
+def test_container_security(name: str, read_only_root: bool) -> None:
+    security = _container(_pod(render()), name)["securityContext"]
+    assert security["allowPrivilegeEscalation"] is False
+    assert security["capabilities"] == {"drop": ["ALL"]}
+    assert security.get("readOnlyRootFilesystem", False) is read_only_root
+
+
+def test_containers_in_order() -> None:
+    pod = _pod(render())
+    assert [c["name"] for c in pod["initContainers"]] == ["install", "api"]
+    assert [c["name"] for c in pod["containers"]] == ["server"]
+    assert "restartPolicy" not in pod["initContainers"][0]
+    assert pod["initContainers"][1]["restartPolicy"] == "Always"
+
+
+def test_api_probes_are_health_not_sign_in() -> None:
+    api = _container(_pod(render()), "api")
+    assert api["readinessProbe"] == {"httpGet": {"path": "/healthz", "port": "http"}, "periodSeconds": 10}
+    assert api["livenessProbe"] == {
+        "httpGet": {"path": "/healthz", "port": "http"},
+        "periodSeconds": 30,
+        "failureThreshold": 3,
+    }
+    assert {p["name"]: p["containerPort"] for p in api["ports"]} == {"http": 8080, "metrics": 9090}
+
+
+def test_server_has_no_probes_and_runs_the_image_command() -> None:
+    server = _container(_pod(render()), "server")
+    assert not {"readinessProbe", "livenessProbe", "startupProbe", "command", "args"} & server.keys()
+
+
+def test_volumes() -> None:
+    pod = _pod(render())
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    assert volumes["home"]["persistentVolumeClaim"] == {"claimName": "t-klaude-home"}
+    assert volumes["claude"]["emptyDir"] == {"sizeLimit": "1Gi"}
+    assert volumes["tmp"]["emptyDir"] == {"sizeLimit": "8Gi"}
+    assert volumes["api-tmp"]["emptyDir"] == {"sizeLimit": "64Mi"}
+    install = _mounts(_container(pod, "install"))
+    assert install == {"claude": {"name": "claude", "mountPath": "/opt/klaude/claude"}}
+    server = _mounts(_container(pod, "server"))
+    assert server["home"]["mountPath"] == "/home/claude"
+    assert server["tmp"]["mountPath"] == "/tmp"  # noqa: S108 - the container's own /tmp, an emptyDir
+    assert server["claude"] == {"name": "claude", "mountPath": "/opt/klaude/claude", "readOnly": True}
+
+
+def test_service_targets_the_api() -> None:
+    (service,) = by_kind(render(), "Service")
+    assert service["spec"]["type"] == "ClusterIP"
+    assert service["spec"]["ports"] == [{"name": "http", "port": 80, "targetPort": 8080, "protocol": "TCP"}]
+    assert service["spec"]["selector"] == {"app.kubernetes.io/name": "klaude", "app.kubernetes.io/instance": "t"}
+
+
+def test_service_target_port_is_the_api_port_number() -> None:
+    """A number: before 1.33 a named targetPort never resolves against a native sidecar's ports."""
+    (service,) = by_kind(render({"api": {"port": 8181}}), "Service")
+    (port,) = service["spec"]["ports"]
+    assert type(port["targetPort"]) is int
+    assert port["targetPort"] == 8181
+    api = _container(_pod(render({"api": {"port": 8181}})), "api")
+    assert {"name": "http", "containerPort": 8181, "protocol": "TCP"} in api["ports"]
+
+
+def test_service_publishes_the_pod_while_not_ready() -> None:
+    """The API stays reachable while the server container restarts (pod readiness needs every container)."""
+    (service,) = by_kind(render(), "Service")
+    assert service["spec"]["publishNotReadyAddresses"] is True
+
+
+def test_one_port_for_api_and_metrics_is_refused() -> None:
+    assert "api.port and metrics.port must differ" in render_error({"metrics": {"port": 8080}})
+
+
+@pytest.mark.parametrize(
+    ("values", "name"),
+    [
+        ({}, "KLAUDE_WORKSPACE_DIR"),
+        ({}, "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"),
+        ({}, "KLAUDE_MCP_SERVERS"),
+        ({"git": {"authorName": "alice"}}, "GIT_COMMITTER_NAME"),
+        ({"git": {"authorEmail": "alice@example.com"}}, "GIT_AUTHOR_EMAIL"),
+        ({"git": {"tokenSecret": {"name": "gh", "key": "pat"}}}, "GH_TOKEN"),
+    ],
+)
+def test_extra_env_cannot_override_what_the_chart_sets(values: dict[str, object], name: str) -> None:
+    error = render_error({**values, "server": {"extraEnv": [{"name": name, "value": "x"}]}})
+    assert f"server.extraEnv must not set {name}" in error
+
+
+def test_extra_env_may_set_a_git_name_the_chart_leaves_unset() -> None:
+    server = _container(_pod(render({"server": {"extraEnv": [{"name": "GH_TOKEN", "value": "x"}]}})), "server")
+    assert server["env"][-1] == {"name": "GH_TOKEN", "value": "x"}
+
+
+# -- A5: persistence -------------------------------------------------------------------
+
+
+def test_default_home_claim_is_kept_on_uninstall() -> None:
+    (claim,) = by_kind(render(), "PersistentVolumeClaim")
+    assert claim["metadata"]["name"] == "t-klaude-home"
+    assert claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    assert claim["spec"]["accessModes"] == ["ReadWriteOnce"]
+    assert claim["spec"]["resources"] == {"requests": {"storage": "20Gi"}}
+    assert "storageClassName" not in claim["spec"]
+
+
+def test_storage_class() -> None:
+    (claim,) = by_kind(render({"persistence": {"storageClass": "fast"}}), "PersistentVolumeClaim")
+    assert claim["spec"]["storageClassName"] == "fast"
+
+
+def test_existing_claim_is_mounted_and_none_created() -> None:
+    docs = render({"persistence": {"existingClaim": "my-home"}})
+    assert not by_kind(docs, "PersistentVolumeClaim")
+    volumes = {v["name"]: v for v in _pod(docs)["volumes"]}
+    assert volumes["home"]["persistentVolumeClaim"] == {"claimName": "my-home"}
+
+
+# -- A6: the environment contract ------------------------------------------------------------
+
+
+def test_install_env_from_claude_code_values() -> None:
+    install = _container(_pod(render()), "install")
+    assert install["command"] == ["/usr/local/bin/klaude-install-claude"]
+    code = CHART_VALUES["claudeCode"]
+    assert _env(install) == {
+        "KLAUDE_CLAUDE_VERSION": code["version"],
+        "KLAUDE_CLAUDE_SHA256_AMD64": code["sha256"]["amd64"],
+        "KLAUDE_CLAUDE_SHA256_ARM64": code["sha256"]["arm64"],
+        "KLAUDE_CLAUDE_DOWNLOAD_BASE_URL": code["downloadBaseUrl"],
+    }
+
+
+def test_install_env_omits_an_unset_checksum() -> None:
+    install = _container(_pod(render({"claudeCode": {"sha256": {"arm64": None}}})), "install")
+    assert "KLAUDE_CLAUDE_SHA256_ARM64" not in _env(install)
+
+
+def test_api_env() -> None:
+    api = _container(_pod(render({"api": {"port": 8081}, "metrics": {"port": 9091}})), "api")
+    assert _env(api) == {
+        "KLAUDE_API_PORT": "8081",
+        "KLAUDE_API_METRICS_PORT": "9091",
+        "KLAUDE_API_CLAUDE_HOME": "/home/claude",
+        "KLAUDE_WORKSPACE_DIR": "workspace",
+        "KLAUDE_API_SIGN_IN": "false",
+        "KLAUDE_API_POD_IPS": {"fieldRef": {"fieldPath": "status.podIPs"}},
+        "KLAUDE_API_ALLOWED_HOSTS": "t-klaude,t-klaude.default.svc,t-klaude.default.svc.cluster.local",
+    }
+
+
+def test_api_allowed_hosts_are_the_service_names_then_the_installer_hosts() -> None:
+    """The Service's three DNS names in the release's namespace and cluster domain, then api.allowedHosts."""
+    docs = render(
+        {
+            "clusterDomain": "cluster.example",
+            "api": {"allowedHosts": ["api.example.test", "192.0.2.10", "2001:db8::10"]},
+        },
+        release="r",
+        namespace="tools",
+    )
+    (service,) = by_kind(docs, "Service")
+    name = service["metadata"]["name"]
+    assert _env(_container(_pod(docs), "api"))["KLAUDE_API_ALLOWED_HOSTS"] == ",".join(
+        [
+            name,
+            f"{name}.tools.svc",
+            f"{name}.tools.svc.cluster.example",
+            "api.example.test",
+            "192.0.2.10",
+            "2001:db8::10",
+        ]
+    )
+
+
+def test_api_allowed_hosts_omit_service_dot_namespace() -> None:
+    """<service>.<namespace> is no allowed host: with a namespace that is a public top-level domain it is a
+    registrable internet name, which its owner could re-point at the API (DNS rebinding)."""
+    docs = render({}, release="r", namespace="ai")
+    (service,) = by_kind(docs, "Service")
+    hosts = _env(_container(_pod(docs), "api"))["KLAUDE_API_ALLOWED_HOSTS"].split(",")
+    assert f"{service['metadata']['name']}.ai" not in hosts
+
+
+def test_hostname_from_prefix_and_version() -> None:
+    pod = _pod(render({"server": {"hostnamePrefix": "h"}}))
+    assert pod["hostname"] == "h-" + CHART_VALUES["claudeCode"]["version"].replace(".", "-")
+    assert pod["hostname"] == "h-2-1-332"
+
+
+def test_server_env_defaults() -> None:
+    server = _container(_pod(render()), "server")
+    assert server["env"] == [
+        {"name": "KLAUDE_WORKSPACE_DIR", "value": "workspace"},
+        {"name": "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX", "value": "t-klaude"},
+        {"name": "KLAUDE_MCP_SERVERS", "value": "{}"},
+    ]
+
+
+def test_session_name_prefix() -> None:
+    server = _container(_pod(render({"server": {"sessionNamePrefix": "alice"}})), "server")
+    assert _env(server)["CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"] == "alice"
+
+
+def test_mcp_servers_json() -> None:
+    values = {
+        "mcpServers": {
+            "tools": {"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer ${TOOLS_API_KEY}"}},
+            "docs": {"url": "https://docs.example.com/mcp"},
+        }
+    }
+    server = _container(_pod(render(values)), "server")
+    assert json.loads(_env(server)["KLAUDE_MCP_SERVERS"]) == {
+        "tools": {
+            "type": "http",
+            "url": "https://mcp.example.com/mcp",
+            "headers": {"Authorization": "Bearer ${TOOLS_API_KEY}"},
+        },
+        "docs": {"type": "http", "url": "https://docs.example.com/mcp"},
+    }
+
+
+def test_git_identity_token_and_extra_env_last() -> None:
+    values = {
+        "git": {
+            "authorName": "Alice Example",
+            "authorEmail": "alice@example.com",
+            "tokenSecret": {"name": "gh", "key": "pat"},
+        },
+        "server": {
+            "extraEnv": [
+                {"name": "A", "value": "1"},
+                {"name": "B", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}},
+            ]
+        },
+    }
+    server = _container(_pod(render(values)), "server")
+    token = {"secretKeyRef": {"name": "gh", "key": "pat"}}
+    assert server["env"][3:] == [
+        {"name": "GIT_AUTHOR_NAME", "value": "Alice Example"},
+        {"name": "GIT_COMMITTER_NAME", "value": "Alice Example"},
+        {"name": "GIT_AUTHOR_EMAIL", "value": "alice@example.com"},
+        {"name": "GIT_COMMITTER_EMAIL", "value": "alice@example.com"},
+        {"name": "GH_TOKEN", "valueFrom": token},
+        {"name": "GITHUB_TOKEN", "valueFrom": token},
+        {"name": "A", "value": "1"},
+        {"name": "B", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}},
+    ]
+
+
+@pytest.mark.parametrize("name", ["install", "api", "server"])
+def test_image_tag_defaults_to_app_version(name: str) -> None:
+    image = _container(_pod(render()), name)["image"]
+    repository = "klaude-api" if name == "api" else "klaude-server"
+    assert image == f"ghcr.io/mcurcio/{repository}:0.0.0"
+
+
+def test_image_digest() -> None:
+    digest = "sha256:" + "0" * 64
+    pod = _pod(render({"server": {"image": {"tag": "1.2.3", "digest": digest}}, "api": {"image": {"digest": digest}}}))
+    assert _container(pod, "server")["image"] == f"ghcr.io/mcurcio/klaude-server:1.2.3@{digest}"
+    assert _container(pod, "install")["image"] == f"ghcr.io/mcurcio/klaude-server:1.2.3@{digest}"
+    assert _container(pod, "api")["image"].endswith(f"@{digest}")
+
+
+# -- NetworkPolicy and PodMonitor ----------------------------------------------------------------
+
+
+def test_network_policy_admits_nothing_by_default() -> None:
+    (policy,) = by_kind(render(), "NetworkPolicy")
+    assert policy["spec"] == {
+        "podSelector": {"matchLabels": {"app.kubernetes.io/name": "klaude", "app.kubernetes.io/instance": "t"}},
+        "policyTypes": ["Ingress"],
+        "ingress": [],
+    }
+
+
+def test_network_policy_peers() -> None:
+    proxy = {"podSelector": {"matchLabels": {"app": "proxy"}}}
+    scraper = {"namespaceSelector": {"matchLabels": {"name": "monitoring"}}}
+    (policy,) = by_kind(render({"networkPolicy": {"apiFrom": [proxy], "metricsFrom": [scraper]}}), "NetworkPolicy")
+    assert policy["spec"]["ingress"] == [
+        {"from": [proxy], "ports": [{"protocol": "TCP", "port": 8080}]},
+        {"from": [scraper], "ports": [{"protocol": "TCP", "port": 9090}]},
+    ]
+    (policy,) = by_kind(render({"networkPolicy": {"metricsFrom": [scraper]}}), "NetworkPolicy")
+    assert policy["spec"]["ingress"] == [{"from": [scraper], "ports": [{"protocol": "TCP", "port": 9090}]}]
+
+
+def test_network_policy_disabled() -> None:
+    assert not by_kind(render({"networkPolicy": {"enabled": False}}), "NetworkPolicy")
+
+
+def test_pod_monitor() -> None:
+    values = {"metrics": {"podMonitor": {"enabled": True, "interval": "30s", "labels": {"release": "prom"}}}}
+    (monitor,) = by_kind(render(values), "PodMonitor")
+    assert monitor["apiVersion"] == "monitoring.coreos.com/v1"
+    assert monitor["metadata"]["labels"]["release"] == "prom"
+    assert monitor["metadata"]["labels"]["app.kubernetes.io/instance"] == "t"
+    assert monitor["spec"] == {
+        "selector": {"matchLabels": {"app.kubernetes.io/name": "klaude", "app.kubernetes.io/instance": "t"}},
+        "podMetricsEndpoints": [{"port": "metrics", "path": "/metrics", "interval": "30s"}],
+    }
+
+
+def test_pod_monitor_without_interval() -> None:
+    (monitor,) = by_kind(render({"metrics": {"podMonitor": {"enabled": True}}}), "PodMonitor")
+    assert monitor["spec"]["podMetricsEndpoints"] == [{"port": "metrics", "path": "/metrics"}]
+
+
+AFFINITY = {
+    "nodeAffinity": {
+        "requiredDuringSchedulingIgnoredDuringExecution": {
+            "nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "topology.kubernetes.io/zone", "operator": "In", "values": ["a"]}]}
+            ]
+        }
+    }
+}
+
+
+def test_annotations_and_scheduling() -> None:
+    values = {
+        "deploymentAnnotations": {"a": "1"},
+        "podAnnotations": {"b": "2"},
+        "nodeSelector": {"kubernetes.io/arch": "arm64"},
+        "tolerations": [{"key": "k", "operator": "Exists"}],
+        "imagePullSecrets": [{"name": "creds"}],
+        "podLabels": {"team": "dev"},
+        "affinity": AFFINITY,
+        "priorityClassName": "high",
+    }
+    (deployment,) = by_kind(render(values), "Deployment")
+    assert deployment["metadata"]["annotations"] == {"a": "1"}
+    assert deployment["spec"]["template"]["metadata"]["annotations"] == {"b": "2"}
+    pod = deployment["spec"]["template"]["spec"]
+    assert pod["nodeSelector"] == {"kubernetes.io/arch": "arm64"}
+    assert pod["tolerations"] == [{"key": "k", "operator": "Exists"}]
+    assert pod["imagePullSecrets"] == [{"name": "creds"}]
+    assert pod["affinity"] == AFFINITY
+    assert pod["priorityClassName"] == "high"
+    labels = deployment["spec"]["template"]["metadata"]["labels"]
+    assert labels["team"] == "dev"
+    assert deployment["spec"]["selector"]["matchLabels"].items() <= labels.items()
+
+
+@pytest.mark.parametrize("key", ["app.kubernetes.io/name", "app.kubernetes.io/instance"])
+def test_pod_labels_cannot_change_the_selector(key: str) -> None:
+    assert f"podLabels must not set {key}" in render_error({"podLabels": {key: "other"}})
+
+
+def test_no_scheduling_extras_by_default() -> None:
+    pod = _pod(render())
+    assert "affinity" not in pod
+    assert "priorityClassName" not in pod

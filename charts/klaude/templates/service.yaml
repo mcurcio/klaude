@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "klaude.fullname" . }}
+  labels:
+    {{- include "klaude.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  # The API answers whether or not the server container is running; pod readiness needs every container, so a
+  # restarting server would otherwise take the API (status, sign-in page) off the Service when it matters most.
+  publishNotReadyAddresses: true
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      # A number, not the port's name: the API is a native sidecar (an init container), and Kubernetes resolves a
+      # named targetPort against init-container ports only from 1.33, above the chart's kubeVersion floor.
+      targetPort: {{ .Values.api.port }}
+      protocol: TCP
+  selector:
+    {{- include "klaude.selectorLabels" . | nindent 4 }}

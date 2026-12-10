@@ -1,0 +1,9 @@
+# chart-testing (`ct lint --config ct.yaml`, CI's chart job): lints the one chart, with every ci/*-values.yaml.
+# The chart's version is the release's (Chart.yaml keeps 0.0.0), so no version-increment check.
+chart-dirs:
+  - charts
+charts:
+  - charts/klaude
+target-branch: main
+check-version-increment: false
+validate-maintainers: false

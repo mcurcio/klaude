@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>klaude sign-in</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>klaude</h1>
+
+    <section id="checking">
+      <p>Checking whether Claude Code is signed in…</p>
+    </section>
+
+    <section id="ready" hidden>
+      <p class="ok">Signed in; Remote Control is set up.</p>
+    </section>
+
+    <section id="next-step" hidden>
+      <p class="ok">Signed in.</p>
+      <p>One step is still pending: <strong id="next-step-name"></strong>.
+        Finish it as the project README's
+        <a href="https://github.com/mcurcio/klaude#finishing-the-setup" target="_blank"
+          rel="noopener noreferrer">Finishing the setup</a> describes.</p>
+    </section>
+
+    <section id="starting" hidden>
+      <p>Starting the sign-in…</p>
+    </section>
+
+    <section id="awaiting" hidden>
+      <ol>
+        <li>Open the sign-in link and approve it:
+          <a id="login-link" target="_blank" rel="noopener noreferrer">Sign in to Claude</a></li>
+        <li>Copy the code the page shows after you approve.</li>
+        <li>
+          <form id="code-form">
+            <label for="code">Paste the whole code, including the part after #</label>
+            <input id="code" name="code" type="text" autocomplete="off" spellcheck="false" required>
+            <button type="submit" id="code-submit">Submit</button>
+          </form>
+          <p id="code-error" class="error" hidden></p>
+        </li>
+      </ol>
+      <p class="muted" id="expires"></p>
+    </section>
+
+    <section id="submitting" hidden>
+      <p>Checking the code…</p>
+    </section>
+
+    <section id="ended" hidden>
+      <p class="error" id="ended-reason"></p>
+      <pre id="ended-detail" hidden></pre>
+      <button type="button" id="retry">Try again</button>
+    </section>
+
+    <section id="problem" hidden>
+      <p class="error" id="problem-text"></p>
+      <button type="button" id="reload">Reload</button>
+    </section>
+  </main>
+</body>
+</html>

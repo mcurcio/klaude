@@ -1,0 +1,206 @@
+"""values.schema.json: what the chart refuses, through the real `helm template`."""
+
+from __future__ import annotations
+
+import json
+import re
+
+import pytest
+
+from klaude_api.web import HostAllowlist
+from tests.chart.conftest import CHART, by_kind, render, render_error
+
+SCHEMA_ERROR = "values don't meet the specifications of the schema"
+
+
+def _refused(values: dict[str, object]) -> None:
+    assert SCHEMA_ERROR in render_error(values)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "DISABLE_GROWTHBOOK",
+    ],
+)
+def test_refuses_env_that_disables_remote_control(name: str) -> None:
+    _refused({"server": {"extraEnv": [{"name": name, "value": "x"}]}})
+
+
+def test_accepts_other_extra_env() -> None:
+    render({"server": {"extraEnv": [{"name": "TOOLS_API_KEY", "value": "x"}]}})
+
+
+@pytest.mark.parametrize("workspace", ["../x", "/abs", ".hidden", "a/../b", "a/.git", "a/", ""])
+def test_refuses_workspace_outside_home_or_hidden(workspace: str) -> None:
+    _refused({"server": {"workspaceDir": workspace}})
+
+
+@pytest.mark.parametrize("workspace", ["Code", "a/b"])
+def test_accepts_workspace(workspace: str) -> None:
+    (deployment,) = by_kind(render({"server": {"workspaceDir": workspace}}), "Deployment")
+    (server,) = deployment["spec"]["template"]["spec"]["containers"]
+    assert {"name": "KLAUDE_WORKSPACE_DIR", "value": workspace} in server["env"]
+
+
+@pytest.mark.parametrize("sha", ["abc", "A" * 64, "g" * 64, "0" * 63])
+def test_refuses_bad_checksum(sha: str) -> None:
+    _refused({"claudeCode": {"sha256": {"amd64": sha}}})
+
+
+def test_refuses_trailing_slash_download_url() -> None:
+    _refused({"claudeCode": {"downloadBaseUrl": "https://downloads.example.com/releases/"}})
+
+
+def test_refuses_bad_version() -> None:
+    _refused({"claudeCode": {"version": "2.1"}})
+
+
+@pytest.mark.parametrize("prefix", ["Claude", "-claude", "claude-", "claude_1"])
+def test_refuses_hostname_prefix_that_is_no_dns_label(prefix: str) -> None:
+    _refused({"server": {"hostnamePrefix": prefix}})
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "api.example.test:443",
+        "API.example.test",
+        "*.example.test",
+        "a..b",
+        "-a.example",
+        "a_b.example",
+        "[2001:db8::1]",
+    ],
+)
+def test_refuses_an_allowed_host_that_is_no_dns_name_or_ip(host: str) -> None:
+    _refused({"api": {"allowedHosts": [host]}})
+
+
+# Colon-holding strings that are no IPv6 address (HostAllowlist.entry refuses each, so helm template must too).
+NOT_IPV6 = [
+    "::::",
+    ":::",
+    "1:::2",
+    "1::2::3",
+    ":1",
+    "1:",
+    "1:2:3:4:5:6:7",
+    "1:2:3:4:5:6:7:8:9",
+    "1:2:3:4:5:6:7::8",
+    "12345::",
+    "g::1",
+    "::1.2.3",
+    "::1.2.3.256",
+    "::1.2.3.04",
+    "::1.2.3.4:5",
+    "1.2.3.4::",
+    "1:2:3:4:5:6:7:1.2.3.4",
+    "::ffff:1.2.3.4.5",
+]
+IPV6 = [
+    "::",
+    "::1",
+    "1::",
+    "2001:db8::10",
+    "2001:DB8::10",
+    "1:2:3:4:5:6:7:8",
+    "1::2:3:4:5:6:7",
+    "1:2:3:4:5:6::",
+    "0001:0db8:0000:0000:0000:0000:0000:0010",
+    "::ffff:192.0.2.10",
+    "64:ff9b::192.0.2.10",
+    "1:2:3:4:5:6:1.2.3.4",
+    "::1.2.3.4",
+]
+
+
+# A zone (fe80::1%eth0) never appears in a Host header unescaped, so the schema refuses it though Python parses it.
+@pytest.mark.parametrize("host", [*NOT_IPV6, "fe80::1%eth0"])
+def test_refuses_an_allowed_host_that_is_no_ipv6_address(host: str) -> None:
+    _refused({"api": {"allowedHosts": [host]}})
+
+
+@pytest.mark.parametrize("host", ["api.example.test", "localhost", "192.0.2.10", *IPV6])
+def test_accepts_an_allowed_host(host: str) -> None:
+    render({"api": {"allowedHosts": [host]}})
+
+
+def test_ipv6_pattern_agrees_with_the_api() -> None:
+    """The schema's IPv6 pattern matches exactly the colon-holding entries the API's parser takes."""
+    schema = json.loads((CHART / "values.schema.json").read_text())
+    (_, ipv6) = schema["properties"]["api"]["properties"]["allowedHosts"]["items"]["anyOf"]
+    pattern = re.compile(ipv6["pattern"])
+
+    def parsed(host: str) -> bool:
+        try:
+            HostAllowlist.entry(host)
+        except ValueError:
+            return False
+        return True
+
+    for host in [*NOT_IPV6, *IPV6]:
+        assert bool(pattern.fullmatch(host)) == parsed(host), host
+
+
+@pytest.mark.parametrize("domain", ["", "cluster.local.", "Cluster.Local", "-cluster"])
+def test_refuses_a_cluster_domain_that_is_no_dns_name(domain: str) -> None:
+    _refused({"clusterDomain": domain})
+
+
+def test_refuses_bad_image_digest() -> None:
+    _refused({"api": {"image": {"digest": "sha256:short"}}})
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"unknownKey": True},
+        {"server": {"unknownKey": True}},
+        {"api": {"signIn": {"enabled": True, "open": True}}},
+    ],
+    ids=["top-level", "server", "api.signIn"],
+)
+def test_refuses_unknown_keys(values: dict[str, object]) -> None:
+    _refused(values)
+
+
+def test_refuses_mcp_server_name_with_dot() -> None:
+    _refused({"mcpServers": {"tools.example": {"url": "https://mcp.example.com/mcp"}}})
+
+
+def test_refuses_mcp_server_without_url() -> None:
+    _refused({"mcpServers": {"tools": {"headers": {"X-Key": "v"}}}})
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"persistence": {"size": 20}},
+        {"persistence": {"size": "20"}},
+        {"server": {"tmpSize": 1.5}},
+        {"server": {"tmpSize": "8gb"}},
+    ],
+    ids=["size-number", "size-bare-string", "tmpSize-number", "tmpSize-bad-unit"],
+)
+def test_refuses_a_quantity_without_a_unit(values: dict[str, object]) -> None:
+    # A bare number is bytes to Kubernetes: a 20-byte home, a 1.5-byte /tmp.
+    _refused(values)
+
+
+@pytest.mark.parametrize("values", [{"persistence": {"size": "1.5Gi"}}, {"server": {"tmpSize": "512Mi"}}])
+def test_accepts_a_quantity_with_a_unit(values: dict[str, object]) -> None:
+    render(values)
+
+
+@pytest.mark.parametrize("key", ["api", "metrics"])
+def test_refuses_a_privileged_listener_port(key: str) -> None:
+    # The API binds as UID 10001 with every capability dropped.
+    _refused({key: {"port": 80}})
+
+
+def test_accepts_a_low_service_port() -> None:
+    render({"service": {"port": 80}, "api": {"port": 1024}})

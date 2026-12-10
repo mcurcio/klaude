@@ -1,0 +1,529 @@
+# Checks on every pull request and every push to main. On a push to main that passes them, the release job runs
+# semantic-release (.releaserc.json): Conventional Commit types decide the version, the tag on the tested commit holds
+# it, and the release notes live only on the GitHub Release. Nothing is committed back to main. Both images and the Helm
+# chart are built from that tagged commit and versioned from the tag (publish-images, publish-chart).
+#
+# Claude Code is not klaude's to redistribute (its licence grants no such right): no image here contains it, and the
+# jobs that need the real CLI download it onto the runner only. It is never uploaded as an artifact, cached or pushed.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Exact tool versions, one place each. Actions are pinned by full commit sha (tag in the comment).
+env:
+  # The uv that wrote uv.lock.
+  UV_VERSION: 0.8.18
+  ACTIONLINT_VERSION: v1.7.12
+  # Downloaded binaries, each checked against its release's published SHA-256.
+  HELM_VERSION: v3.22.1
+  HELM_SHA256: 896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
+  KUBECONFORM_VERSION: v0.8.0
+  KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+
+jobs:
+  check:
+    name: Lint, types, unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The workflows themselves (with shellcheck on their scripts), at a pinned release built by the runner's Go,
+      # which verifies the module against the Go checksum database.
+      - run: go run "github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION}"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --locked
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked mypy
+      # The control API on the host: no Docker, no network.
+      - run: uv run --locked pytest -n auto tests/api
+      - run: shellcheck images/server/*.sh tests/server/*.sh tests/api/*.sh tests/chart/kind/*.sh .github/scripts/*.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      # The release rules (.releaserc.json) through the pinned commit-analyzer: what each title type releases.
+      # node --test takes files or globs, not a directory (Node 24); the quoted glob is expanded by node itself.
+      - run: node --test 'tests/release/*.test.mjs'
+
+  # Both image targets built from this commit (amd64, loaded into the runner's Docker), then their smoke tests, the
+  # server image's tests (Docker and the network: they download Claude Code into the image's install step) and the
+  # control API's tracer against the real CLI, signed out, with no credentials.
+  images:
+    name: Images, smoke and real-CLI tracer
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --locked
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the server image from this commit
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: server
+          load: true
+          tags: klaude-server:ci
+          cache-from: type=gha,scope=server
+          cache-to: type=gha,mode=max,scope=server
+      - name: Build the API image from this commit
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: api
+          load: true
+          tags: klaude-api:ci
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+      - run: sh tests/server/smoke.sh klaude-server:ci
+      - run: uv run --locked pytest tests/server
+        env:
+          KLAUDE_SERVER_IMAGE: klaude-server:ci
+      - run: sh tests/api/smoke.sh klaude-api:ci
+      # The server image's install step fetches the chart's pinned Claude Code into the runner's temporary directory,
+      # which the runner discards with the job (licence: see the header).
+      - name: The API's tracer against the real Claude Code
+        run: |
+          bin=$(sh tests/server/fetch_claude.sh klaude-server:ci "$RUNNER_TEMP/claude" | tail -n 1)
+          if [ ! -x "$bin" ]; then
+            echo "::error::fetch_claude.sh named '$bin', which is not an executable file"
+            exit 1
+          fi
+          sh tests/api/tracer.sh klaude-api:ci "$bin"
+
+  # The Helm chart: tests/chart (helm template assertions), `helm lint` and kubeconform for every ci/ values file,
+  # chart-testing's lint, and, when the chart, the images or the install changed, an install on kind with both
+  # images built from this commit (tests/chart/kind/install.sh). Two legs: kind's default node image, and the chart's
+  # kubeVersion floor (1.29, the first with native sidecars), where Kubernetes' own behaviour around a native sidecar
+  # differs (a named Service targetPort, for one, resolves against init-container ports only from 1.33).
+  chart:
+    name: Helm chart${{ matrix.floor && ' (Kubernetes 1.29 floor)' || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - floor: false
+          # The newest kind release that publishes a 1.29 node image, with that image by digest.
+          - floor: true
+            kind_version: v0.27.0
+            node_image: kindest/node:v1.29.14@sha256:8703bd94ee24e51b778d5556ae310c6c0fa67d761fae6379c8e0bb480e6fea29
+            kubectl_version: v1.29.14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - &install-helm
+        name: Install helm and kubeconform
+        run: |
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSLo "$RUNNER_TEMP/helm.tar.gz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "$HELM_SHA256  $RUNNER_TEMP/helm.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/helm.tar.gz" -C "$RUNNER_TEMP" linux-amd64/helm
+          install "$RUNNER_TEMP/linux-amd64/helm" "$bin/helm"
+          curl -fsSLo "$RUNNER_TEMP/kubeconform.tar.gz" \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "$KUBECONFORM_SHA256  $RUNNER_TEMP/kubeconform.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/kubeconform.tar.gz" -C "$bin" kubeconform
+          echo "$bin" >> "$GITHUB_PATH"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --locked
+      - run: uv run --locked pytest tests/chart
+      # -ignore-missing-schemas: the optional PodMonitor is a CRD kubeconform has no schema for.
+      - name: helm lint and kubeconform, every ci/ values file
+        run: |
+          for values in charts/klaude/ci/*.yaml; do
+            echo "::group::$values"
+            helm lint --strict charts/klaude -f "$values"
+            helm template ci charts/klaude -f "$values" | kubeconform -strict -ignore-missing-schemas -summary -
+            echo "::endgroup::"
+          done
+      - uses: helm/chart-testing-action@720270857a28afd41e2426521a7801db09e9b510 # v2.9.0
+      - run: ct lint --config ct.yaml
+      # On a pull request, against its base; on a push, against the commit before it (a new branch: everything).
+      - name: Did the chart, the images or the install change?
+        id: changed
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          paths=(charts/ Dockerfile .dockerignore images/ src/ tests/chart/kind/)
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ] \
+              || ! git cat-file -e "$BASE^{commit}" 2> /dev/null; then
+            echo "No base commit to compare: installing."
+            echo "install=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "$BASE" HEAD -- "${paths[@]}"; then
+            echo "Nothing under ${paths[*]} changed: no install."
+            echo "install=false" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only "$BASE" HEAD -- "${paths[@]}"
+            echo "install=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changed.outputs.install == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the server image from this commit
+        if: steps.changed.outputs.install == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: server
+          load: true
+          tags: klaude-server:kind
+          cache-from: type=gha,scope=server
+      - name: Build the API image from this commit
+        if: steps.changed.outputs.install == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: api
+          load: true
+          tags: klaude-api:kind
+          cache-from: type=gha,scope=api
+      # Empty inputs (the default leg) keep the action's defaults: kind v0.33.0 and its default node image.
+      - if: steps.changed.outputs.install == 'true'
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: chart
+          version: ${{ matrix.kind_version }}
+          node_image: ${{ matrix.node_image }}
+          kubectl_version: ${{ matrix.kubectl_version }}
+      - name: Install the chart on kind
+        if: steps.changed.outputs.install == 'true'
+        run: |
+          kind load docker-image klaude-server:kind klaude-api:kind --name chart
+          sh tests/chart/kind/install.sh klaude-server:kind klaude-api:kind
+
+  release:
+    name: Release (semantic-release)
+    needs: [check, images, chart]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    # contents: write pushes the release tag and creates the GitHub Release (and the seed tag below); semantic-release
+    # checks push access even in a dry run. It pushes the tag with GITHUB_TOKEN through its own authenticated URL, so
+    # the checkout keeps persist-credentials: false. It commits nothing to main. Comments, labels and failure issues
+    # are off in .releaserc.json, so no issues or pull-requests scope.
+    permissions:
+      contents: write
+    # The release on the tested commit, read from its tag after semantic-release ran (not from semantic-release's
+    # own outputs): a re-run of a release whose tag was pushed but whose publishing failed makes no new release,
+    # yet must still publish that tag's images and chart.
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    env:
+      SEED_TAG: v0.0.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # With no version tag reachable from HEAD semantic-release would cut 1.0.0, so the first release run seeds the
+      # 0.x line: it creates SEED_TAG on the repository's root commit (a lightweight tag, as semantic-release makes)
+      # through the GitHub API with this job's token, and mirrors the tag locally for semantic-release. From the seed
+      # v0.0.0 the first `feat` releases 0.1.0. The release concurrency group serializes runs, so a SEED_TAG that
+      # already exists on GitHub was made by hand or by an earlier attempt of this run; it counts as success when it
+      # (peeled, if annotated) points at the root commit. Any other failure fails the job.
+      - name: Seed the 0.x line
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The version tags semantic-release counts: tagFormat v${version}, reachable from HEAD.
+          if [ -n "$(git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*')" ]; then
+            echo "A version tag is reachable from HEAD: no seed needed."
+            exit 0
+          fi
+          roots=$(git log --max-parents=0 --format='%ct %H' HEAD | sort -n | cut -d' ' -f2)
+          root=$(printf '%s\n' "$roots" | head -n 1)
+          if [ "$(printf '%s\n' "$roots" | wc -l)" -gt 1 ]; then
+            echo "::warning::Several root commits; seeding $SEED_TAG on the oldest, $root."
+          fi
+          if ! gh api --silent "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$SEED_TAG" -f sha="$root" 2> "$RUNNER_TEMP/seed.err"; then
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$SEED_TAG" --jq '.object.type + " " + .object.sha') || {
+              cat "$RUNNER_TEMP/seed.err" >&2
+              exit 1
+            }
+            type=${ref%% *}
+            existing=${ref#* }
+            if [ "$type" = tag ]; then
+              existing=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$existing" --jq '.object.sha') || exit 1
+            fi
+            if [ "$existing" != "$root" ]; then
+              cat "$RUNNER_TEMP/seed.err" >&2
+              echo "::error::$SEED_TAG exists on GitHub at $existing, not at the root commit $root."
+              exit 1
+            fi
+            echo "$SEED_TAG already exists at $root (made by hand or by an earlier attempt)."
+          fi
+          git tag "$SEED_TAG" "$root"
+          echo "Seeded $SEED_TAG on $root."
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: semantic-release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npx --no-install semantic-release
+      # semantic-release tags the commit locally as well as on GitHub; an earlier attempt's tag came with the checkout.
+      - name: The release on this commit
+        id: version
+        run: |
+          tag=$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname \
+            | awk -v seed="$SEED_TAG" '$0 != seed && !found { print; found = 1 }')
+          if [ -z "$tag" ]; then
+            echo "No release tag on $GITHUB_SHA: images tagged sha-* only."
+            exit 0
+          fi
+          echo "Release $tag on $GITHUB_SHA."
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+  # Both multi-arch images, pushed after the release job on every push to main: tagged `sha-<short sha>`, and on a
+  # release also `<version>` (no `latest`, no `main`), with build provenance attached. They are built from the commit
+  # the release tagged, checked out by the tag: the pushed commit itself, as the release commits nothing. A released
+  # `<version>` is never pushed twice: a re-run finds it and passes its digest on instead of building again.
+  publish-images:
+    name: Images (publish)
+    needs: [release]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      server_digest: ${{ steps.released.outputs.server_digest || steps.push-server.outputs.digest }}
+      api_digest: ${{ steps.released.outputs.api_digest || steps.push-api.outputs.digest }}
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.tag || github.sha }}
+          persist-credentials: false
+      # The release tag must point at the commit this run tested. Anything else fails the job.
+      - name: The checkout is the commit this run tested
+        env:
+          TESTED: ${{ github.sha }}
+        run: |
+          built=$(git rev-parse HEAD)
+          if [ "$built" != "$TESTED" ]; then
+            echo "::error::The release tag points at $built, not at the tested commit $TESTED"
+            exit 1
+          fi
+      # Registry paths must be lower case; the account name need not be.
+      - name: Image names
+        id: names
+        run: |
+          echo "server=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/klaude-server" >> "$GITHUB_OUTPUT"
+          echo "api=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/klaude-api" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # An image whose `<version>` tag exists was pushed by an earlier attempt of this release: keep it, by digest.
+      - name: Images this release already pushed
+        id: released
+        if: env.VERSION != ''
+        env:
+          SERVER: ${{ steps.names.outputs.server }}
+          API: ${{ steps.names.outputs.api }}
+        run: |
+          for name in server api; do
+            if [ "$name" = server ]; then ref=$SERVER; else ref=$API; fi
+            if manifest=$(docker buildx imagetools inspect "$ref:$VERSION" --format '{{json .Manifest}}' 2> /dev/null); then
+              digest=$(printf '%s' "$manifest" | jq -r .digest)
+              echo "$ref:$VERSION already exists at $digest: not pushed again."
+              echo "${name}_digest=$digest" >> "$GITHUB_OUTPUT"
+            fi
+          done
+      # The images' OCI labels are the Dockerfile's (per target); the build arg VERSION stamps the version label.
+      - name: Server image tags
+        id: meta-server
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.names.outputs.server }}
+          flavor: latest=false
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' }}
+      - name: Push the server image
+        id: push-server
+        if: steps.released.outputs.server_digest == ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: server
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta-server.outputs.tags }}
+          build-args: VERSION=${{ env.VERSION || github.sha }}
+          provenance: mode=max
+          # No build cache: the test jobs write the GitHub Actions cache while running downloaded code, so a release
+          # never reuses a layer they could have touched.
+          no-cache: true
+      - name: API image tags
+        id: meta-api
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.names.outputs.api }}
+          flavor: latest=false
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' }}
+      - name: Push the API image
+        id: push-api
+        if: steps.released.outputs.api_digest == ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: api
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta-api.outputs.tags }}
+          build-args: VERSION=${{ env.VERSION || github.sha }}
+          provenance: mode=max
+          # No build cache: the test jobs write the GitHub Actions cache while running downloaded code, so a release
+          # never reuses a layer they could have touched.
+          no-cache: true
+
+  # The Helm chart, on a release only: packaged from the tagged commit with the release's version as both the chart
+  # version and the appVersion (Chart.yaml keeps the 0.0.0 placeholders; nothing is committed back), its image
+  # defaults set to the images publish-images pushed, by repository and digest, and pushed as an OCI artifact to
+  # oci://ghcr.io/<owner>/charts/klaude. A released chart version is never pushed twice: a re-run keeps the one an
+  # earlier attempt pushed. It then lists the three artifacts, by digest, on the GitHub Release (creating the Release
+  # when semantic-release pushed the tag but failed before it), and last pulls all three with no credentials, so a
+  # release nobody else can install fails here.
+  publish-chart:
+    name: Chart (publish)
+    needs: [release, publish-images]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # contents: write edits (or creates) the GitHub Release.
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      TAG: ${{ needs.release.outputs.tag }}
+      SERVER_DIGEST: ${{ needs.publish-images.outputs.server_digest }}
+      API_DIGEST: ${{ needs.publish-images.outputs.api_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
+      - *install-helm
+      - name: Package and push the chart
+        id: push
+        env:
+          ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          case "$SERVER_DIGEST $API_DIGEST" in
+            sha256:*" "sha256:*) ;;
+            *) echo "::error::publish-images gave no image digests"; exit 1 ;;
+          esac
+          printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io --username "$ACTOR" --password-stdin
+          if out=$(helm pull "oci://ghcr.io/$owner/charts/klaude" --version "$VERSION" -d "$RUNNER_TEMP/released" 2>&1)
+          then
+            printf '%s\n' "$out"
+            echo "Chart $VERSION already exists: not pushed again."
+          else
+            sh .github/scripts/pin-chart-images.sh charts/klaude/values.yaml \
+              "ghcr.io/$owner/klaude-server" "$SERVER_DIGEST" "ghcr.io/$owner/klaude-api" "$API_DIGEST"
+            helm package charts/klaude --version "$VERSION" --app-version "$VERSION" --destination "$RUNNER_TEMP/chart"
+            # The packaged chart must render the exact images this release pushed.
+            rendered=$(helm template klaude "$RUNNER_TEMP/chart/klaude-$VERSION.tgz")
+            for image in "ghcr.io/$owner/klaude-server:$VERSION@$SERVER_DIGEST" \
+                "ghcr.io/$owner/klaude-api:$VERSION@$API_DIGEST"; do
+              printf '%s\n' "$rendered" | grep -qxF "          image: $image" || {
+                echo "::error::The packaged chart does not render $image"
+                exit 1
+              }
+            done
+            out=$(helm push "$RUNNER_TEMP/chart/klaude-$VERSION.tgz" "oci://ghcr.io/$owner/charts" 2>&1) || {
+              printf '%s\n' "$out" >&2
+              exit 1
+            }
+            printf '%s\n' "$out"
+          fi
+          digest=$(printf '%s\n' "$out" | sed -n 's/^Digest: //p')
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "::error::helm printed no chart digest"; exit 1 ;;
+          esac
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          helm registry logout ghcr.io
+      - name: List the artifacts on the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHART_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          notes="$RUNNER_TEMP/notes.md"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$notes"; then
+            echo "::warning::No GitHub Release for $TAG (semantic-release failed after the tag): creating it."
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes ""
+            : > "$notes"
+          fi
+          # Drop an earlier attempt's list, so a re-run replaces it.
+          sed -i '/^## Artifacts$/,$d' "$notes"
+          cat >> "$notes" <<EOF
+
+          ## Artifacts
+
+          - \`ghcr.io/$owner/klaude-server:$VERSION@$SERVER_DIGEST\`
+          - \`ghcr.io/$owner/klaude-api:$VERSION@$API_DIGEST\`
+          - \`oci://ghcr.io/$owner/charts/klaude:$VERSION@$CHART_DIGEST\`
+          EOF
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
+      # What the README's install does, with no credentials: GHCR makes a new package private, so until the
+      # repository's owner makes all three public (once, in each package's settings) this fails the run. Re-run it
+      # then: every step above keeps what an earlier attempt published.
+      - name: The release installs with no credentials
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous-docker"
+          mkdir -p "$DOCKER_CONFIG"
+          failed=0
+          helm pull "oci://ghcr.io/$owner/charts/klaude" --version "$VERSION" -d "$RUNNER_TEMP/anonymous" \
+            --registry-config "$RUNNER_TEMP/anonymous-registry.json" || failed=1
+          for image in "ghcr.io/$owner/klaude-server:$VERSION" "ghcr.io/$owner/klaude-api:$VERSION"; do
+            docker buildx imagetools inspect "$image" > /dev/null || {
+              echo "::error::$image cannot be pulled without credentials"
+              failed=1
+            }
+          done
+          if [ "$failed" != 0 ]; then
+            echo "::error::Make the klaude-server, klaude-api and charts/klaude packages public, then re-run this job."
+            exit 1
+          fi
