@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path, PurePosixPath
 
 import pytest
 
 from klaude_api import (
+    ENV_ALLOWED_HOSTS,
     ENV_CLAUDE_BIN,
     ENV_CLAUDE_HOME,
     ENV_METRICS_PORT,
+    ENV_POD_IPS,
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_SIGN_IN,
     ENV_WORKSPACE_DIR,
 )
 from klaude_api.settings import Settings, SettingsError, SignInSettings
+from klaude_api.web import HostAllowlist
 
 GOOD = {
     ENV_PORT: "8080",
@@ -36,7 +40,20 @@ def test_settings_from_env_with_sign_in_off() -> None:
         claude_home=Path("/home/claude"),
         workspace_dir=PurePosixPath("workspace"),
         sign_in=None,
+        allowed_hosts=HostAllowlist(),
     )
+
+
+def test_allowed_hosts_are_the_pod_ips_and_the_listed_hosts() -> None:
+    environ = {**GOOD, ENV_POD_IPS: "10.244.0.7,fd00::7", ENV_ALLOWED_HOSTS: "klaude,klaude.ns.svc,Api.Example.Test"}
+    assert Settings.from_env(environ).allowed_hosts == HostAllowlist(
+        frozenset({"klaude", "klaude.ns.svc", "api.example.test"}),
+        frozenset({ipaddress.ip_address("10.244.0.7"), ipaddress.ip_address("fd00::7")}),
+    )
+
+
+def test_empty_host_lists_are_none() -> None:
+    assert Settings.from_env({**GOOD, ENV_POD_IPS: "", ENV_ALLOWED_HOSTS: ""}).allowed_hosts == HostAllowlist()
 
 
 def test_sign_in_false_is_off() -> None:
@@ -82,6 +99,13 @@ def test_a_valid_workspace(workspace: str) -> None:
         (ENV_SIGN_IN, "yes"),
         (ENV_SIGN_IN, "True"),
         (ENV_SIGN_IN, ""),
+        (ENV_POD_IPS, "klaude.ns.svc"),
+        (ENV_POD_IPS, "10.244.0.7,"),
+        (ENV_POD_IPS, "10.244.0.7:8080"),
+        (ENV_ALLOWED_HOSTS, "klaude.ns.svc:80"),
+        (ENV_ALLOWED_HOSTS, "a,,b"),
+        (ENV_ALLOWED_HOSTS, "*.example.test"),
+        (ENV_ALLOWED_HOSTS, "klaude ns"),
     ],
 )
 def test_a_bad_setting_names_the_variable_not_the_value(name: str, value: str) -> None:

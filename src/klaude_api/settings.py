@@ -9,18 +9,22 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Final
 
 from klaude_api import (
+    ENV_ALLOWED_HOSTS,
     ENV_CLAUDE_BIN,
     ENV_CLAUDE_HOME,
     ENV_METRICS_PORT,
+    ENV_POD_IPS,
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_SIGN_IN,
     ENV_WORKSPACE_DIR,
 )
+from klaude_api.web import HostAllowlist
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -74,6 +78,31 @@ def _workspace_dir(environ: Mapping[str, str]) -> PurePosixPath:
     return PurePosixPath(raw)
 
 
+def _list(environ: Mapping[str, str], name: str) -> list[str]:
+    """A comma-separated variable's entries; [] when absent or empty. An empty entry is an error."""
+    raw = environ.get(name, "")
+    if not raw:
+        return []
+    entries = raw.split(",")
+    if not all(entries):
+        raise SettingsError(f"{name} has an empty entry")
+    return entries
+
+
+def _allowed_hosts(environ: Mapping[str, str]) -> HostAllowlist:
+    pod_ips = _list(environ, ENV_POD_IPS)
+    hosts = _list(environ, ENV_ALLOWED_HOSTS)
+    try:
+        for ip in pod_ips:
+            ip_address(ip)
+    except ValueError:
+        raise SettingsError(f"{ENV_POD_IPS} must be IP addresses") from None
+    try:
+        return HostAllowlist.of(pod_ips + hosts)
+    except ValueError:
+        raise SettingsError(f"{ENV_ALLOWED_HOSTS} must be DNS names or IP addresses, without a port") from None
+
+
 def _sign_in(environ: Mapping[str, str]) -> SignInSettings | None:
     raw = environ.get(ENV_SIGN_IN, _SIGN_IN_OFF)
     if raw == _SIGN_IN_OFF:
@@ -101,6 +130,8 @@ class Settings:
     claude_home: Path
     workspace_dir: PurePosixPath  # relative to claude_home
     sign_in: SignInSettings | None  # None: the sign-in routes are not registered
+    # The Host names both listeners answer for besides loopback: the pod's IPs and the allowed hosts.
+    allowed_hosts: HostAllowlist
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> Settings:
@@ -108,8 +139,10 @@ class Settings:
         port that is not ASCII digits or is out of range, equal ports, a
         non-absolute path, an invalid workspace directory, a sign-in value
         other than exactly 'true' or 'false', or sign-in 'true' without an
-        absolute ENV_CLAUDE_BIN. ENV_CLAUDE_BIN is read only when sign-in is
-        'true'. Never reads HOME."""
+        absolute ENV_CLAUDE_BIN, an ENV_POD_IPS entry that is not an IP
+        address, or an ENV_ALLOWED_HOSTS entry that is not a DNS name or an IP
+        address (an empty entry in either). ENV_CLAUDE_BIN is read only when
+        sign-in is 'true'. Never reads HOME."""
         port = _port(environ, ENV_PORT)
         metrics_port = _port(environ, ENV_METRICS_PORT)
         if metrics_port == port:
@@ -121,4 +154,5 @@ class Settings:
             claude_home=_absolute_path(environ, ENV_CLAUDE_HOME),
             workspace_dir=_workspace_dir(environ),
             sign_in=_sign_in(environ),
+            allowed_hosts=_allowed_hosts(environ),
         )

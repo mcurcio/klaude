@@ -60,6 +60,32 @@ def test_refuses_hostname_prefix_that_is_no_dns_label(prefix: str) -> None:
     _refused({"server": {"hostnamePrefix": prefix}})
 
 
+@pytest.mark.parametrize(
+    "host",
+    [
+        "api.example.test:443",
+        "API.example.test",
+        "*.example.test",
+        "a..b",
+        "-a.example",
+        "a_b.example",
+        "[2001:db8::1]",
+    ],
+)
+def test_refuses_an_allowed_host_that_is_no_dns_name_or_ip(host: str) -> None:
+    _refused({"api": {"allowedHosts": [host]}})
+
+
+@pytest.mark.parametrize("host", ["api.example.test", "localhost", "192.0.2.10", "2001:db8::10", "::ffff:192.0.2.10"])
+def test_accepts_an_allowed_host(host: str) -> None:
+    render({"api": {"allowedHosts": [host]}})
+
+
+@pytest.mark.parametrize("domain", ["", "cluster.local.", "Cluster.Local", "-cluster"])
+def test_refuses_a_cluster_domain_that_is_no_dns_name(domain: str) -> None:
+    _refused({"clusterDomain": domain})
+
+
 def test_refuses_bad_image_digest() -> None:
     _refused({"api": {"image": {"digest": "sha256:short"}}})
 

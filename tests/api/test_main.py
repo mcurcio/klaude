@@ -18,9 +18,11 @@ import pytest
 
 import klaude_api.__main__ as entry
 from klaude_api import (
+    ENV_ALLOWED_HOSTS,
     ENV_CLAUDE_BIN,
     ENV_CLAUDE_HOME,
     ENV_METRICS_PORT,
+    ENV_POD_IPS,
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_SIGN_IN,
@@ -91,7 +93,7 @@ Listeners = list[tuple[Router, int]]
 def serve_then_sigterm(served: Listeners) -> object:
     """A stand-in for web.serve: records the listeners, then delivers SIGTERM to this process."""
 
-    def fake_serve(listeners: Sequence[tuple[Router, int]], *, log: object) -> NoReturn:
+    def fake_serve(listeners: Sequence[tuple[Router, int]], *, allowed_hosts: object, log: object) -> NoReturn:
         served.extend(listeners)
         os.kill(os.getpid(), signal.SIGTERM)
         raise AssertionError("SIGTERM did not end main()")
@@ -202,10 +204,11 @@ def test_a_port_in_use_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str
 # --- the real process -----------------------------------------------------------------
 
 
-def get(port: int, path: str) -> tuple[int, str]:
+def get(port: int, path: str, host: str | None = None) -> tuple[int, str]:
+    """GET 127.0.0.1:port/path, naming host (default 127.0.0.1:port) as the Host."""
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=WAIT_S)
     try:
-        connection.request("GET", path)
+        connection.request("GET", path, headers={} if host is None else {"Host": host})
         response = connection.getresponse()
         return response.status, response.read().decode()
     finally:
@@ -217,6 +220,9 @@ def test_python_dash_i_serves_both_ports_and_exits_0_on_sigterm(tmp_path: Path) 
     environ = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         **environ_for(tmp_path, port=port, metrics_port=metrics_port),
+        # As the chart sets them: the pod's IPs (downward API) and the Service's names.
+        ENV_POD_IPS: "192.0.2.7,2001:db8::7",
+        ENV_ALLOWED_HOSTS: "klaude,klaude.ns.svc",
     }
     process = subprocess.Popen(
         [sys.executable, "-I", "-u", "-m", "klaude_api"],
@@ -245,6 +251,15 @@ def test_python_dash_i_serves_both_ports_and_exits_0_on_sigterm(tmp_path: Path) 
         assert 'klaude_setup_ready{next_step="login"} 0\n' in text
         assert "klaude_setup_check_success 1\n" in text
         assert get(metrics_port, "/healthz")[0] == 404
+
+        # The kubelet's probes and a PodMonitor's scrape name the pod's IP; a client of the Service names it.
+        assert get(port, "/healthz", f"192.0.2.7:{port}")[0] == 200
+        assert get(port, "/healthz", f"[2001:db8::7]:{port}")[0] == 200
+        assert get(metrics_port, "/metrics", f"192.0.2.7:{metrics_port}")[0] == 200
+        assert get(port, "/api/v1/status", "klaude.ns.svc")[0] == 200
+        # A DNS-rebinding page names itself, on either listener.
+        assert get(port, "/api/v1/status", f"rebind.attacker.example:{port}") == (421, '{"error":"bad_host"}')
+        assert get(metrics_port, "/metrics", f"rebind.attacker.example:{metrics_port}")[0] == 421
 
         process.send_signal(signal.SIGTERM)
         assert process.wait(WAIT_S) == 0

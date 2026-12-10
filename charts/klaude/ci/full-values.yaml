@@ -1,6 +1,7 @@
 # Every key set, so lint and schema validation see every template branch. Placeholder values only.
 nameOverride: assistant
 fullnameOverride: assistant-example
+clusterDomain: cluster.example
 
 claudeCode:
   version: "2.1.332"
@@ -59,6 +60,10 @@ api:
     digest: sha256:0000000000000000000000000000000000000000000000000000000000000002
     pullPolicy: Always
   port: 8081
+  allowedHosts:
+    - assistant.example.com
+    - 192.0.2.10
+    - 2001:db8::10
   signIn:
     enabled: true
   resources:

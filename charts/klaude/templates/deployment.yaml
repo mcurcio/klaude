@@ -136,6 +136,14 @@ spec:
               value: {{ .Values.server.workspaceDir | quote }}
             - name: KLAUDE_API_SIGN_IN
               value: {{ ternary "true" "false" $signIn | quote }}
+            # The Host names the API answers for besides loopback (DNS-rebinding defence): the pod's own IPs, which the
+            # kubelet's probes and a PodMonitor's scrape send, and the Service's names plus api.allowedHosts.
+            - name: KLAUDE_API_POD_IPS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIPs
+            - name: KLAUDE_API_ALLOWED_HOSTS
+              value: {{ include "klaude.apiAllowedHosts" . | quote }}
           volumeMounts:
             # Read-only unless the sign-in routes are on: a sign-in writes the login into the home.
             - name: home

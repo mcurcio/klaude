@@ -4,10 +4,11 @@ The router gives every route 404/405, the cross-site guard on every method
 outside SAFE_METHODS, the body limit, the security headers and one log line
 per request. It does not authenticate: the guard is CSRF defence only, and
 who can reach the server is decided outside it (a network policy, the
-installer's authenticating proxy). A request from the pod's loopback (kubectl
-port-forward, an in-pod caller) must also name a loopback Host, which stops a
-DNS-rebinding page from reaching the API through a port-forward. It never logs
-a path's query or a body.
+installer's authenticating proxy). Every request on every listener must also
+name an allowed Host (HostAllowlist: loopback, the pod's own addresses and the
+names the installer gives), which stops a DNS-rebinding page, whose requests
+carry its own name, from reaching the API through any path. It never logs a
+path's query or a body.
 """
 
 from __future__ import annotations
@@ -31,11 +32,12 @@ __all__ = [
     "SAFE_METHODS",
     "SECURITY_HEADERS",
     "Handler",
+    "HostAllowlist",
     "Request",
     "Response",
     "Route",
     "Router",
-    "guard_loopback_host",
+    "guard_host",
     "guard_unsafe",
     "make_server",
     "serve",
@@ -68,6 +70,15 @@ _LITERAL: Final = re.compile(r"[A-Za-z0-9._~-]+")
 _PARAM_VALUE: Final = "[A-Za-z0-9_-]{1,64}"
 # Every method a handler answers; the router gives an unrouted one 405.
 _METHODS: Final = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+# A Host field value (RFC 9110 7.2): a bracketed IPv6 address or a name (an IPv4 address is one), then an optional
+# port. Nothing else: no userinfo, no path.
+_HOST_FIELD: Final = re.compile(r"(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<name>[A-Za-z0-9.-]+))(?::[0-9]{1,5})?")
+# One DNS name (RFC 1123 labels): what HostAllowlist.entry takes besides an IP address.
+_DNS_LABEL: Final = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+_MAX_DNS_NAME: Final = 253
+_LOCALHOST: Final = "localhost"
+
+type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
 @dataclass(frozen=True)
@@ -215,36 +226,94 @@ def guard_unsafe(request: Request) -> Response | None:
     return None
 
 
-def _is_loopback(address: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(address)
-    except ValueError:
-        return False
+def _unmapped(ip: IPAddress) -> IPAddress:
+    """An IPv4-mapped IPv6 address as its IPv4 address (the dual-stack listener's IPv4 peers arrive mapped)."""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return ip.is_loopback
+        return ip.ipv4_mapped
+    return ip
 
 
-def guard_loopback_host(peer: str, host: str | None) -> Response | None:
-    """DNS-rebinding defence for the pod's loopback. None allows.
+@dataclass(frozen=True)
+class HostAllowlist:
+    """The Host names and addresses the API answers for, besides loopback.
 
-    A request from a loopback peer (kubectl port-forward connects there, as do
-    in-pod callers) must carry a Host of localhost or a loopback address, any
-    port: a page whose own name was rebound to 127.0.0.1 sends its own name.
-    403 bad_host otherwise. A request from any other peer is not judged here.
+    The DNS-rebinding defence: a page whose own name an attacker re-pointed at
+    the API sends that name as its Host, and the name is on no list. localhost
+    and every loopback address are always allowed (kubectl port-forward, in-pod
+    callers); names compare case-insensitively and exactly (no wildcard, no
+    trailing-dot folding); the port is not judged.
     """
-    if not _is_loopback(peer):
-        return None
-    try:
-        name = urlsplit(f"//{host}").hostname if host else None
-    except ValueError:
-        name = None
-    if name is not None and (name == "localhost" or _is_loopback(name)):
-        return None
-    return Response.error(HTTPStatus.FORBIDDEN, "bad_host")
+
+    names: frozenset[str] = frozenset()  # lower-case DNS names
+    addresses: frozenset[IPAddress] = frozenset()
+
+    @staticmethod
+    def entry(raw: str) -> str | IPAddress:
+        """One allowed host: an IP address (IPv6 without brackets), or a DNS name, lower-cased.
+
+        ValueError (naming no value) when it is neither, or carries a port.
+        """
+        try:
+            return _unmapped(ipaddress.ip_address(raw))
+        except ValueError:
+            pass
+        name = raw.lower()
+        if len(name) > _MAX_DNS_NAME or not all(_DNS_LABEL.fullmatch(label) for label in name.split(".")):
+            raise ValueError("not an IP address or a DNS name")
+        return name
+
+    @classmethod
+    def of(cls, entries: Iterable[str]) -> HostAllowlist:
+        """The allowlist of these entries (each as HostAllowlist.entry); ValueError on a malformed one."""
+        names: set[str] = set()
+        addresses: set[IPAddress] = set()
+        for raw in entries:
+            parsed = cls.entry(raw)
+            if isinstance(parsed, str):
+                names.add(parsed)
+            else:
+                addresses.add(parsed)
+        return cls(frozenset(names), frozenset(addresses))
+
+    def allows(self, host: str) -> bool:
+        """Whether this Host name (as _host_name returns it) is allowed."""
+        try:
+            ip = _unmapped(ipaddress.ip_address(host))
+        except ValueError:
+            return host == _LOCALHOST or host in self.names
+        return ip.is_loopback or ip in self.addresses
 
 
-def _handler_class(router: Router, log: Callable[[str], None]) -> type[BaseHTTPRequestHandler]:
+def _host_name(values: Sequence[str]) -> str | None:
+    """The one Host field's host, lower-cased, without brackets or port; None when absent, repeated or malformed."""
+    if len(values) != 1:
+        return None
+    field = _HOST_FIELD.fullmatch(values[0])
+    if field is None:
+        return None
+    return (field.group("v6") or field.group("name")).lower()
+
+
+def guard_host(values: Sequence[str], allowlist: HostAllowlist) -> Response | None:
+    """DNS-rebinding defence, run on every request of every listener. None allows.
+
+    values are the request's Host field values.
+    - 400 bad_request when there is not exactly one Host or it is malformed (RFC 9112 3.2).
+    - 421 bad_host when its host is not allowed: 421 Misdirected Request is
+      RFC 9110's answer for a request this server is not configured to answer
+      for its target's authority.
+    """
+    host = _host_name(values)
+    if host is None:
+        return Response.error(HTTPStatus.BAD_REQUEST, "bad_request")
+    if not allowlist.allows(host):
+        return Response.error(HTTPStatus.MISDIRECTED_REQUEST, "bad_host")
+    return None
+
+
+def _handler_class(
+    router: Router, allowlist: HostAllowlist, log: Callable[[str], None]
+) -> type[BaseHTTPRequestHandler]:
     class _Handler(BaseHTTPRequestHandler):
         timeout = _SOCKET_TIMEOUT_S
         server_version = "klaude-api"
@@ -255,7 +324,7 @@ def _handler_class(router: Router, log: Callable[[str], None]) -> type[BaseHTTPR
 
         def _handle(self) -> None:
             method = self.command
-            refused = guard_loopback_host(self.client_address[0], self.headers.get("Host"))
+            refused = guard_host(self.headers.get_all("Host", []), allowlist)
             if refused is not None:
                 self.close_connection = True
                 self._send(method, _secured(refused), "-")
@@ -307,7 +376,7 @@ def _handler_class(router: Router, log: Callable[[str], None]) -> type[BaseHTTPR
 
 
 class _DualStackServer(ThreadingHTTPServer):
-    """An IPv6 listener that also takes IPv4 (as IPv4-mapped peers, which the loopback guard maps back)."""
+    """An IPv6 listener that also takes IPv4 (as IPv4-mapped peers)."""
 
     address_family = socket.AF_INET6
 
@@ -316,8 +385,11 @@ class _DualStackServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def make_server(router: Router, *, host: str, port: int, log: Callable[[str], None]) -> ThreadingHTTPServer:
-    """The handler reads at most MAX_BODY_BYTES, by Content-Length. A larger
+def make_server(
+    router: Router, *, host: str, port: int, allowed_hosts: HostAllowlist, log: Callable[[str], None]
+) -> ThreadingHTTPServer:
+    """Every request is judged by guard_host(allowed_hosts) first. The
+    handler reads at most MAX_BODY_BYTES, by Content-Length. A larger
     body -> 413 payload_too_large, left unread. A body without a length on an
     unsafe method -> 411 length_required.
 
@@ -325,23 +397,28 @@ def make_server(router: Router, *, host: str, port: int, log: Callable[[str], No
     'request <METHOD> <route name> <status>'. Threads are daemon threads.
     """
     server_class = _DualStackServer if ":" in host else ThreadingHTTPServer
-    server = server_class((host, port), _handler_class(router, log))
+    server = server_class((host, port), _handler_class(router, allowed_hosts, log))
     server.daemon_threads = True
     return server
 
 
-def _bind_all_interfaces(router: Router, port: int, log: Callable[[str], None]) -> ThreadingHTTPServer:
+def _bind_all_interfaces(
+    router: Router, port: int, allowed_hosts: HostAllowlist, log: Callable[[str], None]
+) -> ThreadingHTTPServer:
     try:
-        return make_server(router, host=_ALL_INTERFACES_V6, port=port, log=log)
+        return make_server(router, host=_ALL_INTERFACES_V6, port=port, allowed_hosts=allowed_hosts, log=log)
     except OSError as exc:
         if exc.errno not in _NO_IPV6:
             raise
-    return make_server(router, host=_ALL_INTERFACES_V4, port=port, log=log)
+    return make_server(router, host=_ALL_INTERFACES_V4, port=port, allowed_hosts=allowed_hosts, log=log)
 
 
-def serve(listeners: Sequence[tuple[Router, int]], *, log: Callable[[str], None]) -> NoReturn:
+def serve(
+    listeners: Sequence[tuple[Router, int]], *, allowed_hosts: HostAllowlist, log: Callable[[str], None]
+) -> NoReturn:
     """Serves each (router, port) on every interface (IPv6 and IPv4; IPv4 alone
-    without IPv6), each on its own daemon thread,
+    without IPv6), each on its own daemon thread, every one judging Host by
+    allowed_hosts,
     and blocks the calling thread forever (a signal handler ends it).
 
     Every listener is bound with make_server before any is served: an OSError
@@ -351,7 +428,7 @@ def serve(listeners: Sequence[tuple[Router, int]], *, log: Callable[[str], None]
     servers: list[ThreadingHTTPServer] = []
     try:
         for router, port in listeners:
-            servers.append(_bind_all_interfaces(router, port, log))
+            servers.append(_bind_all_interfaces(router, port, allowed_hosts, log))
     except OSError:
         for server in servers:
             server.server_close()

@@ -270,7 +270,34 @@ def test_api_env() -> None:
         "KLAUDE_API_CLAUDE_HOME": "/home/claude",
         "KLAUDE_WORKSPACE_DIR": "workspace",
         "KLAUDE_API_SIGN_IN": "false",
+        "KLAUDE_API_POD_IPS": {"fieldRef": {"fieldPath": "status.podIPs"}},
+        "KLAUDE_API_ALLOWED_HOSTS": "t-klaude,t-klaude.default,t-klaude.default.svc,t-klaude.default.svc.cluster.local",
     }
+
+
+def test_api_allowed_hosts_are_the_service_names_then_the_installer_hosts() -> None:
+    """The Service's four DNS names in the release's namespace and cluster domain, then api.allowedHosts."""
+    docs = render(
+        {
+            "clusterDomain": "cluster.example",
+            "api": {"allowedHosts": ["api.example.test", "192.0.2.10", "2001:db8::10"]},
+        },
+        release="r",
+        namespace="tools",
+    )
+    (service,) = by_kind(docs, "Service")
+    name = service["metadata"]["name"]
+    assert _env(_container(_pod(docs), "api"))["KLAUDE_API_ALLOWED_HOSTS"] == ",".join(
+        [
+            name,
+            f"{name}.tools",
+            f"{name}.tools.svc",
+            f"{name}.tools.svc.cluster.example",
+            "api.example.test",
+            "192.0.2.10",
+            "2001:db8::10",
+        ]
+    )
 
 
 def test_hostname_from_prefix_and_version() -> None:

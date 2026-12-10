@@ -16,9 +16,11 @@ from __future__ import annotations
 from typing import Final
 
 __all__ = [
+    "ENV_ALLOWED_HOSTS",
     "ENV_CLAUDE_BIN",
     "ENV_CLAUDE_HOME",
     "ENV_METRICS_PORT",
+    "ENV_POD_IPS",
     "ENV_PORT",
     "ENV_READY_SCRIPT",
     "ENV_SIGN_IN",
@@ -55,6 +57,12 @@ ENV_SIGN_IN: Final = "KLAUDE_API_SIGN_IN"
 ENV_CLAUDE_BIN: Final = "KLAUDE_CLAUDE_BIN"
 # Shared with the server image: the workspace directory, relative to the home. Passed to the ready script.
 ENV_WORKSPACE_DIR: Final = "KLAUDE_WORKSPACE_DIR"
+# The Host names both listeners answer for besides loopback and ENV_POD_IPS, comma-separated: DNS names or IP
+# addresses, no port. The chart sets the Service's names and api.allowedHosts. Absent or empty: none.
+ENV_ALLOWED_HOSTS: Final = "KLAUDE_API_ALLOWED_HOSTS"
+# The pod's own IP addresses, comma-separated (the downward API's status.podIPs): the Host the kubelet's probes and
+# a PodMonitor's scrape send. Absent or empty: none.
+ENV_POD_IPS: Final = "KLAUDE_API_POD_IPS"
 
 # -- Routes on ENV_PORT --------------------------------------------------------------
 

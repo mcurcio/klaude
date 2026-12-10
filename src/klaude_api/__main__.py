@@ -67,7 +67,8 @@ def main(environ: Mapping[str, str] | None = None, flags: IsolationFlags | None 
     workspace_dir=...) and, ONLY when settings.sign_in is set, a LoginService
     spawning PipeLoginProcess.spawn(sign_in.claude_bin, claude_home=...);
     with sign-in off no service and no spawn callable exist. Serves the v1
-    routes on settings.port and the metrics route on settings.metrics_port;
+    routes on settings.port and the metrics route on settings.metrics_port,
+    both answering only a Host on loopback or in settings.allowed_hosts;
     an OSError from binding exits 2 with 'cannot listen (<type>)'.
     On SIGTERM: service.shutdown() when a service exists, then exit 0.
     """
@@ -108,6 +109,7 @@ def main(environ: Mapping[str, str] | None = None, flags: IsolationFlags | None 
                 (Router(v1_routes(probe, service)), settings.port),
                 (Router(metrics_routes(probe)), settings.metrics_port),
             ],
+            allowed_hosts=settings.allowed_hosts,
             log=_log,
         )
     except OSError as exc:

@@ -5,6 +5,9 @@
 nameOverride: ""
 fullnameOverride: ""
 
+# The cluster's DNS domain, for the Service's fully qualified name (<service>.<namespace>.svc.<clusterDomain>).
+clusterDomain: cluster.local
+
 # Claude Code itself. No klaude image contains it: the pod's first init container downloads this version for
 # the node's architecture from downloadBaseUrl, checks its SHA-256 and places it on a volume both containers
 # mount read-only. The defaults are the version this klaude release was tested with. To run another version,
@@ -83,6 +86,12 @@ api:
     pullPolicy: IfNotPresent
   # Health, status and (when enabled) the sign-in routes. The Service sends service.port here.
   port: 8080
+  # The API answers only requests whose Host names it (a DNS-rebinding defence); any other gets 421 bad_host.
+  # It always answers for localhost, loopback addresses, the pod's own IPs (the kubelet's probes, a PodMonitor's
+  # scrape) and the Service's names (<service>, <service>.<namespace>, <service>.<namespace>.svc and
+  # <service>.<namespace>.svc.<clusterDomain>). List here every other name clients use to reach it, e.g. your
+  # authenticating proxy's public host name: DNS names or IP addresses, without a port (any port is accepted).
+  allowedHosts: []
   signIn:
     # The routes that start a sign-in. Whoever opens the link they return approves it with their own claude.ai
     # account and then controls this server, so enable them only behind your own authentication (an

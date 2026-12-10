@@ -12,3 +12,7 @@ server:
     limits:
       memory: 2Gi
       ephemeral-storage: 4Gi
+api:
+  # A name clients would use besides the Service's own (install.sh checks the API answers it).
+  allowedHosts:
+    - klaude.example.test

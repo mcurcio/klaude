@@ -1,8 +1,9 @@
-"""The router (404, 405, params, headers) and the cross-site guard."""
+"""The router (404, 405, params, headers), the cross-site guard and the Host allowlist."""
 
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import socket
 import threading
 from contextlib import closing
@@ -13,11 +14,12 @@ import pytest
 
 from klaude_api.web import (
     SECURITY_HEADERS,
+    HostAllowlist,
     Request,
     Response,
     Route,
     Router,
-    guard_loopback_host,
+    guard_host,
     guard_unsafe,
     make_server,
     serve,
@@ -25,7 +27,7 @@ from klaude_api.web import (
 from tests.api.listeners import listening_on_all_interfaces
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
 HOST = "klaude.example.test"
 SAME_ORIGIN = {
@@ -190,59 +192,141 @@ def test_a_get_is_never_guarded() -> None:
     assert response.status is HTTPStatus.OK
 
 
-# --- the loopback Host guard (DNS rebinding through a port-forward) ---------------
+# --- the Host allowlist (DNS rebinding) ---------------------------------------------
+
+# As the chart sets it: the pod's IPs, the Service's names, an installer's name.
+POD_IPS = ["10.244.0.7", "fd00::7"]
+SERVICE_NAMES = ["klaude", "klaude.ns", "klaude.ns.svc", "klaude.ns.svc.cluster.local"]
+ALLOWED = HostAllowlist.of([*POD_IPS, *SERVICE_NAMES, "Klaude.Example.Test"])
+
+
+def allowed_forms() -> list[str]:
+    """Every allowed host, with and without a port."""
+    hosts = ["localhost", "LocalHost", "127.0.0.1", "127.0.0.2", "[::1]", "[::ffff:127.0.0.1]"]
+    hosts += ["10.244.0.7", "[fd00::7]", "[FD00:0:0::7]", "[::ffff:10.244.0.7]"]
+    hosts += [*SERVICE_NAMES, "KLAUDE.NS.SVC", "klaude.example.test"]
+    return [form for host in hosts for form in (host, f"{host}:8080", f"{host}:80")]
+
+
+@pytest.mark.parametrize("host", allowed_forms())
+def test_an_allowed_host_passes(host: str) -> None:
+    assert guard_host([host], ALLOWED) is None
 
 
 @pytest.mark.parametrize(
-    "host", ["localhost", "localhost:8080", "LocalHost:8080", "127.0.0.1:8080", "127.0.0.2", "[::1]:8080"]
+    "host",
+    [
+        "rebind.attacker.example",
+        "rebind.attacker.example:8080",
+        "klaude.ns.svc.attacker.example",
+        "x.klaude.ns.svc",
+        "klaude.other",
+        "localhost.",
+        "localhost.:8080",
+        "klaude.ns.svc.cluster.local.",
+        "10.0.0.5:8080",
+        "10.244.0.70",
+        "[fd00::8]:8080",
+    ],
 )
-@pytest.mark.parametrize("peer", ["127.0.0.1", "::1", "::ffff:127.0.0.1"])
-def test_a_loopback_peer_naming_a_loopback_host_is_allowed(peer: str, host: str) -> None:
-    assert guard_loopback_host(peer, host) is None
-
-
-@pytest.mark.parametrize(
-    "host", ["rebind.attacker.example:8080", "rebind.attacker.example", "10.0.0.5:8080", "localhost.:8080", "", None]
-)
-def test_a_loopback_peer_naming_another_host_is_bad_host(host: str | None) -> None:
-    response = guard_loopback_host("127.0.0.1", host)
+def test_a_host_on_no_list_is_misdirected(host: str) -> None:
+    response = guard_host([host], ALLOWED)
     assert response is not None
-    assert (response.status, response.body) == (HTTPStatus.FORBIDDEN, b'{"error":"bad_host"}')
+    assert (response.status, response.body) == (HTTPStatus.MISDIRECTED_REQUEST, b'{"error":"bad_host"}')
 
 
-def test_another_peer_is_not_judged_by_its_host() -> None:
-    assert guard_loopback_host("10.1.2.3", "klaude.example.test") is None
+@pytest.mark.parametrize(
+    "values",
+    [
+        [],
+        [""],
+        ["localhost", "localhost"],
+        ["localhost", "rebind.attacker.example"],
+        ["rebind.attacker.example@localhost"],
+        ["localhost/x"],
+        ["localhost:"],
+        ["localhost:123456"],
+        ["localhost:http"],
+        ["[::1"],
+        ["::1"],
+        ["[fe80::1%eth0]"],
+        [" localhost"],
+    ],
+)
+def test_no_single_well_formed_host_is_a_bad_request(values: list[str]) -> None:
+    response = guard_host(values, ALLOWED)
+    assert response is not None
+    assert (response.status, response.body) == (HTTPStatus.BAD_REQUEST, b'{"error":"bad_request"}')
 
 
-@pytest.mark.parametrize(("method", "path"), [("GET", "/things/a"), ("POST", "/things/a/do")])
-def test_a_rebinding_shaped_request_through_the_loopback_is_refused(method: str, path: str) -> None:
-    """Origin == Host == the attacker's rebound name, on a GET and on a guarded POST."""
-    lines: list[str] = []
-    server = make_server(ROUTER, host="127.0.0.1", port=0, log=lines.append)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+def test_an_empty_allowlist_still_allows_loopback() -> None:
+    assert guard_host(["localhost:8080"], HostAllowlist()) is None
+    assert guard_host(["[::1]:8080"], HostAllowlist()) is None
+    assert guard_host(["klaude"], HostAllowlist()) is not None
+
+
+@pytest.mark.parametrize(
+    "entry", ["", "a:80", "[::1]", "-a", "a-", "a..b", ".a", "a_b", "a b", "x" * 64, ("a." * 127) + "a", "*.a"]
+)
+def test_a_malformed_entry_is_refused(entry: str) -> None:
+    with pytest.raises(ValueError, match="not an IP address or a DNS name") as raised:
+        HostAllowlist.entry(entry)
+    if len(entry) > 2:
+        assert entry not in str(raised.value)
+
+
+def test_entries_are_normalized() -> None:
+    assert HostAllowlist.of(["A.B", "FD00::0:7", "::ffff:10.0.0.1"]) == HostAllowlist(
+        frozenset({"a.b"}), frozenset({ipaddress.ip_address("fd00::7"), ipaddress.ip_address("10.0.0.1")})
+    )
+
+
+def call(port: int, method: str, path: str, hosts: list[str]) -> int:
+    """One request to 127.0.0.1:port with exactly these Host fields; its status."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        port = server.server_address[1]
+        conn.putrequest(method, path, skip_host=True)
+        for host in hosts:
+            conn.putheader("Host", host)
+        conn.putheader("Origin", f"http://{hosts[0]}" if hosts else "http://localhost")
+        conn.putheader("Sec-Fetch-Site", "same-origin")
+        conn.putheader("Content-Type", "application/json")
+        body = b"{}" if method == "POST" else b""
+        conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        return conn.getresponse().status
+    finally:
+        conn.close()
 
-        def call(host: str) -> int:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            try:
-                headers = {
-                    "Host": host,
-                    "Origin": f"http://{host}",
-                    "Sec-Fetch-Site": "same-origin",
-                    "Content-Type": "application/json",
-                }
-                conn.request(method, path, body=b"{}" if method == "POST" else None, headers=headers)
-                return conn.getresponse().status
-            finally:
-                conn.close()
 
-        assert call(f"rebind.attacker.example:{port}") == HTTPStatus.FORBIDDEN
-        assert call(f"localhost:{port}") == HTTPStatus.OK
+@pytest.fixture
+def served_port() -> Iterator[int]:
+    """The router on a real socket, judging Host by ALLOWED."""
+    lines: list[str] = []
+    server = make_server(ROUTER, host="127.0.0.1", port=0, allowed_hosts=ALLOWED, log=lines.append)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server.server_address[1]
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize(("method", "path"), [("GET", "/things/a"), ("POST", "/things/a/do")])
+def test_a_rebinding_request_is_refused_on_a_real_socket(served_port: int, method: str, path: str) -> None:
+    """Origin == Host == the attacker's rebound name, on a GET and on a guarded POST, from any peer."""
+    port = served_port
+    assert call(port, method, path, [f"rebind.attacker.example:{port}"]) == HTTPStatus.MISDIRECTED_REQUEST
+    assert call(port, method, path, [f"localhost:{port}"]) == HTTPStatus.OK
+    assert call(port, method, path, [f"klaude.ns.svc:{port}"]) == HTTPStatus.OK
+    # The kubelet's probe and a PodMonitor's scrape name the pod's IP.
+    assert call(port, method, path, [f"10.244.0.7:{port}"]) == HTTPStatus.OK
+    assert call(port, method, path, [f"[fd00::7]:{port}"]) == HTTPStatus.OK
+
+
+def test_two_host_fields_are_a_bad_request_on_a_real_socket(served_port: int) -> None:
+    assert call(served_port, "GET", "/things/a", ["localhost", "rebind.attacker.example"]) == HTTPStatus.BAD_REQUEST
+    assert call(served_port, "GET", "/things/a", []) == HTTPStatus.BAD_REQUEST
 
 
 # --- serve -----------------------------------------------------------------------
@@ -255,7 +339,11 @@ def test_serve_binds_every_listener_before_serving_any() -> None:
         free_port = free.getsockname()[1]
         free.close()
         with pytest.raises(OSError):  # noqa: PT011 - any bind failure
-            serve([(ROUTER, free_port), (ROUTER, taken.getsockname()[1])], log=lines.append)
+            serve(
+                [(ROUTER, free_port), (ROUTER, taken.getsockname()[1])],
+                allowed_hosts=HostAllowlist(),
+                log=lines.append,
+            )
     assert lines == []
     # The first listener's socket was closed again: its port binds.
     with closing(listening_on_all_interfaces(free_port)):
@@ -269,7 +357,12 @@ def test_serve_answers_on_ipv6_and_ipv4() -> None:
         free.bind(("127.0.0.1", 0))
         port = free.getsockname()[1]
     lines: list[str] = []
-    threading.Thread(target=serve, args=([(ROUTER, port)],), kwargs={"log": lines.append}, daemon=True).start()
+    threading.Thread(
+        target=serve,
+        args=([(ROUTER, port)],),
+        kwargs={"allowed_hosts": HostAllowlist(), "log": lines.append},
+        daemon=True,
+    ).start()
 
     def status(address: str) -> int:
         for _ in range(50):
@@ -284,5 +377,5 @@ def test_serve_answers_on_ipv6_and_ipv4() -> None:
         return 0
 
     assert status("::1") == HTTPStatus.OK
-    # An IPv4 peer arrives IPv4-mapped; the loopback guard still knows it.
+    # An IPv4 peer arrives IPv4-mapped.
     assert status("127.0.0.1") == HTTPStatus.OK

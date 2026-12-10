@@ -57,7 +57,7 @@ then finish the setup as the project README describes ("Finishing the setup").
 Whoever opens that link approves it with their own claude.ai account and then controls this server: its
 Remote Control sessions, its git token and its MCP servers' keys. Enable the routes only behind your own
 authentication: an authenticating proxy in front of the Service, with `networkPolicy.apiFrom` admitting only
-that proxy. A NetworkPolicy is only enforced when the cluster's network plugin supports NetworkPolicy.
+that proxy (and its public host name in `api.allowedHosts` when it passes that on as `Host`). A NetworkPolicy is only enforced when the cluster's network plugin supports NetworkPolicy.
 
 ## Values
 
@@ -65,6 +65,7 @@ that proxy. A NetworkPolicy is only enforced when the cluster's network plugin s
 |---|---|---|---|
 | `nameOverride` | string | `""` | Replaces the chart name in resource names. |
 | `fullnameOverride` | string | `""` | Replaces the whole resource name prefix. |
+| `clusterDomain` | string | `cluster.local` | The cluster's DNS domain, for the Service's fully qualified name (`<service>.<namespace>.svc.<clusterDomain>`), which the API answers for. |
 | `claudeCode.version` | string | `"2.1.332"` | The Claude Code release (X.Y.Z) the install step downloads; the default is the version this klaude release was tested with. |
 | `claudeCode.sha256.amd64` | string | the default version's | SHA-256 of the linux-x64 binary (from `<downloadBaseUrl>/<version>/manifest.json`). |
 | `claudeCode.sha256.arm64` | string | the default version's | SHA-256 of the linux-arm64 binary; only the running node's checksum is required. |
@@ -89,6 +90,7 @@ that proxy. A NetworkPolicy is only enforced when the cluster's network plugin s
 | `api.image.digest` | string | the release's image | `sha256:<64 hex>`; when set the image is pulled by digest. `""` pulls by tag. |
 | `api.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
 | `api.port` | integer | `8080` | Health, status and (when enabled) the sign-in routes; the Service sends `service.port` here. |
+| `api.allowedHosts` | list of string | `[]` | Every other `Host` the API answers, e.g. your authenticating proxy's public host name: DNS names (lower case) or IP addresses, no port (any port is accepted). The API always answers `localhost`, loopback addresses, the pod's own IPs and the Service's names (`<service>`, `<service>.<namespace>`, `<service>.<namespace>.svc`, `<service>.<namespace>.svc.<clusterDomain>`); any other `Host` gets 421 `bad_host`, a DNS-rebinding defence ([docs/api.md](../../docs/api.md#the-host-header)). |
 | `api.signIn.enabled` | boolean | `false` | The routes that start a sign-in. See the warning above. |
 | `api.resources` | ResourceRequirements | requests 50m CPU, 128Mi memory; limit 1Gi memory | The API container's resources (a sign-in runs Claude Code inside it). |
 | `install.resources` | ResourceRequirements | requests 50m CPU, 64Mi memory; limit 256Mi memory | The install step's resources. |

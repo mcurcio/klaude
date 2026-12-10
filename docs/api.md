@@ -12,6 +12,26 @@ Every body is JSON (`application/json`) unless a route says otherwise. Every err
 and connections from the page's own origin only, no framing), `Cache-Control: no-store`,
 `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 
+## The Host header
+
+Both listeners answer only a request whose `Host` names the API. A DNS-rebinding page (a site whose own name an
+attacker re-pointed at the API's address) sends its own name, which is on no list. A request is answered when its
+one `Host` is, with any port or none:
+
+- `localhost` or a loopback address (`kubectl port-forward`, a caller inside the pod);
+- one of the pod's own IP addresses (the chart reads them from the downward API's `status.podIPs`): the kubelet's
+  probes and a PodMonitor's scrape name the pod's IP;
+- one of the Service's names: `<service>`, `<service>.<namespace>`, `<service>.<namespace>.svc` and
+  `<service>.<namespace>.svc.<clusterDomain>`;
+- an entry of the chart value `api.allowedHosts`: every other name clients use, such as your authenticating
+  proxy's public host name when it passes that on as `Host`.
+
+Names compare case-insensitively and exactly: no wildcards, and a trailing dot is a different name. Any other
+`Host` gets 421 `bad_host` (Misdirected Request: RFC 9110's status for a request this server is not configured to
+answer for that host). A request without exactly one well-formed `Host` gets 400 `bad_request`. The check runs
+before anything else, on every route and both ports. Without the chart, the API reads the lists from
+`KLAUDE_API_POD_IPS` and `KLAUDE_API_ALLOWED_HOSTS` (comma-separated; absent means none).
+
 ## Routes that are always on
 
 | Method | Path | Answer |
@@ -84,7 +104,8 @@ own sign-in in front of the API.
 
 | Status | Code | When |
 |---|---|---|
-| 403 | `bad_host` | The request came from the pod's loopback (kubectl port-forward, an in-pod caller) and its `Host` is not `localhost` or a loopback address: a DNS-rebinding page sends its own name |
+| 400 | `bad_request` | Not exactly one `Host`, or a malformed one ([The Host header](#the-host-header)) |
+| 421 | `bad_host` | The `Host` names none of the allowed hosts ([The Host header](#the-host-header)) |
 | 404 | `not_found` | No route has this path |
 | 405 | `method_not_allowed` | The path exists for other methods (listed in `Allow`) |
 | 500 | `internal_error` | An unexpected failure; the log names its type |

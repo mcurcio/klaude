@@ -99,7 +99,9 @@ checkouts). Enable it only behind your own authentication:
 
 - put an authenticating proxy (for example oauth2-proxy, or an ingress or gateway that signs users in with your
   OIDC identity provider) in front of the klaude Service, and
-- set `networkPolicy.apiFrom` so that only that proxy reaches the API port.
+- set `networkPolicy.apiFrom` so that only that proxy reaches the API port, and
+- if the proxy passes its own public host name on as `Host`, list that name in `api.allowedHosts` (the API
+  answers any other name with 421 `bad_host`; see [docs/api.md](docs/api.md#the-host-header)).
 
 Or reach it only through `kubectl port-forward`, which needs no proxy: leave `networkPolicy.apiFrom` empty, so
 nothing in the cluster reaches the API port, and Kubernetes' own authorization decides who may open the
@@ -178,11 +180,12 @@ bumps it by hand (no bot watches Claude Code's releases), so set the version you
 - **In-pod callers reach the API unauthenticated.** Containers in a pod share one network namespace, and a
   NetworkPolicy does not apply inside the pod: the server's sessions can call the API on localhost. Today's
   routes give them little (a sign-in cannot start while signed in), but weigh it before you add routes.
-- **A port-forward is not a way in for other sites.** A request that reaches the API on the pod's loopback, as
-  `kubectl port-forward` does, must name `localhost` or a loopback address as its `Host`; anything else gets 403
-  `bad_host`. That stops a web page whose own name was re-pointed at 127.0.0.1 (DNS rebinding) from driving the
-  API through your port-forward. Requests from other addresses (the Service, your proxy) are not judged by
-  their `Host`, so the proxy in front of the sign-in page must do its own authentication.
+- **Other sites cannot borrow your browser's reach.** The API answers only a `Host` that names it: `localhost`
+  or a loopback address (`kubectl port-forward`), the pod's own IPs (the kubelet's probes, a PodMonitor's scrape),
+  the Service's DNS names, and the names you list in `api.allowedHosts`; anything else gets 421 `bad_host`. That
+  stops a web page whose own name was re-pointed at the API's address (DNS rebinding) from driving it through
+  your port-forward, your proxy or the cluster network. It is not authentication: the proxy in front of the
+  sign-in page must still do its own.
 - **The sign-in page is the sensitive part.** See [Enabling the sign-in page](#enabling-the-sign-in-page).
 - Both containers run as UID/GID 10001 with no capabilities and no privilege escalation; the pod mounts no
   service-account token.

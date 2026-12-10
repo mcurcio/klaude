@@ -20,7 +20,7 @@ from klaude_api.process import LoginProcess, PipeLoginProcess
 from klaude_api.routes import v1_routes
 from klaude_api.service import LoginService
 from klaude_api.setup_status import ReadyScriptProbe, SetupCheckError, SetupStatus
-from klaude_api.web import SECURITY_HEADERS, Request, Router, make_server
+from klaude_api.web import SECURITY_HEADERS, HostAllowlist, Request, Router, make_server
 from tests.api.fake_claude import (
     EXPECTED_CODE,
     LOGIN_URL,
@@ -92,7 +92,7 @@ def _serve(tmp_path: Path, *, sign_in: bool) -> Iterator[Server]:
 
     service = LoginService(spawn=spawn, probe=probe, log=lines.append) if sign_in else None
     router = Router(v1_routes(probe, service))
-    httpd = make_server(router, host="127.0.0.1", port=0, log=lines.append)
+    httpd = make_server(router, host="127.0.0.1", port=0, allowed_hosts=HostAllowlist(), log=lines.append)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
