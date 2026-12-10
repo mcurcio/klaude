@@ -187,9 +187,10 @@ def test_entrypoint_leaves_an_already_trusted_config_untouched(start_server: Sta
 
 
 def test_entrypoint_runs_on_the_charts_two_volumes(start_server: StartServer) -> None:
-    """The config directory and the workspace as separate mounts, as the chart lays them out: setup is read from and
-    trust written to the config volume, and the server runs in the workspace volume."""
-    mounts = ("--tmpfs", f"{CONFIG_DIR}:uid=10001,gid=10001", "--tmpfs", f"{HOME}/{WORKSPACE}:uid=10001,gid=10001")
+    """The home and the workspace inside it as separate mounts, as the chart lays them out (a fresh config volume
+    has no config directory yet): setup is read from and trust written to CLAUDE_CONFIG_DIR on the home's volume,
+    and the server runs in the workspace volume."""
+    mounts = ("--tmpfs", f"{HOME}:uid=10001,gid=10001", "--tmpfs", f"{HOME}/{WORKSPACE}:uid=10001,gid=10001")
     server = start_server(setup=set_up_home({"remoteDialogSeen": True}), extra=mounts)
 
     assert started(server) == (f"{HOME}/{WORKSPACE}", REMOTE_CONTROL)
@@ -199,7 +200,7 @@ def test_entrypoint_runs_on_the_charts_two_volumes(start_server: StartServer) ->
         "projects": {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}},
     }
     assert server.sh(f"test -e {HOME}/.claude.json").returncode != 0
-    mounted = server.sh(f"grep -c -e ' {CONFIG_DIR} ' -e ' {HOME}/{WORKSPACE} ' /proc/mounts")
+    mounted = server.sh(f"grep -c -e ' {HOME} ' -e ' {HOME}/{WORKSPACE} ' /proc/mounts")
     assert mounted.stdout.strip() == "2", mounted.stdout
 
 

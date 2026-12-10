@@ -6,8 +6,9 @@
 # Installs the chart with tests/chart/kind/values.yaml and checks, while the server is signed out:
 #   - the pod becomes Ready (readiness is the API serving, not the sign-in; the kubelet's probe names the pod's IP as
 #     its Host, which the API's Host allowlist must take);
-#   - both volumes' PVCs (config and workspace) are Bound, and the server has the config volume at CLAUDE_CONFIG_DIR
-#     and the workspace volume at the workspace, two separate mounts; the API has the config volume only;
+#   - both volumes' PVCs (config and workspace) are Bound, and the server has the config volume at the home (with
+#     CLAUDE_CONFIG_DIR in it) and the workspace volume at the workspace, two separate mounts; the API has the config
+#     volume only;
 #   - the Service's EndpointSlice holds the pod with its port resolved to api.port (the API is a native sidecar);
 #   - `claude --version` in the server starts with the chart's Claude Code version, and the binary is read-only;
 #   - the API's status says the next step is login and carries no sign-in attempt; the sign-in route is off (404);
@@ -129,20 +130,21 @@ for claim in "${claims[@]}"; do
 done
 echo "ok: both PVCs Bound: ${claims[*]}"
 
-# The mounts as the containers see them: the config volume at CLAUDE_CONFIG_DIR and the workspace at the workspace
-# directory, each its own mount point in the server (mountinfo's fifth field); only the config volume in the API.
+# The mounts as the containers see them: the config volume at the home, holding CLAUDE_CONFIG_DIR, and the workspace
+# at the workspace directory, each its own mount point in the server (mountinfo's fifth field); only the config
+# volume in the API.
 # shellcheck disable=SC2016 # expanded by the container's shell
 config_dir=$(kubectl -n "$namespace" exec "deploy/$release" -c server -- sh -c 'echo "$CLAUDE_CONFIG_DIR"')
 [[ "$config_dir" == /home/claude/.claude ]] || fail "the server's CLAUDE_CONFIG_DIR is $config_dir"
 # shellcheck disable=SC2016 # awk's field, not the shell's
 mount_points=$(kubectl -n "$namespace" exec "deploy/$release" -c server -- awk '{print $5}' /proc/self/mountinfo)
-for path in "$config_dir" "/home/claude/$workspace_dir"; do
+for path in /home/claude "/home/claude/$workspace_dir"; do
   grep -qx -- "$path" <<<"$mount_points" || fail "no volume is mounted at $path in the server: $mount_points"
 done
 api_volumes=$(kubectl -n "$namespace" get deploy "$release" -o json \
   | jq -r '.spec.template.spec.initContainers[] | select(.name == "api") | [.volumeMounts[].name] | sort | join(",")')
 [[ "$api_volumes" == "api-tmp,config" ]] || fail "the API mounts $api_volumes, want api-tmp,config"
-echo "ok: config volume at $config_dir and the workspace at ~/$workspace_dir, apart; the API has the config only"
+echo "ok: config volume at the home ($config_dir in it) and the workspace at ~/$workspace_dir, apart; the API has the config only"
 
 # The endpoints, not a port-forward (which bypasses them): the Service must resolve to the API's port on the pod.
 # The endpoint controller follows readiness within moments: allow it 30 s.

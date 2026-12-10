@@ -212,12 +212,15 @@ def test_accepts_a_low_service_port() -> None:
     ("key", "value"),
     [("existingClaim", "my-home"), ("size", "20Gi"), ("storageClass", "fast"), ("accessModes", ["ReadWriteOnce"])],
 )
-def test_refuses_the_single_home_volume_keys_naming_the_key(key: str, value: object) -> None:
-    """The one-volume chart's keys, replaced by persistence.config and persistence.workspace, are refused by name."""
+def test_refuses_the_single_home_volume_keys_naming_their_replacements(key: str, value: object) -> None:
+    """The one-volume chart's keys are refused by a message naming the key, the two volumes that replaced it and the
+    README's upgrade section, not by a generic schema error."""
     error = render_error({"persistence": {key: value}})
-    assert SCHEMA_ERROR in error
-    assert "persistence" in error
-    assert f"'{key}'" in error
+    assert SCHEMA_ERROR not in error
+    assert f"persistence.{key} was removed" in error
+    assert "persistence.config" in error
+    assert "persistence.workspace" in error
+    assert "Upgrading from 0.1" in error
 
 
 @pytest.mark.parametrize("volume", ["config", "workspace"])

@@ -23,7 +23,7 @@ order:
    serves, signed in or not: whether the server is signed in is the API's status (`/api/v1/status`) and the
    `klaude_setup_ready` metric, never readiness. The Service publishes the pod's address even while the pod is
    not Ready (`publishNotReadyAddresses`), so the API stays reachable while the server container restarts. It
-   mounts the config volume (never the workspace), read-only unless the sign-in routes are on.
+   mounts the config volume, the home (never the workspace), read-only unless the sign-in routes are on.
 3. **server** (server image): prepares the home, waits until the one-time setup is done, then runs
    `claude remote-control` in the workspace. It has no probes: it exits on a connection it cannot restore and
    the kubelet restarts it. It mounts the Claude Code binary read-only.
@@ -41,28 +41,41 @@ The server has two volumes, each configured on its own under `persistence`:
 
 | Volume | Holds | Mounted at | Claim the chart creates |
 |---|---|---|---|
-| `persistence.config` | Claude Code's state: the sign-in, settings, `.claude.json`, MCP servers, the sessions' history | `/home/claude/.claude` in the server (`CLAUDE_CONFIG_DIR`) and the API | `<full name>-config`, 2Gi |
-| `persistence.workspace` | the sessions' code | `/home/claude/<server.workspaceDir>` in the server only | `<full name>-workspace`, 20Gi |
+| `persistence.config` | the home: Claude Code's state in `~/.claude` (the sign-in, settings, `.claude.json`, MCP servers, the sessions' history), and the sessions' dotfiles and tool caches | `/home/claude` in the server and the API | `<full name>-config`, 10Gi |
+| `persistence.workspace` | the sessions' code | `/home/claude/<server.workspaceDir>`, inside the home, in the server only | `<full name>-workspace`, 20Gi |
 
-The server sets `CLAUDE_CONFIG_DIR`, so Claude Code writes `.claude.json` into the config volume rather than into
-the home itself. The rest of the home (`/home/claude`, outside the two mounts) is the container's own filesystem:
-anything a session leaves there, such as `~/.gitconfig` or a tool's cache, is lost when the container restarts.
+The server sets `CLAUDE_CONFIG_DIR=/home/claude/.claude`, so Claude Code keeps `.claude.json` there too rather
+than directly in the home. Claude Code deletes session transcripts older than its `cleanupPeriodDays` setting
+(30 days by default); tool caches (`~/.cache`, `~/.npm` and the like) are what else grows the config volume.
+
+Both volumes attach to the one pod, so on ReadWriteOnce storage they must be attachable on the same node: the
+chart's own claims bind together on a `WaitForFirstConsumer` StorageClass, but two `existingClaim`s already bound
+in different zones or on different nodes (local-path, zonal block storage) leave the pod Pending.
 
 Each volume is a PVC, kept when the release is uninstalled: the chart's own (`<full name>-config` or
 `<full name>-workspace`), or yours, named by `existingClaim`. Installing a release of the same name in the same
 namespace again adopts the chart's claims (Helm 3.2 or later). Another release name, or a changed `nameOverride` or
 `fullnameOverride`, names new, empty claims: set each `existingClaim` to the old one to keep it. With
 `enabled: false` a volume is an `emptyDir` of `size` instead, gone with the pod: without the config volume every
-new pod starts signed out.
+new pod starts signed out. The chart refuses an `existingClaim` on a volume with `enabled: false`.
 
 A volume's `storageClass` and `accessModes` are fixed once the chart has created its PVC (Kubernetes cannot change
 them), and its `size` can only grow, on a StorageClass that allows expansion; a `helm upgrade` that changes them
 otherwise fails. To move a volume, copy it to a new claim and set its `existingClaim`.
 
-The chart before these two volumes had one, `persistence.existingClaim`, `size`, `storageClass` and `accessModes`
-for a single home claim (`<full name>-home`); the schema now refuses those keys
-(`additional properties 'size' not allowed`). That claim's `.claude/` directory, plus its `.claude.json` moved
-into it, is a config volume; its workspace directory's content is a workspace volume.
+### Upgrading from 0.1
+
+Chart 0.1 had one volume, `persistence.existingClaim`, `size`, `storageClass` and `accessModes`, for a single
+home claim (`<full name>-home`). The chart now refuses those keys, naming the two volumes that replaced them. A
+`helm upgrade` from 0.1 no longer mounts `<full name>-home` (Helm keeps it, as it keeps every claim the chart
+made) and the new pod starts signed out with an empty workspace on two new claims. To keep the old data, before
+the upgrade (or with the pod scaled to zero after it), copy from the old claim:
+
+- everything but the workspace directory into the config volume, with `~/.claude.json` moved to
+  `~/.claude/.claude.json` (Claude Code now reads it there);
+- the workspace directory's content into the workspace volume.
+
+Then delete `<full name>-home`: nothing mounts it, and it keeps its storage until you do.
 
 ## Signing in
 
@@ -121,13 +134,13 @@ that proxy (and its public host name in `api.allowedHosts` when it passes that o
 | `metrics.podMonitor.labels` | map | `{}` | Extra labels on the PodMonitor, e.g. for your Prometheus' selector. |
 | `service.type` | string | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`. |
 | `service.port` | integer | `80` | The Service port (to the API). |
-| `persistence.config.enabled` | boolean | `true` | Claude Code's state on a PVC; `false`: an `emptyDir`, signed out on every new pod. See [The volumes](#the-volumes). |
-| `persistence.config.existingClaim` | string | `""` | Mount this existing PVC; the chart then creates none. |
-| `persistence.config.size` | quantity | `2Gi` | Otherwise the size of the PVC the chart creates (kept on uninstall); can only grow after install. The `emptyDir`'s size cap when not enabled. |
+| `persistence.config.enabled` | boolean | `true` | The home, with Claude Code's state, on a PVC; `false`: an `emptyDir`, signed out on every new pod. See [The volumes](#the-volumes). |
+| `persistence.config.existingClaim` | string | `""` | Mount this existing PVC; the chart then creates none. Refused when `enabled` is `false`. |
+| `persistence.config.size` | quantity | `10Gi` | Otherwise the size of the PVC the chart creates (kept on uninstall); can only grow after install. The `emptyDir`'s size cap when not enabled. |
 | `persistence.config.storageClass` | string | `""` | Empty uses the cluster's default StorageClass. Fixed at install. |
 | `persistence.config.accessModes` | list | `[ReadWriteOnce]` | The created PVC's access modes. Fixed at install. |
 | `persistence.workspace.enabled` | boolean | `true` | The sessions' code on a PVC; `false`: an `emptyDir`, empty on every new pod. |
-| `persistence.workspace.existingClaim` | string | `""` | Mount this existing PVC; the chart then creates none. |
+| `persistence.workspace.existingClaim` | string | `""` | As `persistence.config.existingClaim`. |
 | `persistence.workspace.size` | quantity | `20Gi` | As `persistence.config.size`. |
 | `persistence.workspace.storageClass` | string | `""` | As `persistence.config.storageClass`. |
 | `persistence.workspace.accessModes` | list | `[ReadWriteOnce]` | As `persistence.config.accessModes`. |

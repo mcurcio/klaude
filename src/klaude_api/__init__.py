@@ -52,7 +52,7 @@ ENV_METRICS_PORT: Final = "KLAUDE_API_METRICS_PORT"
 ENV_READY_SCRIPT: Final = "KLAUDE_API_READY_SCRIPT"
 # Absolute path of the server's home; given only to children (as HOME). The workspace's trust entry is keyed by it.
 ENV_CLAUDE_HOME: Final = "KLAUDE_API_CLAUDE_HOME"
-# Absolute path of Claude Code's state directory (the config volume, mounted into the API container); given only
+# Absolute path of Claude Code's state directory (on the config volume, mounted into the API container); given only
 # to children, as CLAUDE_CONFIG_DIR.
 ENV_CLAUDE_CONFIG_DIR: Final = "KLAUDE_API_CLAUDE_CONFIG_DIR"
 # "true" or "false"; absent means "false". Only "true" registers the sign-in routes.

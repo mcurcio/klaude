@@ -60,13 +60,15 @@ helm install klaude oci://ghcr.io/mcurcio/charts/klaude --version <version> -n k
 Pick `<version>` from the [releases](https://github.com/mcurcio/klaude/releases). The chart creates two volumes
 on your default StorageClass, each configured on its own:
 
-- **config** (`persistence.config`, 2 GiB): Claude Code's state, at `~/.claude` (`CLAUDE_CONFIG_DIR`): the login,
-  settings, `.claude.json`, MCP servers and the sessions' history;
-- **workspace** (`persistence.workspace`, 20 GiB): the code, at `~/workspace` (`server.workspaceDir`).
+- **config** (`persistence.config`, 10 GiB): the home, `/home/claude`, with Claude Code's state in `~/.claude`
+  (`CLAUDE_CONFIG_DIR`): the login, settings, `.claude.json`, MCP servers and the sessions' history; the sessions'
+  dotfiles and tool caches live there too;
+- **workspace** (`persistence.workspace`, 20 GiB): the code, at `~/workspace` (`server.workspaceDir`), inside the
+  home.
 
 Set a volume's `existingClaim` to use your own claim, or its `storageClass`, `size` and `accessModes`; see the
-[chart's README](charts/klaude/README.md#the-volumes). The rest of the home is the container's own filesystem,
-lost when it restarts.
+[chart's README](charts/klaude/README.md#the-volumes), which also says how to upgrade from chart 0.1's single
+home volume.
 
 Both volumes are kept when you `helm uninstall` (the config volume holds the login). Installing a release of the
 same name in the same namespace again adopts them (Helm 3.2 or later). A release under another name, or a changed

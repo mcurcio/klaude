@@ -70,6 +70,25 @@ the chart creates, <fullname>-<volume>. Call with (dict "volume" "config" "root"
 {{- end -}}
 
 {{/*
+Refuses persistence values the chart would otherwise misread: the single home volume's keys this chart replaced
+(the schema lets them through so this message, not a generic schema error, reaches the user), and an existingClaim
+on a disabled volume (which would silently become an emptyDir).
+*/}}
+{{- define "klaude.checkPersistence" -}}
+{{- range $key := list "existingClaim" "size" "storageClass" "accessModes" }}
+{{- if hasKey $.Values.persistence $key }}
+{{- fail (printf "persistence.%s was removed: the chart has two volumes, persistence.config (the home, with Claude Code's state) and persistence.workspace (the code), each with enabled, existingClaim, size, storageClass and accessModes. See \"Upgrading from 0.1\" in the chart's README" $key) }}
+{{- end }}
+{{- end }}
+{{- range $volume := list "config" "workspace" }}
+{{- $persistence := index $.Values.persistence $volume }}
+{{- if and $persistence.existingClaim (not $persistence.enabled) }}
+{{- fail (printf "persistence.%s.existingClaim is set but persistence.%s.enabled is false: the volume would be an emptyDir and the claim unused. Set enabled: true, or remove existingClaim" $volume $volume) }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{/*
 The prefix of every Remote Control session's name: server.sessionNamePrefix, or the full name.
 */}}
 {{- define "klaude.sessionNamePrefix" -}}

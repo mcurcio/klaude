@@ -5,12 +5,12 @@
 #   sh tests/api/tracer.sh <api-image> <claude-binary>
 #
 # The container runs as the chart runs it: read-only root, its own /tmp, the
-# home's paths as the chart lays them out with only the config volume
-# writable (a fresh, empty CLAUDE_CONFIG_DIR at <home>/.claude; the rest of the
-# home read-only, so a CLI that writes outside its config directory fails
-# here), the binary mounted read-only where the install step puts it, sign-in
-# on, and the image's OWN ready script: a fresh config volume must report
-# `login`, so the API and the server image share one judge.
+# home's paths as the chart lays them out, with only CLAUDE_CONFIG_DIR writable
+# (a fresh, empty <home>/.claude; the rest of the home read-only, so a CLI that
+# writes its state outside CLAUDE_CONFIG_DIR, where the API and klaude-ready do
+# not look, fails here), the binary mounted read-only where the install step
+# puts it, sign-in on, and the image's OWN ready script: a fresh config
+# directory must report `login`, so the API and the server image share one judge.
 # It passes only when the attempt reaches awaiting_code with a link on one of
 # the API's LOGIN_HOSTS (read from the image, so the list has one home) whose
 # path holds /oauth/authorize, and the container then exits 0 on `docker stop`.

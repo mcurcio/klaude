@@ -1,7 +1,8 @@
 {{- $fullname := include "klaude.fullname" . }}
 {{- $hostname := include "klaude.hostname" . }}
 {{- $signIn := .Values.api.signIn.enabled }}
-{{- /* The server image's HOME, and Claude Code's state directory in it (CLAUDE_CONFIG_DIR, the config volume). */}}
+{{- include "klaude.checkPersistence" . }}
+{{- /* The server image's HOME (the config volume), and Claude Code's state directory in it (CLAUDE_CONFIG_DIR). */}}
 {{- $home := "/home/claude" }}
 {{- $configDir := printf "%s/.claude" $home }}
 {{- /* The API refuses to start with one port for both listeners: refuse the values instead of a pod never Ready. */}}
@@ -150,10 +151,10 @@ spec:
             - name: KLAUDE_API_ALLOWED_HOSTS
               value: {{ include "klaude.apiAllowedHosts" . | quote }}
           volumeMounts:
-            # Claude Code's state only, never the workspace. Read-only unless the sign-in routes are on: a sign-in
-            # writes the login there.
+            # The home with Claude Code's state, never the workspace. Read-only unless the sign-in routes are on: a
+            # sign-in writes the login there.
             - name: config
-              mountPath: {{ $configDir }}
+              mountPath: {{ $home }}
               readOnly: {{ not $signIn }}
             - name: api-tmp
               mountPath: /tmp
@@ -189,7 +190,7 @@ spec:
           image: {{ include "klaude.image" (dict "image" .Values.server.image "root" .) }}
           imagePullPolicy: {{ .Values.server.image.pullPolicy }}
           env:
-            # Where Claude Code keeps all its state, .claude.json included: the config volume's mount.
+            # Where Claude Code keeps all its state, .claude.json included, in the config volume.
             - name: CLAUDE_CONFIG_DIR
               value: {{ $configDir }}
             - name: KLAUDE_WORKSPACE_DIR
@@ -222,10 +223,11 @@ spec:
             {{- with .Values.server.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          # The rest of the home is the container's own filesystem, lost on a restart.
+          # The home is the config volume, Claude Code's state and the sessions' dotfiles and caches; the workspace
+          # volume is mounted inside it.
           volumeMounts:
             - name: config
-              mountPath: {{ $configDir }}
+              mountPath: {{ $home }}
             - name: workspace
               mountPath: {{ printf "%s/%s" $home .Values.server.workspaceDir }}
             - name: tmp

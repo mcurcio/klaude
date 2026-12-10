@@ -409,13 +409,25 @@
     "persistence": {
       "type": "object",
       "additionalProperties": false,
-      "description": "persistence.config (Claude Code's state) and persistence.workspace (the code), each its own volume",
+      "description": "persistence.config (the home, with Claude Code's state) and persistence.workspace (the code), each its own volume",
       "properties": {
         "config": {
           "$ref": "#/definitions/volume"
         },
         "workspace": {
           "$ref": "#/definitions/volume"
+        },
+        "existingClaim": {
+          "description": "Removed (the old single home volume): the chart's templates refuse it with a message naming persistence.config and persistence.workspace"
+        },
+        "size": {
+          "description": "Removed (the old single home volume): the chart's templates refuse it with a message naming persistence.config and persistence.workspace"
+        },
+        "storageClass": {
+          "description": "Removed (the old single home volume): the chart's templates refuse it with a message naming persistence.config and persistence.workspace"
+        },
+        "accessModes": {
+          "description": "Removed (the old single home volume): the chart's templates refuse it with a message naming persistence.config and persistence.workspace"
         }
       }
     },

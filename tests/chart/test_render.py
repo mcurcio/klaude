@@ -85,7 +85,7 @@ def test_sign_in_off_by_default() -> None:
     api = _container(_pod(render()), "api")
     assert _env(api)["KLAUDE_API_SIGN_IN"] == "false"
     mounts = _mounts(api)
-    assert mounts["config"] == {"name": "config", "mountPath": "/home/claude/.claude", "readOnly": True}
+    assert mounts["config"] == {"name": "config", "mountPath": "/home/claude", "readOnly": True}
     assert "claude" not in mounts
     assert "workspace" not in mounts
 
@@ -169,7 +169,7 @@ def test_volumes() -> None:
     install = _mounts(_container(pod, "install"))
     assert install == {"claude": {"name": "claude", "mountPath": "/opt/klaude/claude"}}
     server = _mounts(_container(pod, "server"))
-    assert server["config"] == {"name": "config", "mountPath": "/home/claude/.claude"}
+    assert server["config"] == {"name": "config", "mountPath": "/home/claude"}
     assert server["workspace"] == {"name": "workspace", "mountPath": "/home/claude/workspace"}
     assert server["tmp"]["mountPath"] == "/tmp"  # noqa: S108 - the container's own /tmp, an emptyDir
     assert server["claude"] == {"name": "claude", "mountPath": "/opt/klaude/claude", "readOnly": True}
@@ -243,7 +243,7 @@ def test_default_claims_are_two_and_kept_on_uninstall() -> None:
         assert claim["spec"]["accessModes"] == ["ReadWriteOnce"]
         assert "storageClassName" not in claim["spec"]
         assert claim["metadata"]["labels"]["app.kubernetes.io/instance"] == "t"
-    assert claims["t-klaude-config"]["spec"]["resources"] == {"requests": {"storage": "2Gi"}}
+    assert claims["t-klaude-config"]["spec"]["resources"] == {"requests": {"storage": "10Gi"}}
     assert claims["t-klaude-workspace"]["spec"]["resources"] == {"requests": {"storage": "20Gi"}}
 
 
@@ -281,17 +281,24 @@ def test_an_existing_claim_is_mounted_and_only_the_other_created(volume: str, ot
 
 @pytest.mark.parametrize(("volume", "other"), [("config", "workspace"), ("workspace", "config")])
 def test_a_disabled_volume_is_an_empty_dir_of_its_size(volume: str, other: str) -> None:
-    values: dict[str, object] = {"persistence": {volume: {"enabled": False, "existingClaim": "ignored", "size": "3Gi"}}}
+    values: dict[str, object] = {"persistence": {volume: {"enabled": False, "size": "3Gi"}}}
     assert sorted(_claims(values)) == [f"t-klaude-{other}"]
     volumes = _volumes(values)
     assert volumes[volume] == {"name": volume, "emptyDir": {"sizeLimit": "3Gi"}}
     assert "persistentVolumeClaim" in volumes[other]
 
 
+@pytest.mark.parametrize("volume", ["config", "workspace"])
+def test_an_existing_claim_on_a_disabled_volume_is_refused(volume: str) -> None:
+    """Never a silent emptyDir in place of the claim the values name."""
+    error = render_error({"persistence": {volume: {"enabled": False, "existingClaim": "mine"}}})
+    assert f"persistence.{volume}.existingClaim is set but persistence.{volume}.enabled is false" in error
+
+
 def test_the_workspace_volume_is_mounted_at_the_workspace_dir() -> None:
     server = _mounts(_container(_pod(render({"server": {"workspaceDir": "Code/projects"}})), "server"))
     assert server["workspace"]["mountPath"] == "/home/claude/Code/projects"
-    assert server["config"]["mountPath"] == "/home/claude/.claude"
+    assert server["config"]["mountPath"] == "/home/claude"
 
 
 # -- A6: the environment contract ------------------------------------------------------------

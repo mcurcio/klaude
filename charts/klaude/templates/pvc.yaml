@@ -1,4 +1,5 @@
-{{- /* One claim per enabled volume without an existingClaim: config (Claude Code's state) and workspace (the code). */}}
+{{- include "klaude.checkPersistence" . }}
+{{- /* One claim per enabled volume without an existingClaim: config (the home, Claude Code's state) and workspace (the code). */}}
 {{- range $volume := keys .Values.persistence | sortAlpha }}
 {{- $persistence := index $.Values.persistence $volume }}
 {{- if and $persistence.enabled (not $persistence.existingClaim) }}

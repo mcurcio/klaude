@@ -13,7 +13,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VALUES = REPO_ROOT / "charts" / "klaude" / "values.yaml"
 HOME = "/home/claude"
-# The image's CLAUDE_CONFIG_DIR, where the chart mounts the config volume: Claude Code's state, .claude.json included.
+# The image's CLAUDE_CONFIG_DIR, on the chart's config volume (the home): Claude Code's state, .claude.json included.
 CONFIG_DIR = f"{HOME}/.claude"
 CLAUDE_DIR = "/opt/klaude/claude"
 CLAUDE_BIN = f"{CLAUDE_DIR}/bin/claude"

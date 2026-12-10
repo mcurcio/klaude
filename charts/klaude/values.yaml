@@ -133,8 +133,7 @@ service:
   type: ClusterIP
   port: 80
 
-# The server's two volumes, each configured on its own. Anything else in the home (/home/claude) is the container's
-# own filesystem, lost when the container restarts.
+# The server's two volumes, each configured on its own: config is the home, workspace the code inside it.
 #
 # Each volume: with enabled, the chart mounts existingClaim, or creates a PVC (<fullname>-config,
 # <fullname>-workspace) of size, kept when the release is uninstalled; size can only grow after install (on a
@@ -142,16 +141,19 @@ service:
 # accessModes are fixed at install: to change them, move the data to a new claim and set existingClaim. Without
 # enabled, the volume is an emptyDir: its data lasts only as long as the pod.
 persistence:
-  # Claude Code's state: the sign-in, settings, .claude.json, MCP servers and the sessions' history. Mounted at
-  # /home/claude/.claude (CLAUDE_CONFIG_DIR) in the server, and in the API, read-only unless api.signIn.enabled.
+  # The home, /home/claude: Claude Code's state in ~/.claude (CLAUDE_CONFIG_DIR: the sign-in, settings,
+  # .claude.json, MCP servers and the sessions' history), and whatever else the sessions keep in the home (dotfiles
+  # such as ~/.gitconfig, tool caches). Mounted in the server, and in the API, read-only unless api.signIn.enabled.
+  # Claude Code deletes session transcripts older than its cleanupPeriodDays setting (30 days by default).
   config:
     enabled: true
     existingClaim: ""
-    size: 2Gi
+    size: 10Gi
     storageClass: ""
     accessModes:
       - ReadWriteOnce
-  # The sessions' code: mounted at /home/claude/<server.workspaceDir> in the server only.
+  # The sessions' code: mounted at /home/claude/<server.workspaceDir>, inside the home, in the server only. Two
+  # existing ReadWriteOnce claims must be attachable on the same node.
   workspace:
     enabled: true
     existingClaim: ""
