@@ -4,7 +4,7 @@
 // from the API's `url`.
 "use strict";
 
-const SECTIONS = ["checking", "ready", "next-step", "starting", "awaiting", "submitting", "ended", "problem"];
+const SECTIONS = ["checking", "ready", "starting", "awaiting", "submitting", "ended", "problem"];
 const ACTIVE = new Set(["starting", "awaiting_code", "submitting"]);
 const REASONS = {
   spawn_error: "The Claude Code CLI could not be started.",
@@ -66,11 +66,9 @@ async function load() {
   const setup = result.data.setup;
   if (setup.ready) {
     show("ready");
-  } else if (setup.next_step === "login") {
-    await startLogin();
   } else {
-    $("next-step-name").textContent = setup.next_step;
-    show("next-step");
+    // Signing in is the only step.
+    await startLogin();
   }
 }
 

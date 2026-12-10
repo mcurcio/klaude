@@ -45,19 +45,16 @@ before anything else, on every route and both ports. Without the chart, the API 
 | GET | `/healthz` | 200 `{"status": "ok"}`. The pod's readiness. Runs nothing. |
 | GET | `/api/v1/status` | 200 `{"setup": Setup}`, plus `"login": Attempt` when sign-in is enabled. 500 `setup_check_failed` when the setup check could not run. |
 
-`Setup` is `{"ready": bool, "next_step": "login" | "remote-control" | "workspace-trust" | null}`. `next_step`
-is the first step still needed, in that order, and `null` when `ready` is true:
-
-| `next_step` | Meaning | How to finish it |
-|---|---|---|
-| `login` | Claude Code holds no login | `claude auth login` in the server container, or the sign-in page |
-| `remote-control` | "Enable Remote Control?" has not been answered | [Finishing the setup](../README.md#finishing-the-setup) |
-| `workspace-trust` | The workspace directory is not trusted | Restart the pod: the server declares it at start |
+`Setup` is `{"ready": bool, "next_step": "login" | null}`. Signing in is the only setup step: `next_step` is
+`login` while Claude Code holds no login (run `claude auth login` in the server container, or use the sign-in page),
+and `null` when `ready` is true. The server then starts Remote Control by itself. `ready` says that the server is
+signed in, not that Remote Control is connected.
 
 ## Sign-in routes (`api.signIn.enabled: true` only)
 
 Off by default. While off they are not registered and answer 404 `not_found`. Read
-[Enabling the sign-in page](../README.md#enabling-the-sign-in-page) before turning them on.
+[Enabling the sign-in page](../README.md#enabling-the-sign-in-page) before turning them on: signing in also turns on
+Remote Control, so whoever approves the link controls the server.
 
 | Method | Path | Answer |
 |---|---|---|
@@ -121,7 +118,7 @@ own sign-in in front of the API.
 `text/plain; version=0.0.4` (the Prometheus text exposition). Each scrape runs the setup check once.
 
 ```
-# HELP klaude_setup_ready 1 when the one-time setup is done; next_step names the step still needed.
+# HELP klaude_setup_ready 1 when the server is signed in, its only setup step; next_step names the step still needed.
 # TYPE klaude_setup_ready gauge
 klaude_setup_ready{next_step="login"} 0
 # HELP klaude_setup_check_success 1 when the setup check ran and answered, 0 when it failed.
@@ -129,8 +126,8 @@ klaude_setup_ready{next_step="login"} 0
 klaude_setup_check_success 1
 ```
 
-- `klaude_setup_ready{next_step}`: one series. 1 with `next_step=""` when set up; 0 with `next_step` naming the
-  step still needed. Absent when the check failed.
+- `klaude_setup_ready{next_step}`: one series. 1 with `next_step=""` when signed in; 0 with `next_step="login"`
+  when not. Absent when the check failed.
 - `klaude_setup_check_success`: always present. 1 when the check answered, 0 when it failed.
 
 ## Logs

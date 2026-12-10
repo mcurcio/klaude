@@ -328,7 +328,6 @@ def test_api_env() -> None:
         "KLAUDE_API_METRICS_PORT": "9091",
         "KLAUDE_API_CLAUDE_HOME": "/home/claude",
         "KLAUDE_API_CLAUDE_CONFIG_DIR": "/home/claude/.claude",
-        "KLAUDE_WORKSPACE_DIR": "workspace",
         "KLAUDE_API_SIGN_IN": "false",
         "KLAUDE_API_POD_IPS": {"fieldRef": {"fieldPath": "status.podIPs"}},
         "KLAUDE_API_ALLOWED_HOSTS": "t-klaude,t-klaude.default.svc,t-klaude.default.svc.cluster.local",

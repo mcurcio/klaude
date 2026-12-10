@@ -1,6 +1,6 @@
 """klaude's control API: a small web service beside the Claude Code server.
 
-It answers whether the server's one-time setup is done (a status route and a
+It answers whether the server is signed in, its only setup step (a status route and a
 Prometheus metric, each its own signal, apart from the pod's readiness) and,
 when the installer enables it, serves a sign-in page that runs
 ``claude auth login`` on pipes, shows the sign-in link and takes the pasted
@@ -26,7 +26,6 @@ __all__ = [
     "ENV_PORT",
     "ENV_READY_SCRIPT",
     "ENV_SIGN_IN",
-    "ENV_WORKSPACE_DIR",
     "LABEL_NEXT_STEP",
     "METRIC_SETUP_CHECK_SUCCESS",
     "METRIC_SETUP_READY",
@@ -50,7 +49,7 @@ ENV_PORT: Final = "KLAUDE_API_PORT"
 ENV_METRICS_PORT: Final = "KLAUDE_API_METRICS_PORT"
 # Absolute path of the ready script inside the API image (set by the image).
 ENV_READY_SCRIPT: Final = "KLAUDE_API_READY_SCRIPT"
-# Absolute path of the server's home; given only to children (as HOME). The workspace's trust entry is keyed by it.
+# Absolute path of the server's home; given only to the sign-in's CLI (as HOME).
 ENV_CLAUDE_HOME: Final = "KLAUDE_API_CLAUDE_HOME"
 # Absolute path of Claude Code's state directory (on the config volume, mounted into the API container); given only
 # to children, as CLAUDE_CONFIG_DIR.
@@ -60,8 +59,6 @@ ENV_SIGN_IN: Final = "KLAUDE_API_SIGN_IN"
 # Shared with the server image: absolute path of the installed Claude Code binary (set by both images).
 # Read only when sign-in is enabled.
 ENV_CLAUDE_BIN: Final = "KLAUDE_CLAUDE_BIN"
-# Shared with the server image: the workspace directory, relative to the home. Passed to the ready script.
-ENV_WORKSPACE_DIR: Final = "KLAUDE_WORKSPACE_DIR"
 # The Host names both listeners answer for besides loopback and ENV_POD_IPS, comma-separated: DNS names or IP
 # addresses, no port. The chart sets the Service's names and api.allowedHosts. Absent or empty: none.
 ENV_ALLOWED_HOSTS: Final = "KLAUDE_API_ALLOWED_HOSTS"
@@ -94,7 +91,7 @@ PROMETHEUS_CONTENT_TYPE: Final = "text/plain; version=0.0.4; charset=utf-8"
 # -- Metrics --------------------------------------------------------------------------
 
 # Gauge, one series, present only when the setup check answered: 1 when set up (next_step=""),
-# 0 when a step is still needed (next_step = "login" | "remote-control" | "workspace-trust").
+# 0 while signed out (next_step="login", the only step).
 METRIC_SETUP_READY: Final = "klaude_setup_ready"
 LABEL_NEXT_STEP: Final = "next_step"
 # Gauge, always present: 1 when this scrape's setup check answered, 0 when it failed.

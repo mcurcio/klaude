@@ -138,8 +138,6 @@ spec:
               value: {{ $home }}
             - name: KLAUDE_API_CLAUDE_CONFIG_DIR
               value: {{ $configDir }}
-            - name: KLAUDE_WORKSPACE_DIR
-              value: {{ .Values.server.workspaceDir | quote }}
             - name: KLAUDE_API_SIGN_IN
               value: {{ ternary "true" "false" $signIn | quote }}
             # The Host names the API answers for besides loopback (DNS-rebinding defence): the pod's own IPs, which the

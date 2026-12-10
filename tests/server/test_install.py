@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import urllib.request
 import uuid
@@ -373,3 +374,63 @@ def test_the_real_claude_keeps_its_state_in_the_config_volume(server_image: str,
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["mcpServers"]["probe"] == json.loads(entry)
+
+
+@pytest.mark.network
+def test_the_real_claude_asks_to_enable_remote_control_only_without_remote_dialog_seen(
+    chart_default_claude: Path,
+) -> None:
+    """The pinned CLI's own source, as its binary carries it: `claude remote-control` prints its one "Enable Remote
+    Control?" prompt inside `if (!<config>().remoteDialogSeen) {...}`, the key the entrypoint declares.
+
+    Read, not run: the CLI first checks with Anthropic that the signed-in account may use Remote Control, so no run
+    without a real sign-in gets as far as the prompt. A Claude Code bump that renames the key or moves the prompt
+    fails here; check then what the entrypoint must declare."""
+    source = (chart_default_claude / "bin" / "claude").read_bytes()
+    prompt = rb"Enable Remote Control\? \(y/n\) "
+
+    assert len(re.findall(rb'\("' + prompt + rb'"\)', source)) == 1
+    assert re.search(
+        rb"if\(![\w$]+\(\)\.remoteDialogSeen\)\{[^\0]{0,1000}?await [\w$]+\(\"" + prompt + rb"\"\)", source
+    )
+
+
+@pytest.mark.network
+def test_the_real_claude_is_started_by_the_sign_in_alone(server_image: str, chart_default_claude: Path) -> None:
+    """The entrypoint over the real CLI, from a home holding only a made-up sign-in, with no network: the real
+    `claude mcp` runs before anything is trusted, and `claude remote-control` starts and keeps the declared answers in
+    the file it rewrites. It ends at the CLI's account check, which comes before both of its prompts and needs a real sign-in, so this
+    does not show the prompts being skipped."""
+    login = {
+        "accessToken": "made-up",
+        "refreshToken": "made-up",
+        "expiresAt": 4102444800000,  # 2100: never refreshed
+        "scopes": ["user:inference", "user:profile", "user:sessions:claude_code"],
+        "subscriptionType": "max",
+    }
+    sign_in = json.dumps({"claudeAiOauth": login})
+    servers = {"probe": {"type": "http", "url": "https://mcp.example.com/mcp"}}
+    script = (
+        f'mkdir -p "$CLAUDE_CONFIG_DIR" && printf %s \'{sign_in}\' >"$CLAUDE_CONFIG_DIR/.credentials.json"'
+        ' && { klaude-entrypoint >&2 || true; cat "$CLAUDE_CONFIG_DIR/.claude.json"; }'
+    )
+
+    result = run(
+        server_image,
+        "sh",
+        "-c",
+        script,
+        env={
+            "KLAUDE_WORKSPACE_DIR": "workspace",
+            "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX": "test-server",
+            "KLAUDE_MCP_SERVERS": json.dumps(servers),
+        },
+        volumes={chart_default_claude: f"{CLAUDE_DIR}:ro"},
+        extra=("--network", "none"),
+    )
+
+    assert "Remote Control eligibility" in result.stderr.partition("setup complete")[2], result.stderr
+    config = json.loads(result.stdout)
+    assert config["remoteDialogSeen"] is True
+    assert config["projects"][f"{HOME}/workspace"]["hasTrustDialogAccepted"] is True
+    assert config["mcpServers"] == servers

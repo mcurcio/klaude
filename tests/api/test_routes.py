@@ -11,7 +11,6 @@ import http.client
 import json
 import threading
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 import pytest
@@ -31,6 +30,7 @@ from tests.api.fake_claude import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
+    from pathlib import Path
 
 READY_SH = """\
 if [ -f "$CLAUDE_CONFIG_DIR/.credentials.json" ]; then exit 0; fi
@@ -86,9 +86,7 @@ def _serve(tmp_path: Path, *, sign_in: bool) -> Iterator[Server]:
     wrapper = write_wrapper(tmp_path)
     lines: list[str] = []
     config = home / ".claude"
-    probe = ReadyScriptProbe(
-        script, claude_home=home, claude_config_dir=config, workspace_dir=PurePosixPath("workspace")
-    )
+    probe = ReadyScriptProbe(script, claude_config_dir=config)
 
     def spawn() -> LoginProcess:
         return PipeLoginProcess.spawn(wrapper, claude_home=home, claude_config_dir=config)

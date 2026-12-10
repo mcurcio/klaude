@@ -70,7 +70,6 @@ start() {
     -e KLAUDE_API_PORT=8080 \
     -e KLAUDE_API_METRICS_PORT=9090 \
     -e KLAUDE_API_READY_SCRIPT=/plant/ready.sh \
-    -e KLAUDE_WORKSPACE_DIR=workspace \
     "$@" \
     "$image")
   up=0

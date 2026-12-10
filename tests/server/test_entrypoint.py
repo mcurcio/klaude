@@ -21,6 +21,10 @@ CREDENTIALS = {"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}}
 WAITING_FOR_LOGIN = "klaude-entrypoint: waiting for setup (next step: login)"
 SETUP_COMPLETE = "klaude-entrypoint: setup complete"
 REMOTE_CONTROL = ["remote-control", "--name", PREFIX]
+CONFIG = f"{CONFIG_DIR}/.claude.json"
+# What Claude Code saves when someone accepts its two prompts: workspace trust and "Enable Remote Control?".
+TRUSTED = {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}}
+ANSWERED = {"remoteDialogSeen": True, "projects": TRUSTED}
 
 # One recorded call of the stub: its working directory and its arguments.
 type Call = tuple[str, list[str]]
@@ -125,10 +129,12 @@ def write_file(path: str, content: object) -> str:
     return f'mkdir -p "$(dirname {path})" && printf %s {text} >{path}.tmp && mv {path}.tmp {path}'
 
 
-def set_up_home(config: Mapping[str, object]) -> str:
+SIGN_IN = write_file(f"{CONFIG_DIR}/.credentials.json", CREDENTIALS)
+
+
+def signed_in_home(config: object) -> str:
     """Shell that leaves the config directory signed in with the given .claude.json."""
-    credentials = write_file(f"{CONFIG_DIR}/.credentials.json", CREDENTIALS)
-    return f"{credentials}\n{write_file(f'{CONFIG_DIR}/.claude.json', config)}"
+    return f"{SIGN_IN}\n{write_file(CONFIG, config)}"
 
 
 def started(server: Server) -> Call:
@@ -137,68 +143,110 @@ def started(server: Server) -> Call:
     return call
 
 
-def test_entrypoint_waits_for_setup_on_file_events(start_server: StartServer) -> None:
-    server = start_server()
+def waiting(server: Server) -> None:
     assert wait_until(lambda: True if WAITING_FOR_LOGIN in server.logs() else None, timeout=20), server.logs()
+
+
+def test_signing_in_is_the_only_step(start_server: StartServer) -> None:
+    """A fresh home waits, on file events; the sign-in alone starts Remote Control, its two questions answered."""
+    server = start_server()
+    waiting(server)
 
     time.sleep(2)
     assert server.remote_control_call() is None
     assert server.running(), server.logs()
 
-    signed_in = server.sh(write_file(f"{CONFIG_DIR}/.credentials.json", CREDENTIALS))
+    signed_in = server.sh(SIGN_IN)
     assert signed_in.returncode == 0, signed_in.stderr
-    time.sleep(1)
-    assert server.remote_control_call() is None
-    enabled = server.sh(
-        f"jq '.remoteDialogSeen = true' {CONFIG_DIR}/.claude.json >{CONFIG_DIR}/.claude.json.tmp"
-        f" && mv {CONFIG_DIR}/.claude.json.tmp {CONFIG_DIR}/.claude.json"
-    )
-    assert enabled.returncode == 0, enabled.stderr
 
     call = wait_until(server.remote_control_call, timeout=5)
 
     assert call == (f"{HOME}/{WORKSPACE}", REMOTE_CONTROL), server.logs()
     assert server.logs().count("waiting for setup") == 1
     assert SETUP_COMPLETE in server.logs()
+    assert server.read_json(CONFIG) == ANSWERED
 
 
-def test_entrypoint_declares_trust_and_keeps_other_settings(start_server: StartServer) -> None:
-    server = start_server(setup=set_up_home({"remoteDialogSeen": True, "keep": {"me": [1, 2]}}))
+def test_a_home_already_signed_in_starts_without_waiting(start_server: StartServer) -> None:
+    server = start_server(setup=SIGN_IN)
 
     started(server)
 
-    assert server.read_json(f"{CONFIG_DIR}/.claude.json") == {
+    assert server.read_json(CONFIG) == ANSWERED
+    assert "waiting for setup" not in server.logs()
+
+
+def test_what_the_sign_in_writes_to_the_config_is_kept(start_server: StartServer) -> None:
+    """`claude auth login` replaces .claude.json during the wait, then stores the login: the answers are declared on
+    top of what it wrote."""
+    server = start_server(setup=write_file(CONFIG, {"before": 1}))
+    waiting(server)
+    written = {"before": 1, "oauthAccount": {"organizationUuid": "o"}, "projects": {"/elsewhere": {"x": 1}}}
+
+    signed_in = server.sh(f"{write_file(CONFIG, written)} && {SIGN_IN}")
+    assert signed_in.returncode == 0, signed_in.stderr
+
+    started(server)
+    assert server.read_json(CONFIG) == {
+        **written,
         "remoteDialogSeen": True,
-        "keep": {"me": [1, 2]},
-        "projects": {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}},
+        "projects": {"/elsewhere": {"x": 1}, **TRUSTED},
     }
-    assert server.sh(f"test -d {HOME}/{WORKSPACE}").returncode == 0
 
 
-def test_entrypoint_leaves_an_already_trusted_config_untouched(start_server: StartServer) -> None:
-    config = {"remoteDialogSeen": True, "projects": {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}}}
-    identity = f"stat -c '%i %Y' {CONFIG_DIR}/.claude.json"
-    server = start_server(setup=f"{set_up_home(config)}\n{identity} >{HOME}/before")
+ONE_ANSWER_MISSING: dict[str, dict[str, object]] = {
+    "only remote control answered": {"remoteDialogSeen": True},
+    "only trust answered": {"projects": TRUSTED},
+    "both declined": {
+        "remoteDialogSeen": False,
+        "projects": {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": False}},
+    },
+}
+
+
+@pytest.mark.parametrize("config", ONE_ANSWER_MISSING.values(), ids=ONE_ANSWER_MISSING.keys())
+def test_entrypoint_declares_both_answers_and_keeps_other_settings(
+    start_server: StartServer, config: dict[str, object]
+) -> None:
+    server = start_server(setup=signed_in_home({**config, "keep": {"me": [1, 2]}}))
 
     started(server)
 
-    assert server.sh(f"cat {CONFIG_DIR}/.claude.json").stdout == json.dumps(config)
+    assert server.read_json(CONFIG) == {**ANSWERED, "keep": {"me": [1, 2]}}
+
+
+def test_entrypoint_leaves_an_already_answered_config_untouched(start_server: StartServer) -> None:
+    identity = f"stat -c '%i %Y' {CONFIG}"
+    server = start_server(setup=f"{signed_in_home(ANSWERED)}\n{identity} >{HOME}/before")
+
+    started(server)
+
+    assert server.sh(f"cat {CONFIG}").stdout == json.dumps(ANSWERED)
     assert server.sh(identity).stdout == server.sh(f"cat {HOME}/before").stdout
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]"], ids=["malformed", "not an object"])
+def test_entrypoint_stops_on_a_config_it_cannot_read(start_server: StartServer, content: str) -> None:
+    server = start_server(setup=f"{SIGN_IN}\nprintf %s {shlex.quote(content)} >{CONFIG}")
+
+    waited = subprocess.run(["docker", "wait", server.name], capture_output=True, text=True, timeout=20, check=True)
+
+    assert waited.stdout.strip() == "1", server.logs()
+    assert f"{CONFIG} is not a valid JSON object" in server.logs()
+    left = subprocess.run(["docker", "diff", server.name], capture_output=True, text=True, timeout=20, check=True)
+    assert f"{CONFIG}." not in left.stdout, "a temporary file was left behind"
 
 
 def test_entrypoint_runs_on_the_charts_two_volumes(start_server: StartServer) -> None:
     """The home and the workspace inside it as separate mounts, as the chart lays them out (a fresh config volume
-    has no config directory yet): setup is read from and trust written to CLAUDE_CONFIG_DIR on the home's volume,
-    and the server runs in the workspace volume."""
+    has no config directory yet): the sign-in is read from and the answers written to CLAUDE_CONFIG_DIR on the
+    home's volume, and the server runs in the workspace volume."""
     mounts = ("--tmpfs", f"{HOME}:uid=10001,gid=10001", "--tmpfs", f"{HOME}/{WORKSPACE}:uid=10001,gid=10001")
-    server = start_server(setup=set_up_home({"remoteDialogSeen": True}), extra=mounts)
+    server = start_server(setup=SIGN_IN, extra=mounts)
 
     assert started(server) == (f"{HOME}/{WORKSPACE}", REMOTE_CONTROL)
 
-    assert server.read_json(f"{CONFIG_DIR}/.claude.json") == {
-        "remoteDialogSeen": True,
-        "projects": {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}},
-    }
+    assert server.read_json(CONFIG) == ANSWERED
     assert server.sh(f"test -e {HOME}/.claude.json").returncode != 0
     mounted = server.sh(f"grep -c -e ' {HOME} ' -e ' {HOME}/{WORKSPACE} ' /proc/mounts")
     assert mounted.stdout.strip() == "2", mounted.stdout
@@ -227,7 +275,7 @@ def test_entrypoint_exits_with_a_ready_failure_at_start(server_image: str, stub_
 def test_entrypoint_exits_with_a_ready_failure_while_waiting(start_server: StartServer, stub_claude_dir: Path) -> None:
     write_executable(stub_claude_dir / "bin" / "klaude-ready", STUB_READY)
     server = start_server()
-    assert wait_until(lambda: True if WAITING_FOR_LOGIN in server.logs() else None, timeout=20), server.logs()
+    waiting(server)
 
     assert server.sh(f"echo 4 >{CONFIG_DIR}/fail.tmp && mv {CONFIG_DIR}/fail.tmp {CONFIG_DIR}/fail").returncode == 0
 
@@ -242,7 +290,7 @@ def test_entrypoint_registers_each_mcp_server(start_server: StartServer) -> None
         "local": {"type": "stdio", "command": "tool", "args": ["--flag", "${OTHER}"]},
     }
     env = {**BASE_ENV, "KLAUDE_MCP_SERVERS": json.dumps(servers)}
-    server = start_server(env=env, setup=set_up_home({"remoteDialogSeen": True}))
+    server = start_server(env=env, setup=SIGN_IN)
 
     started(server)
 
@@ -272,7 +320,7 @@ def test_entrypoint_stops_on_an_mcp_server_claude_code_refuses(server_image: str
         server_image,
         refusing,
         {**BASE_ENV, "KLAUDE_MCP_SERVERS": json.dumps(servers)},
-        set_up_home({"remoteDialogSeen": True}),
+        SIGN_IN,
     )
     try:
         exited = wait_until(lambda: None if server.running() else True, timeout=20)
@@ -292,7 +340,7 @@ FILL_AND_APPROVE = (
 def test_entrypoint_gives_git_the_token_without_storing_it(start_server: StartServer) -> None:
     token = f"test-token-{uuid.uuid4().hex}"
     # A storing helper already in the home's git config (a session, a user or another tool put it there).
-    setup = f"{set_up_home({'remoteDialogSeen': True})}\ngit config --global credential.helper store"
+    setup = f"{SIGN_IN}\ngit config --global credential.helper store"
     server = start_server(env={**BASE_ENV, "GH_TOKEN": token}, setup=setup)
     started(server)
 
@@ -306,7 +354,7 @@ def test_entrypoint_gives_git_the_token_without_storing_it(start_server: StartSe
 
 
 def test_entrypoint_sets_no_git_helper_without_a_token(start_server: StartServer) -> None:
-    server = start_server(setup=set_up_home({"remoteDialogSeen": True}))
+    server = start_server(setup=SIGN_IN)
     started(server)
 
     helpers = server.sh_as_server("git config --get-regexp credential || true")
@@ -318,7 +366,15 @@ INVALID_ENV = {
     "prefix unset": ({"KLAUDE_WORKSPACE_DIR": WORKSPACE}, "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"),
     "prefix empty": ({**BASE_ENV, "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX": ""}, "CLAUDE_REMOTE_CONTROL_SESSION"),
     "workspace unset": ({"CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX": PREFIX}, "KLAUDE_WORKSPACE_DIR"),
+    "workspace empty": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": ""}, "KLAUDE_WORKSPACE_DIR"),
     "workspace escapes home": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "../x"}, "KLAUDE_WORKSPACE_DIR"),
+    "workspace with a dot segment": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "a/../b"}, "KLAUDE_WORKSPACE_DIR"),
+    "workspace absolute": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "/workspace"}, "KLAUDE_WORKSPACE_DIR"),
+    "workspace trailing slash": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "workspace/"}, "KLAUDE_WORKSPACE_DIR"),
+    "workspace empty segment": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "a//b"}, "KLAUDE_WORKSPACE_DIR"),
+    "workspace newline": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "a\nb"}, "KLAUDE_WORKSPACE_DIR"),
+    "home relative": ({**BASE_ENV, "HOME": "home"}, "HOME"),
+    "config dir relative": ({**BASE_ENV, "CLAUDE_CONFIG_DIR": ".claude"}, "CLAUDE_CONFIG_DIR"),
     "mcp servers a list": ({**BASE_ENV, "KLAUDE_MCP_SERVERS": "[]"}, "KLAUDE_MCP_SERVERS"),
     "mcp servers not json": ({**BASE_ENV, "KLAUDE_MCP_SERVERS": "{"}, "KLAUDE_MCP_SERVERS"),
 }

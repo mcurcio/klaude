@@ -1,16 +1,18 @@
 #!/bin/sh
-# klaude-entrypoint: prepare the home, wait for the one-time setup, then run Claude Code's Remote Control
-# server in the workspace.
+# klaude-entrypoint: prepare the home, wait for the sign-in, then run Claude Code's Remote Control server in the
+# workspace. Signing in is the only step a person takes: the two questions Claude Code would still ask at a
+# terminal (step 6) are answered here.
 #
 # Installed as /usr/local/bin/klaude-entrypoint in the server image; the image runs it as
 # `tini -- klaude-entrypoint` (tini reaps the server's children and forwards SIGTERM).
 #
 # Environment:
-#   HOME                                       set by the image (/home/claude)
+#   HOME                                       set by the image (/home/claude); an absolute path
 #   CLAUDE_CONFIG_DIR                          set by the image (/home/claude/.claude); Claude Code's own variable:
 #                                              all its state, .claude.json and the sign-in included (the chart's
 #                                              config volume)
-#   KLAUDE_WORKSPACE_DIR                       required; relative to HOME (no leading '/', no '..'); the chart's
+#   KLAUDE_WORKSPACE_DIR                       required; relative to HOME: '/'-separated [A-Za-z0-9._-] segments,
+#                                              none starting with '.' (so no leading '/', no '..'); the chart's
 #                                              workspace volume is mounted there
 #   CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX  required; Claude Code reads it as the prefix of every session
 #                                              the server spawns, and it is also the server's --name
@@ -26,21 +28,23 @@
 # Steps, in order:
 #   1. Validate the required variables (exit 2 naming the variable).
 #   2. Create $HOME/$KLAUDE_WORKSPACE_DIR and $CLAUDE_CONFIG_DIR (each a no-op where a volume is mounted).
-#   3. Declare workspace trust: projects["$HOME/$KLAUDE_WORKSPACE_DIR"].hasTrustDialogAccepted = true in
-#      $CLAUDE_CONFIG_DIR/.claude.json, only when missing, through a temporary file renamed into place; every other
-#      key kept.
-#   4. When GH_TOKEN is non-empty, give the server's environment (GIT_CONFIG_COUNT/KEY/VALUE, which outrank every
+#   3. When GH_TOKEN is non-empty, give the server's environment (GIT_CONFIG_COUNT/KEY/VALUE, which outrank every
 #      config file) the credential helper list for https://github.com: an empty entry, which drops any helper a
 #      config file in the home names (a storing one would write the token to disk), then the helper that
 #      prints username=x-access-token and password=$GH_TOKEN for `get`, read at use time.
-#   5. Wait for setup: run klaude-ready; exit 1 means wait, any other non-zero status exits the entrypoint with
+#   4. Wait for the sign-in: run klaude-ready; exit 1 means wait, any other non-zero status exits the entrypoint with
 #      it. Waiting is on file events (inotifywait on $CLAUDE_CONFIG_DIR), never a sleep loop; the watch is
 #      established before each check, so a change between the check and the wait is never missed. It logs one
 #      line when it starts waiting (naming the next step) and one when setup is complete.
-#   6. Register each KLAUDE_MCP_SERVERS entry: `claude mcp remove --scope user <name>` (its failure ignored),
+#   5. Register each KLAUDE_MCP_SERVERS entry: `claude mcp remove --scope user <name>` (its failure ignored),
 #      then `claude mcp add-json --scope user <name> <json>`. Values may hold ${VAR} references, which Claude
 #      Code expands from the environment when it connects. Servers not in the object are left alone. A failed
 #      add-json exits the entrypoint 1, naming the server: the server never runs without a configured MCP server.
+#   6. Declare the two answers Claude Code asks for at a terminal before it starts Remote Control, in
+#      $CLAUDE_CONFIG_DIR/.claude.json: remoteDialogSeen = true ("Enable Remote Control?") and
+#      projects["$HOME/$KLAUDE_WORKSPACE_DIR"].hasTrustDialogAccepted = true (workspace trust). One write, only when
+#      either is not already true, through a temporary file renamed into place; every other key kept. A file that is
+#      not a JSON object exits the entrypoint 1, naming it.
 #   7. cd $HOME/$KLAUDE_WORKSPACE_DIR and exec claude remote-control --name "$CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX".
 #
 # The server exits after a lost connection it cannot restore; the kubelet then restarts the container.
@@ -66,7 +70,16 @@ check_setup() {
     fi
 }
 
-# 1. Validate. klaude-ready holds the workspace path rule (exit 2, naming the variable, when it is invalid).
+# 1. Validate. klaude-ready checks CLAUDE_CONFIG_DIR (exit 2, naming it, when it is invalid).
+case ${HOME:-} in
+    /*) ;;
+    *) fail 2 "HOME must be set to an absolute path" ;;
+esac
+# One or more '/'-separated segments, none starting with '.', so no '..' and no leading '/'. jq's \A and \z
+# anchor the whole value (a newline cannot slip a second line past them).
+jq -ne --arg dir "${KLAUDE_WORKSPACE_DIR:-}" \
+    '$dir | test("\\A[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*\\z")' >/dev/null ||
+    fail 2 "KLAUDE_WORKSPACE_DIR must be a relative path of [A-Za-z0-9._-] segments, none starting with '.'"
 [ -n "${CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX:-}" ] ||
     fail 2 "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX must be set"
 status=0
@@ -82,20 +95,7 @@ workspace="$HOME/$KLAUDE_WORKSPACE_DIR"
 config="$CLAUDE_CONFIG_DIR/.claude.json"
 mkdir -p -- "$workspace" "$CLAUDE_CONFIG_DIR"
 
-# 3. Workspace trust, declared: the entry Claude Code itself writes when someone accepts its trust prompt for the
-# directory (trust is inherited by subdirectories). Written only when missing, atomically, keeping every other key.
-if ! jq -e --arg dir "$workspace" '.projects[$dir].hasTrustDialogAccepted == true' "$config" >/dev/null 2>&1; then
-    tmp=$(mktemp "$config.XXXXXX")
-    if [ -s "$config" ]; then
-        jq --arg dir "$workspace" '.projects[$dir].hasTrustDialogAccepted = true' "$config" >"$tmp" ||
-            { rm -f -- "$tmp"; fail 1 "$config is not valid JSON; trust for $workspace not declared"; }
-    else
-        jq -n --arg dir "$workspace" '.projects[$dir].hasTrustDialogAccepted = true' >"$tmp"
-    fi
-    mv -f -- "$tmp" "$config"
-fi
-
-# 4. git's credential helper for https://github.com, in the environment the server and its sessions inherit, not
+# 3. git's credential helper for https://github.com, in the environment the server and its sessions inherit, not
 # in a config file: nothing in the home can then add to it. The empty entry first resets the helper list
 # for github.com, so a helper from ~/.gitconfig (a `store` one would save the token on approval) is never asked.
 # The helper names the variable, never its value, so the token is read at use time.
@@ -113,10 +113,9 @@ if [ -n "${GH_TOKEN:-}" ]; then
     export GIT_CONFIG_COUNT=$((n + 1))
 fi
 
-# 5. Wait for the one-time setup, on file events. One inotifywait monitor runs for the whole wait and is
+# 4. Wait for the sign-in, on file events. One inotifywait monitor runs for the whole wait and is
 # established before each check after the first, so a change made while a check runs still queues an event.
-# Every event triggers one more check, which is cheap and reads files only. Both files the check reads are in
-# CLAUDE_CONFIG_DIR.
+# Every event triggers one more check, which is cheap and reads one file, in CLAUDE_CONFIG_DIR.
 if [ "$status" -ne 0 ]; then
     [ "$status" -eq 1 ] || exit "$status"
     events_dir=$(mktemp -d)
@@ -144,7 +143,7 @@ if [ "$status" -ne 0 ]; then
 fi
 log "setup complete"
 
-# 6. MCP servers, registered at user scope on every start. Each entry is passed as JSON, its ${VAR} references
+# 5. MCP servers, registered at user scope on every start. Each entry is passed as JSON, its ${VAR} references
 # literal, for Claude Code to expand from the environment when it connects.
 count=$(jq -n --argjson servers "$mcp_servers" '$servers | length')
 i=0
@@ -156,6 +155,27 @@ while [ "$i" -lt "$count" ]; do
         fail 1 "could not register MCP server $name (claude mcp add-json's message is above)"
     i=$((i + 1))
 done
+
+# 6. The answers Claude Code itself saves when someone accepts its two prompts at a terminal. Whoever installs klaude,
+# whose one purpose is this server, and signs it in has chosen both; the pod has no terminal to ask at. (Trust is
+# inherited by subdirectories.) Declared here, right before the server starts, so what a sign-in and the MCP
+# registration write to the same file is already in it and kept. `claude auth login` may still be storing account
+# details when the wait ends: it merges them into the file it reads, and in the moment where the two writes could
+# cross, the worst outcome is a server that exits for want of an answer, and a restarted container that declares it.
+# shellcheck disable=SC2016 # $dir is jq's variable, not the shell's
+answers='.remoteDialogSeen == true and .projects[$dir].hasTrustDialogAccepted == true'
+# shellcheck disable=SC2016
+declare_answers='.remoteDialogSeen = true | .projects[$dir].hasTrustDialogAccepted = true'
+if ! jq -e --arg dir "$workspace" "$answers" "$config" >/dev/null 2>&1; then
+    tmp=$(mktemp "$config.XXXXXX")
+    if [ -s "$config" ]; then
+        jq --arg dir "$workspace" "$declare_answers" "$config" >"$tmp" ||
+            { rm -f -- "$tmp"; fail 1 "$config is not a valid JSON object; could not declare Remote Control and trust"; }
+    else
+        jq -n --arg dir "$workspace" "$declare_answers" >"$tmp"
+    fi
+    mv -f -- "$tmp" "$config"
+fi
 
 # 7. The Remote Control server, in the workspace.
 cd -- "$workspace"

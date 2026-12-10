@@ -12,7 +12,8 @@ from klaude_api.setup_status import SetupCheckError, SetupStatus, SetupStep
 from klaude_api.web import Request, Router
 
 READY_HELP = (
-    "# HELP klaude_setup_ready 1 when the one-time setup is done; next_step names the step still needed.\n"
+    "# HELP klaude_setup_ready 1 when the server is signed in, its only setup step;"
+    " next_step names the step still needed.\n"
     "# TYPE klaude_setup_ready gauge\n"
 )
 CHECK_HELP = (
