@@ -28,12 +28,6 @@
       }
     ],
     [
-      "@semantic-release/exec",
-      {
-        "verifyReleaseCmd": "if [ -n \"$GITHUB_OUTPUT\" ]; then echo \"version=${nextRelease.version}\" >> \"$GITHUB_OUTPUT\"; echo \"tag=${nextRelease.gitTag}\" >> \"$GITHUB_OUTPUT\"; fi"
-      }
-    ],
-    [
       "@semantic-release/github",
       {
         "successCommentCondition": false,

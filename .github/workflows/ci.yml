@@ -47,7 +47,7 @@ jobs:
       - run: uv run --locked mypy
       # The control API on the host: no Docker, no network.
       - run: uv run --locked pytest -n auto tests/api
-      - run: shellcheck images/server/*.sh tests/server/*.sh tests/api/*.sh tests/chart/kind/*.sh
+      - run: shellcheck images/server/*.sh tests/server/*.sh tests/api/*.sh tests/chart/kind/*.sh .github/scripts/*.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
@@ -226,9 +226,14 @@ jobs:
     # are off in .releaserc.json, so no issues or pull-requests scope.
     permissions:
       contents: write
+    # The release on the tested commit, read from its tag after semantic-release ran (not from semantic-release's
+    # own outputs): a re-run of a release whose tag was pushed but whose publishing failed makes no new release,
+    # yet must still publish that tag's images and chart.
     outputs:
-      version: ${{ steps.release.outputs.version }}
-      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    env:
+      SEED_TAG: v0.0.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -243,7 +248,6 @@ jobs:
       - name: Seed the 0.x line
         env:
           GH_TOKEN: ${{ github.token }}
-          SEED_TAG: v0.0.0
         run: |
           # The version tags semantic-release counts: tagFormat v${version}, reachable from HEAD.
           if [ -n "$(git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*')" ]; then
@@ -280,14 +284,27 @@ jobs:
           node-version-file: .nvmrc
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: semantic-release
-        id: release
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: npx --no-install semantic-release
+      # semantic-release tags the commit locally as well as on GitHub; an earlier attempt's tag came with the checkout.
+      - name: The release on this commit
+        id: version
+        run: |
+          tag=$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname \
+            | awk -v seed="$SEED_TAG" '$0 != seed && !found { print; found = 1 }')
+          if [ -z "$tag" ]; then
+            echo "No release tag on $GITHUB_SHA: images tagged sha-* only."
+            exit 0
+          fi
+          echo "Release $tag on $GITHUB_SHA."
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
   # Both multi-arch images, pushed after the release job on every push to main: tagged `sha-<short sha>`, and on a
   # release also `<version>` (no `latest`, no `main`), with build provenance attached. They are built from the commit
-  # the release tagged, checked out by the tag: the pushed commit itself, as the release commits nothing.
+  # the release tagged, checked out by the tag: the pushed commit itself, as the release commits nothing. A released
+  # `<version>` is never pushed twice: a re-run finds it and passes its digest on instead of building again.
   publish-images:
     name: Images (publish)
     needs: [release]
@@ -298,8 +315,8 @@ jobs:
       contents: read
       packages: write
     outputs:
-      server_digest: ${{ steps.push-server.outputs.digest }}
-      api_digest: ${{ steps.push-api.outputs.digest }}
+      server_digest: ${{ steps.released.outputs.server_digest || steps.push-server.outputs.digest }}
+      api_digest: ${{ steps.released.outputs.api_digest || steps.push-api.outputs.digest }}
     env:
       VERSION: ${{ needs.release.outputs.version }}
     steps:
@@ -330,6 +347,22 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      # An image whose `<version>` tag exists was pushed by an earlier attempt of this release: keep it, by digest.
+      - name: Images this release already pushed
+        id: released
+        if: env.VERSION != ''
+        env:
+          SERVER: ${{ steps.names.outputs.server }}
+          API: ${{ steps.names.outputs.api }}
+        run: |
+          for name in server api; do
+            if [ "$name" = server ]; then ref=$SERVER; else ref=$API; fi
+            if manifest=$(docker buildx imagetools inspect "$ref:$VERSION" --format '{{json .Manifest}}' 2> /dev/null); then
+              digest=$(printf '%s' "$manifest" | jq -r .digest)
+              echo "$ref:$VERSION already exists at $digest: not pushed again."
+              echo "${name}_digest=$digest" >> "$GITHUB_OUTPUT"
+            fi
+          done
       # The images' OCI labels are the Dockerfile's (per target); the build arg VERSION stamps the version label.
       - name: Server image tags
         id: meta-server
@@ -342,6 +375,7 @@ jobs:
             type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' }}
       - name: Push the server image
         id: push-server
+        if: steps.released.outputs.server_digest == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -365,6 +399,7 @@ jobs:
             type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' }}
       - name: Push the API image
         id: push-api
+        if: steps.released.outputs.api_digest == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -379,9 +414,12 @@ jobs:
           no-cache: true
 
   # The Helm chart, on a release only: packaged from the tagged commit with the release's version as both the chart
-  # version and the appVersion (Chart.yaml keeps the 0.0.0 placeholders; nothing is committed back), and pushed as an
-  # OCI artifact to oci://ghcr.io/<owner>/charts/klaude. After the images, so the appVersion's images exist. It then
-  # appends the three pushed artifacts, by digest, to the GitHub Release's notes.
+  # version and the appVersion (Chart.yaml keeps the 0.0.0 placeholders; nothing is committed back), its image
+  # defaults set to the images publish-images pushed, by repository and digest, and pushed as an OCI artifact to
+  # oci://ghcr.io/<owner>/charts/klaude. A released chart version is never pushed twice: a re-run keeps the one an
+  # earlier attempt pushed. It then lists the three artifacts, by digest, on the GitHub Release (creating the Release
+  # when semantic-release pushed the tag but failed before it), and last pulls all three with no credentials, so a
+  # release nobody else can install fails here.
   publish-chart:
     name: Chart (publish)
     needs: [release, publish-images]
@@ -389,9 +427,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      # contents: write edits the GitHub Release's notes.
+      # contents: write edits (or creates) the GitHub Release.
       contents: write
       packages: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      TAG: ${{ needs.release.outputs.tag }}
+      SERVER_DIGEST: ${{ needs.publish-images.outputs.server_digest }}
+      API_DIGEST: ${{ needs.publish-images.outputs.api_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -401,36 +444,59 @@ jobs:
       - name: Package and push the chart
         id: push
         env:
-          VERSION: ${{ needs.release.outputs.version }}
           ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           owner=${GITHUB_REPOSITORY_OWNER,,}
-          helm package charts/klaude --version "$VERSION" --app-version "$VERSION" --destination "$RUNNER_TEMP/chart"
+          case "$SERVER_DIGEST $API_DIGEST" in
+            sha256:*" "sha256:*) ;;
+            *) echo "::error::publish-images gave no image digests"; exit 1 ;;
+          esac
           printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io --username "$ACTOR" --password-stdin
-          out=$(helm push "$RUNNER_TEMP/chart/klaude-$VERSION.tgz" "oci://ghcr.io/$owner/charts" 2>&1) || {
-            printf '%s\n' "$out" >&2
-            exit 1
-          }
-          printf '%s\n' "$out"
+          if out=$(helm pull "oci://ghcr.io/$owner/charts/klaude" --version "$VERSION" -d "$RUNNER_TEMP/released" 2>&1)
+          then
+            printf '%s\n' "$out"
+            echo "Chart $VERSION already exists: not pushed again."
+          else
+            sh .github/scripts/pin-chart-images.sh charts/klaude/values.yaml \
+              "ghcr.io/$owner/klaude-server" "$SERVER_DIGEST" "ghcr.io/$owner/klaude-api" "$API_DIGEST"
+            helm package charts/klaude --version "$VERSION" --app-version "$VERSION" --destination "$RUNNER_TEMP/chart"
+            # The packaged chart must render the exact images this release pushed.
+            rendered=$(helm template klaude "$RUNNER_TEMP/chart/klaude-$VERSION.tgz")
+            for image in "ghcr.io/$owner/klaude-server:$VERSION@$SERVER_DIGEST" \
+                "ghcr.io/$owner/klaude-api:$VERSION@$API_DIGEST"; do
+              printf '%s\n' "$rendered" | grep -qxF "          image: $image" || {
+                echo "::error::The packaged chart does not render $image"
+                exit 1
+              }
+            done
+            out=$(helm push "$RUNNER_TEMP/chart/klaude-$VERSION.tgz" "oci://ghcr.io/$owner/charts" 2>&1) || {
+              printf '%s\n' "$out" >&2
+              exit 1
+            }
+            printf '%s\n' "$out"
+          fi
           digest=$(printf '%s\n' "$out" | sed -n 's/^Digest: //p')
           case "$digest" in
             sha256:*) ;;
-            *) echo "::error::helm push printed no digest"; exit 1 ;;
+            *) echo "::error::helm printed no chart digest"; exit 1 ;;
           esac
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          helm registry logout ghcr.io
       - name: List the artifacts on the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.release.outputs.version }}
-          TAG: ${{ needs.release.outputs.tag }}
-          SERVER_DIGEST: ${{ needs.publish-images.outputs.server_digest }}
-          API_DIGEST: ${{ needs.publish-images.outputs.api_digest }}
           CHART_DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           owner=${GITHUB_REPOSITORY_OWNER,,}
           notes="$RUNNER_TEMP/notes.md"
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$notes"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$notes"; then
+            echo "::warning::No GitHub Release for $TAG (semantic-release failed after the tag): creating it."
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes ""
+            : > "$notes"
+          fi
+          # Drop an earlier attempt's list, so a re-run replaces it.
+          sed -i '/^## Artifacts$/,$d' "$notes"
           cat >> "$notes" <<EOF
 
           ## Artifacts
@@ -440,3 +506,24 @@ jobs:
           - \`oci://ghcr.io/$owner/charts/klaude:$VERSION@$CHART_DIGEST\`
           EOF
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
+      # What the README's install does, with no credentials: GHCR makes a new package private, so until the
+      # repository's owner makes all three public (once, in each package's settings) this fails the run. Re-run it
+      # then: every step above keeps what an earlier attempt published.
+      - name: The release installs with no credentials
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous-docker"
+          mkdir -p "$DOCKER_CONFIG"
+          failed=0
+          helm pull "oci://ghcr.io/$owner/charts/klaude" --version "$VERSION" -d "$RUNNER_TEMP/anonymous" \
+            --registry-config "$RUNNER_TEMP/anonymous-registry.json" || failed=1
+          for image in "ghcr.io/$owner/klaude-server:$VERSION" "ghcr.io/$owner/klaude-api:$VERSION"; do
+            docker buildx imagetools inspect "$image" > /dev/null || {
+              echo "::error::$image cannot be pulled without credentials"
+              failed=1
+            }
+          done
+          if [ "$failed" != 0 ]; then
+            echo "::error::Make the klaude-server, klaude-api and charts/klaude packages public, then re-run this job."
+            exit 1
+          fi
