@@ -16,6 +16,7 @@ import pytest
 from tests.server.conftest import (
     CLAUDE_BIN,
     CLAUDE_DIR,
+    CONFIG_DIR,
     HOME,
     HOST_GATEWAY,
     REPO_ROOT,
@@ -374,6 +375,38 @@ def test_the_real_claude_keeps_its_state_in_the_config_volume(server_image: str,
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["mcpServers"]["probe"] == json.loads(entry)
+
+
+@pytest.mark.network
+def test_the_real_claude_saves_its_config_under_the_lock_the_entrypoint_takes(
+    server_image: str, chart_default_claude: Path
+) -> None:
+    """Every rename of .claude.json by the pinned CLI falls between the creation and the removal of the directory
+    .claude.json.lock, the lock the entrypoint takes for its own write."""
+    entry = json.dumps({"type": "http", "url": "https://mcp.example.com/mcp"})
+    script = (
+        'cd "$CLAUDE_CONFIG_DIR" && echo "{}" >.claude.json'
+        " && { inotifywait -m -e create,delete,moved_to --format '%e %f' . >/tmp/events 2>/tmp/watch & }"
+        " && until grep -q established /tmp/watch; do sleep 0.05; done"
+        f" && claude mcp add-json --scope user probe '{entry}' >&2"
+        " && touch end && until grep -q 'CREATE end' /tmp/events; do sleep 0.05; done"
+        " && cat /tmp/events"
+    )
+    home = ("--tmpfs", f"{CONFIG_DIR}:uid=10001,gid=10001")
+
+    result = run(
+        server_image, "sh", "-c", script, env={}, volumes={chart_default_claude: f"{CLAUDE_DIR}:ro"}, extra=home
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    locked, saves = False, []
+    for line in result.stdout.splitlines():
+        if line.endswith(" .claude.json.lock"):
+            locked = line.startswith("CREATE")
+        elif line == "MOVED_TO .claude.json":
+            saves.append(locked)
+    assert saves, result.stdout
+    assert all(saves), result.stdout
 
 
 @pytest.mark.network

@@ -96,6 +96,32 @@ it answers both for you and asks nothing after the sign-in. Whichever claude.ai 
 the server from then on: it can run Claude Code there from the Claude apps, with everything the server can reach (its
 code, its git token, its MCP servers). Approve only a link you started yourself.
 
+### Taking control back
+
+If the wrong account signed in, or you no longer want this server controlled from the Claude apps, sign it out and
+restart it:
+
+```bash
+kubectl exec deploy/klaude -n klaude -c server -- claude auth logout
+kubectl rollout restart deploy/klaude -n klaude
+```
+
+`claude auth logout` removes the stored login and asks Anthropic to revoke it; when Anthropic does not confirm that,
+it says so and names the page where you can revoke it yourself. Do not skip the restart: whether a Remote Control
+server that is already running stops when its login is removed has not been verified. The new pod waits signed out,
+and runs no Remote Control until someone signs in again. If the sign-in page is enabled, close it first, or whoever
+could reach it before can sign in again.
+
+To stop everything at once, scale to zero. This keeps the login on the config volume, so the server comes back under
+the same account when you scale up again (or run `helm upgrade`, which sets one replica):
+
+```bash
+kubectl scale deploy/klaude -n klaude --replicas=0
+```
+
+Neither undoes what was done in the meantime. If someone else had control, also replace the secrets the server could
+reach (its git token, its MCP servers' keys) and check both volumes, which its sessions can write.
+
 ## Enabling the sign-in page
 
 With `api.signIn.enabled: true`, the API serves a page that starts `claude auth login`, shows its link and takes

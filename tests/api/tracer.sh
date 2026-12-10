@@ -115,6 +115,9 @@ case "$link_path" in
 esac
 echo "tracer: awaiting_code, link https://$link_host$link_path"
 
+# The server's entrypoint relies on it: later saves of a file that exists take Claude Code's lock on it.
+docker exec "$cid" test -s "$config/.claude.json" || fail "the sign-in shows its link before it writes .claude.json"
+
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo "### klaude-api tracer (the real CLI)"
