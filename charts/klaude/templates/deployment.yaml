@@ -1,0 +1,209 @@
+{{- $fullname := include "klaude.fullname" . }}
+{{- $hostname := include "klaude.hostname" . }}
+{{- $signIn := .Values.api.signIn.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "klaude.labels" . | nindent 4 }}
+  {{- with .Values.deploymentAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  # One server per home: Remote Control and the home volume (ReadWriteOnce) are single-writer.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "klaude.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "klaude.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ $fullname }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with $hostname }}
+      hostname: {{ . }}
+      {{- end }}
+      # The images' non-root identity (both use UID/GID 10001).
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        # Downloads the pinned Claude Code and checks its checksum (no klaude image carries the binary).
+        - name: install
+          image: {{ include "klaude.image" (dict "image" .Values.server.image "root" .) }}
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          command:
+            - /usr/local/bin/klaude-install-claude
+          env:
+            - name: KLAUDE_CLAUDE_VERSION
+              value: {{ .Values.claudeCode.version | quote }}
+            {{- with .Values.claudeCode.sha256.amd64 }}
+            - name: KLAUDE_CLAUDE_SHA256_AMD64
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.claudeCode.sha256.arm64 }}
+            - name: KLAUDE_CLAUDE_SHA256_ARM64
+              value: {{ . | quote }}
+            {{- end }}
+            - name: KLAUDE_CLAUDE_DOWNLOAD_BASE_URL
+              value: {{ .Values.claudeCode.downloadBaseUrl | quote }}
+          volumeMounts:
+            - name: claude
+              mountPath: /opt/klaude/claude
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.install.resources | nindent 12 }}
+        # The control API, a native sidecar: the pod is Ready when it serves, signed in or not.
+        - name: api
+          image: {{ include "klaude.image" (dict "image" .Values.api.image "root" .) }}
+          imagePullPolicy: {{ .Values.api.image.pullPolicy }}
+          restartPolicy: Always
+          ports:
+            - name: http
+              containerPort: {{ .Values.api.port }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+          env:
+            - name: KLAUDE_API_PORT
+              value: {{ .Values.api.port | quote }}
+            - name: KLAUDE_API_METRICS_PORT
+              value: {{ .Values.metrics.port | quote }}
+            - name: KLAUDE_API_CLAUDE_HOME
+              value: /home/claude
+            - name: KLAUDE_WORKSPACE_DIR
+              value: {{ .Values.server.workspaceDir | quote }}
+            - name: KLAUDE_API_SIGN_IN
+              value: {{ ternary "true" "false" $signIn | quote }}
+          volumeMounts:
+            # Read-only unless the sign-in routes are on: a sign-in writes the login into the home.
+            - name: home
+              mountPath: /home/claude
+              readOnly: {{ not $signIn }}
+            - name: api-tmp
+              mountPath: /tmp
+            {{- if $signIn }}
+            # A sign-in runs Claude Code here.
+            - name: claude
+              mountPath: /opt/klaude/claude
+              readOnly: true
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+      containers:
+        # Claude Code's Remote Control server. No probes: it exits on a connection it cannot restore and the
+        # kubelet restarts it; whether it is signed in is the API's status and metric, not readiness.
+        - name: server
+          image: {{ include "klaude.image" (dict "image" .Values.server.image "root" .) }}
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          env:
+            - name: KLAUDE_WORKSPACE_DIR
+              value: {{ .Values.server.workspaceDir | quote }}
+            - name: CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX
+              value: {{ include "klaude.sessionNamePrefix" . | quote }}
+            - name: KLAUDE_MCP_SERVERS
+              value: {{ include "klaude.mcpServersJson" . | quote }}
+            {{- with .Values.git.authorName }}
+            - name: GIT_AUTHOR_NAME
+              value: {{ . | quote }}
+            - name: GIT_COMMITTER_NAME
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.git.authorEmail }}
+            - name: GIT_AUTHOR_EMAIL
+              value: {{ . | quote }}
+            - name: GIT_COMMITTER_EMAIL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.git.tokenSecret.name }}
+            {{- range list "GH_TOKEN" "GITHUB_TOKEN" }}
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.git.tokenSecret.name | quote }}
+                  key: {{ $.Values.git.tokenSecret.key | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.server.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: home
+              mountPath: /home/claude
+            - name: tmp
+              mountPath: /tmp
+            - name: claude
+              mountPath: /opt/klaude/claude
+              readOnly: true
+          # The root filesystem stays writable: the sessions' tools may write outside the home and /tmp.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}
+      volumes:
+        - name: home
+          persistentVolumeClaim:
+            claimName: {{ include "klaude.claimName" . }}
+        - name: claude
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.server.tmpSize | quote }}
+        - name: api-tmp
+          emptyDir:
+            sizeLimit: 64Mi

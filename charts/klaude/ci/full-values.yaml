@@ -1,0 +1,124 @@
+# Every key set, so lint and schema validation see every template branch. Placeholder values only.
+nameOverride: assistant
+fullnameOverride: assistant-example
+
+claudeCode:
+  version: "2.1.332"
+  sha256:
+    amd64: a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026
+    arm64: 50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0
+  downloadBaseUrl: https://mirror.example.com/claude-code-releases
+
+server:
+  image:
+    repository: registry.example.com/klaude-server
+    tag: "1.2.3"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000001
+    pullPolicy: Always
+  sessionNamePrefix: alice
+  hostnamePrefix: claude
+  workspaceDir: Code/projects
+  extraEnv:
+    - name: TOOLS_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: tools-credentials
+          key: api-key
+    - name: EXAMPLE_FLAG
+      value: "1"
+  tmpSize: 4Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+      ephemeral-storage: 2Gi
+    limits:
+      cpu: "4"
+      memory: 8Gi
+      ephemeral-storage: 20Gi
+
+git:
+  authorName: Alice Example
+  authorEmail: alice@example.com
+  tokenSecret:
+    name: github-token
+    key: token
+
+mcpServers:
+  tools:
+    url: https://mcp.example.com/mcp
+    headers:
+      Authorization: Bearer ${TOOLS_API_KEY}
+  docs:
+    url: https://docs.example.com/mcp
+
+api:
+  image:
+    repository: registry.example.com/klaude-api
+    tag: "1.2.3"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000002
+    pullPolicy: Always
+  port: 8081
+  signIn:
+    enabled: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+install:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+metrics:
+  port: 9091
+  podMonitor:
+    enabled: true
+    interval: 30s
+    labels:
+      release: prometheus
+
+service:
+  type: ClusterIP
+  port: 8080
+
+persistence:
+  existingClaim: ""
+  size: 50Gi
+  storageClass: fast-example
+  accessModes:
+    - ReadWriteOncePod
+
+networkPolicy:
+  enabled: true
+  apiFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: auth-proxy
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: auth-proxy
+  metricsFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+
+deploymentAnnotations:
+  reloader.example.com/auto: "true"
+podAnnotations:
+  example.com/team: alice
+nodeSelector:
+  kubernetes.io/arch: amd64
+tolerations:
+  - key: example.com/dedicated
+    operator: Equal
+    value: claude
+    effect: NoSchedule
+imagePullSecrets:
+  - name: registry-credentials

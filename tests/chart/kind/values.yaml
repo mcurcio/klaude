@@ -1,0 +1,14 @@
+# The behavioural install on a CI kind cluster (tests/chart/kind/install.sh sets the images). Defaults
+# otherwise, sized down for a CI runner; Claude Code is the chart's default version, downloaded at pod start.
+persistence:
+  size: 1Gi
+server:
+  tmpSize: 1Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+      ephemeral-storage: 512Mi
+    limits:
+      memory: 2Gi
+      ephemeral-storage: 4Gi

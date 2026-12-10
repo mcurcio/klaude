@@ -1,0 +1,100 @@
+{{/*
+The chart's name, or nameOverride.
+*/}}
+{{- define "klaude.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+The name every object carries: fullnameOverride; else the release name when it already contains the chart's
+name; else <release>-<name>. Truncated to 63 characters (a DNS label).
+*/}}
+{{- define "klaude.fullname" -}}
+{{- if .Values.fullnameOverride -}}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- $name := default .Chart.Name .Values.nameOverride -}}
+{{- if contains $name .Release.Name -}}
+{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+<chart>-<version>, as the helm.sh/chart label.
+*/}}
+{{- define "klaude.chart" -}}
+{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+The labels every object carries.
+*/}}
+{{- define "klaude.labels" -}}
+helm.sh/chart: {{ include "klaude.chart" . }}
+{{ include "klaude.selectorLabels" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end -}}
+
+{{/*
+The labels that select the pod (fixed for a release's life: a Deployment's selector cannot change).
+*/}}
+{{- define "klaude.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "klaude.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{/*
+An image reference: repository:tag (tag defaulting to the chart's appVersion), plus @digest when one is set.
+Call with (dict "image" .Values.<x>.image "root" $).
+*/}}
+{{- define "klaude.image" -}}
+{{- $tag := default .root.Chart.AppVersion .image.tag -}}
+{{- if .image.digest -}}
+{{- printf "%s:%s@%s" .image.repository $tag .image.digest -}}
+{{- else -}}
+{{- printf "%s:%s" .image.repository $tag -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The home volume's claim: persistence.existingClaim, or the one the chart creates.
+*/}}
+{{- define "klaude.claimName" -}}
+{{- default (printf "%s-home" (include "klaude.fullname" .)) .Values.persistence.existingClaim -}}
+{{- end -}}
+
+{{/*
+The prefix of every Remote Control session's name: server.sessionNamePrefix, or the full name.
+*/}}
+{{- define "klaude.sessionNamePrefix" -}}
+{{- default (include "klaude.fullname" .) .Values.server.sessionNamePrefix -}}
+{{- end -}}
+
+{{/*
+The pod's hostname, <hostnamePrefix>-<Claude Code version with dots as dashes>; empty when no prefix is set.
+*/}}
+{{- define "klaude.hostname" -}}
+{{- if .Values.server.hostnamePrefix -}}
+{{- printf "%s-%s" .Values.server.hostnamePrefix (.Values.claudeCode.version | replace "." "-") -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+mcpServers as the server's KLAUDE_MCP_SERVERS: {"<name>": {"type": "http", "url": ..., "headers": {...}}},
+headers omitted when empty.
+*/}}
+{{- define "klaude.mcpServersJson" -}}
+{{- $servers := dict -}}
+{{- range $name, $server := .Values.mcpServers -}}
+{{- $entry := dict "type" "http" "url" $server.url -}}
+{{- if $server.headers -}}
+{{- $_ := set $entry "headers" $server.headers -}}
+{{- end -}}
+{{- $_ := set $servers $name $entry -}}
+{{- end -}}
+{{- toJson $servers -}}
+{{- end -}}

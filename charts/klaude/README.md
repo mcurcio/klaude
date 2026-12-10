@@ -1,0 +1,102 @@
+# klaude Helm chart
+
+Runs Claude Code's Remote Control server on Kubernetes, with a small control API beside it that reports
+whether the one-time setup is done (and, when you enable it, serves a sign-in page).
+
+```sh
+helm install klaude oci://ghcr.io/mcurcio/charts/klaude --version <version>
+```
+
+Every value is optional: the defaults work for a plain `helm install`. `values.schema.json` checks every key
+and refuses unknown ones.
+
+## The pod
+
+One pod (a Deployment with one replica, recreated on change, since its home volume has one writer) runs, in
+order:
+
+1. **install** (init container, server image): downloads the pinned Claude Code release for the node's
+   architecture from `claudeCode.downloadBaseUrl`, checks its SHA-256 against `claudeCode.sha256` and places it
+   on a pod-local volume at `/opt/klaude/claude`. No klaude image contains Claude Code: its licence grants no
+   right to redistribute it, so every pod start downloads it.
+2. **api** (native sidecar, API image): health, setup status and metrics. The pod is Ready when the API
+   serves, signed in or not: whether the server is signed in is the API's status (`/api/v1/status`) and the
+   `klaude_setup_ready` metric, never readiness. It mounts the home read-only unless the sign-in routes are on.
+3. **server** (server image): prepares the home, waits until the one-time setup is done, then runs
+   `claude remote-control` in the workspace. It has no probes: it exits on a connection it cannot restore and
+   the kubelet restarts it. It mounts the Claude Code binary read-only.
+
+All three run as UID/GID 10001 without privilege escalation and with every capability dropped; install and api
+have read-only root filesystems. The pod gets no service-account token. The home is a PVC, kept when the
+release is uninstalled.
+
+## Signing in
+
+The sign-in routes are off by default. Sign in once from a terminal:
+
+```sh
+kubectl exec -it deploy/<release name> -n <namespace> -c server -- claude auth login
+```
+
+then finish the setup as the project README describes ("Finishing the setup").
+
+**Warning.** With `api.signIn.enabled: true` the API starts a sign-in on request and returns its link.
+Whoever opens that link approves it with their own claude.ai account and then controls this server: its
+Remote Control sessions, its git token and its MCP servers' keys. Enable the routes only behind your own
+authentication: an authenticating proxy in front of the Service, with `networkPolicy.apiFrom` admitting only
+that proxy. A NetworkPolicy is only enforced when the cluster's network plugin supports NetworkPolicy.
+
+## Values
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `nameOverride` | string | `""` | Replaces the chart name in resource names. |
+| `fullnameOverride` | string | `""` | Replaces the whole resource name prefix. |
+| `claudeCode.version` | string | `"2.1.332"` | The Claude Code release (X.Y.Z) the install step downloads; the default is the version this klaude release was tested with. |
+| `claudeCode.sha256.amd64` | string | the default version's | SHA-256 of the linux-x64 binary (from `<downloadBaseUrl>/<version>/manifest.json`). |
+| `claudeCode.sha256.arm64` | string | the default version's | SHA-256 of the linux-arm64 binary; only the running node's checksum is required. |
+| `claudeCode.downloadBaseUrl` | string | `https://downloads.claude.ai/claude-code-releases` | The release site, no trailing slash. |
+| `server.image.repository` | string | `ghcr.io/mcurcio/klaude-server` | The server image (also runs the install step). |
+| `server.image.tag` | string | `""` (the chart's appVersion) | The image tag. |
+| `server.image.digest` | string | `""` | `sha256:<64 hex>`; when set the image is pulled by digest. |
+| `server.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
+| `server.sessionNamePrefix` | string | `""` (the release's full name) | The name Remote Control sessions carry (`<prefix>-...`). |
+| `server.hostnamePrefix` | string | `""` (the pod name) | When set, the pod's hostname is `<prefix>-<version, dots as dashes>`, e.g. `claude-2-1-332`. A DNS label. |
+| `server.workspaceDir` | string | `workspace` | The sessions' working directory, relative to the home; created and trusted at start. |
+| `server.extraEnv` | list of EnvVar | `[]` | Extra environment for the server, e.g. keys an MCP server's headers reference. `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and `DISABLE_GROWTHBOOK` are refused: each disables Remote Control. |
+| `server.tmpSize` | quantity | `8Gi` | The size cap of the server's `/tmp` (an emptyDir). |
+| `server.resources` | ResourceRequirements | requests 250m CPU, 1Gi memory, 4Gi ephemeral storage; limits 2 CPU, 4Gi memory, 10Gi ephemeral storage | The server container's resources. |
+| `git.authorName` | string | `""` | Commit name (`GIT_AUTHOR_NAME`, `GIT_COMMITTER_NAME`); unset when empty. |
+| `git.authorEmail` | string | `""` | Commit email (`GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_EMAIL`); unset when empty. |
+| `git.tokenSecret.name` | string | `""` | A Secret holding a GitHub token, given to the server as `GH_TOKEN` and `GITHUB_TOKEN`, with a git credential helper for `https://github.com`. Unset when empty. |
+| `git.tokenSecret.key` | string | `token` | The key in that Secret. |
+| `mcpServers` | map | `{}` | HTTP MCP servers registered at user scope on every start: `<name>: {url, headers}`. Names use `A-Z a-z 0-9 _ -`. Header values may hold `${VAR}` references, expanded by Claude Code from the server's environment when it connects. |
+| `api.image.repository` | string | `ghcr.io/mcurcio/klaude-api` | The control API image. |
+| `api.image.tag` | string | `""` (the chart's appVersion) | The image tag. |
+| `api.image.digest` | string | `""` | `sha256:<64 hex>`; when set the image is pulled by digest. |
+| `api.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
+| `api.port` | integer | `8080` | Health, status and (when enabled) the sign-in routes; the Service sends `service.port` here. |
+| `api.signIn.enabled` | boolean | `false` | The routes that start a sign-in. See the warning above. |
+| `api.resources` | ResourceRequirements | requests 50m CPU, 128Mi memory; limit 1Gi memory | The API container's resources (a sign-in runs Claude Code inside it). |
+| `install.resources` | ResourceRequirements | requests 50m CPU, 64Mi memory; limit 256Mi memory | The install step's resources. |
+| `metrics.port` | integer | `9090` | The API's Prometheus metrics, on their own port: `klaude_setup_ready{next_step}` and `klaude_setup_check_success`. |
+| `metrics.podMonitor.enabled` | boolean | `false` | Renders a Prometheus Operator PodMonitor (needs its CRD). |
+| `metrics.podMonitor.interval` | string | `""` | The scrape interval; empty uses Prometheus' own. |
+| `metrics.podMonitor.labels` | map | `{}` | Extra labels on the PodMonitor, e.g. for your Prometheus' selector. |
+| `service.type` | string | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`. |
+| `service.port` | integer | `80` | The Service port (to the API). |
+| `persistence.existingClaim` | string | `""` | Mount this existing PVC as the home; the chart then creates none. |
+| `persistence.size` | quantity | `20Gi` | Otherwise the size of the PVC the chart creates (kept on uninstall). |
+| `persistence.storageClass` | string | `""` | Empty uses the cluster's default StorageClass. |
+| `persistence.accessModes` | list | `[ReadWriteOnce]` | The created PVC's access modes. |
+| `networkPolicy.enabled` | boolean | `true` | A NetworkPolicy for the pod's ingress (egress is not restricted). |
+| `networkPolicy.apiFrom` | list of NetworkPolicyPeer | `[]` | Peers admitted to the API port, e.g. your authenticating proxy. |
+| `networkPolicy.metricsFrom` | list of NetworkPolicyPeer | `[]` | Peers admitted to the metrics port, e.g. your Prometheus. With both lists empty, nothing reaches the pod. |
+| `deploymentAnnotations` | map | `{}` | Annotations on the Deployment, e.g. a reloader's, so a rotated Secret rolls the pod. |
+| `podAnnotations` | map | `{}` | Annotations on the pod. |
+| `nodeSelector` | map | `{}` | The pod's node selector. |
+| `tolerations` | list | `[]` | The pod's tolerations. |
+| `imagePullSecrets` | list | `[]` | `[{name: ...}]` Secrets for pulling the images. |
+
+The chart renders no Ingress, HTTPRoute or Gateway and no alert rules: how the API is reached, and which
+alerts page, are the installer's choices.

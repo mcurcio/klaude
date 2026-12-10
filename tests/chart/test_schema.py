@@ -1,0 +1,85 @@
+"""values.schema.json: what the chart refuses, through the real `helm template`."""
+
+from __future__ import annotations
+
+import pytest
+
+from tests.chart.conftest import by_kind, render, render_error
+
+SCHEMA_ERROR = "values don't meet the specifications of the schema"
+
+
+def _refused(values: dict[str, object]) -> None:
+    assert SCHEMA_ERROR in render_error(values)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "DISABLE_GROWTHBOOK",
+    ],
+)
+def test_refuses_env_that_disables_remote_control(name: str) -> None:
+    _refused({"server": {"extraEnv": [{"name": name, "value": "x"}]}})
+
+
+def test_accepts_other_extra_env() -> None:
+    render({"server": {"extraEnv": [{"name": "TOOLS_API_KEY", "value": "x"}]}})
+
+
+@pytest.mark.parametrize("workspace", ["../x", "/abs", ".hidden", "a/../b", "a/.git", "a/", ""])
+def test_refuses_workspace_outside_home_or_hidden(workspace: str) -> None:
+    _refused({"server": {"workspaceDir": workspace}})
+
+
+@pytest.mark.parametrize("workspace", ["Code", "a/b"])
+def test_accepts_workspace(workspace: str) -> None:
+    (deployment,) = by_kind(render({"server": {"workspaceDir": workspace}}), "Deployment")
+    (server,) = deployment["spec"]["template"]["spec"]["containers"]
+    assert {"name": "KLAUDE_WORKSPACE_DIR", "value": workspace} in server["env"]
+
+
+@pytest.mark.parametrize("sha", ["abc", "A" * 64, "g" * 64, "0" * 63])
+def test_refuses_bad_checksum(sha: str) -> None:
+    _refused({"claudeCode": {"sha256": {"amd64": sha}}})
+
+
+def test_refuses_trailing_slash_download_url() -> None:
+    _refused({"claudeCode": {"downloadBaseUrl": "https://downloads.example.com/releases/"}})
+
+
+def test_refuses_bad_version() -> None:
+    _refused({"claudeCode": {"version": "2.1"}})
+
+
+@pytest.mark.parametrize("prefix", ["Claude", "-claude", "claude-", "claude_1"])
+def test_refuses_hostname_prefix_that_is_no_dns_label(prefix: str) -> None:
+    _refused({"server": {"hostnamePrefix": prefix}})
+
+
+def test_refuses_bad_image_digest() -> None:
+    _refused({"api": {"image": {"digest": "sha256:short"}}})
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"unknownKey": True},
+        {"server": {"unknownKey": True}},
+        {"api": {"signIn": {"enabled": True, "open": True}}},
+    ],
+    ids=["top-level", "server", "api.signIn"],
+)
+def test_refuses_unknown_keys(values: dict[str, object]) -> None:
+    _refused(values)
+
+
+def test_refuses_mcp_server_name_with_dot() -> None:
+    _refused({"mcpServers": {"tools.example": {"url": "https://mcp.example.com/mcp"}}})
+
+
+def test_refuses_mcp_server_without_url() -> None:
+    _refused({"mcpServers": {"tools": {"headers": {"X-Key": "v"}}}})

@@ -1,0 +1,3 @@
+# The home on a PVC the installer manages: the chart creates none.
+persistence:
+  existingClaim: klaude-home-example
