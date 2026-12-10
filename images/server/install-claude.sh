@@ -21,7 +21,8 @@
 #   Whatever umask it inherits, the directories it creates are 0755 and the binary 0755: every container that
 #   mounts the volume runs the binary, whatever its uid.
 #   When KLAUDE_CLAUDE_BIN already holds a file with the expected checksum, it downloads nothing (a restarted
-#   init container is a no-op). It never leaves an unverified file at KLAUDE_CLAUDE_BIN.
+#   init container is a no-op) and sets that binary and its directory to 0755, as an install would.
+#   It never leaves an unverified file at KLAUDE_CLAUDE_BIN.
 #   The checksum is the integrity guarantee, whatever the transport.
 #
 # Exit status (a message naming the variable, the URL or the platform on stderr; never a file's content):
@@ -75,12 +76,14 @@ case $machine in
 esac
 matches "$expected" '[0-9a-f]{64}' || fail 2 "$sha_var must be 64 lowercase hex digits on this $machine machine"
 
+dir=$(dirname -- "$bin")
 if [ -f "$bin" ] && [ "$(sha256_of "$bin")" = "$expected" ]; then
+    # The right bytes are not enough: a binary or directory another uid cannot use is not installed.
+    chmod 0755 -- "$dir" "$bin"
     echo "klaude-install-claude: Claude Code $version ($platform) already installed at $bin"
     exit 0
 fi
 
-dir=$(dirname -- "$bin")
 mkdir -p -- "$dir"
 tmp=$(mktemp "$dir/.claude-download.XXXXXX")
 trap 'rm -f -- "$tmp"' EXIT

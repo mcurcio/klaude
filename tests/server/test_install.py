@@ -253,6 +253,33 @@ def test_install_leaves_the_binary_runnable_by_any_uid(
     assert result.stdout == "fake claude\n"
 
 
+def test_install_reopens_an_installed_binary_other_uids_cannot_run(
+    server_image: str, release_site: ReleaseSite, emptydir: str
+) -> None:
+    # The right bytes behind a 0700 directory or binary (a restarted step finding an earlier one's files) are not
+    # an install: the no-op path still leaves them runnable by any uid.
+    serve_for_every_platform(release_site)
+    as_installer = (*HOST_GATEWAY, *mount(emptydir), "--user", "10001:10001")
+    first = run(
+        server_image, "klaude-install-claude", env=install_variables(release_site), volumes={}, extra=as_installer
+    )
+    assert first.returncode == 0, first.stderr
+    closed = run(server_image, "chmod", "0700", f"{CLAUDE_DIR}/bin", CLAUDE_BIN, env={}, volumes={}, extra=as_installer)
+    assert closed.returncode == 0, closed.stderr
+    release_site.stop()
+
+    again = run(
+        server_image, "klaude-install-claude", env=install_variables(release_site), volumes={}, extra=as_installer
+    )
+    assert again.returncode == 0, again.stderr
+    assert len(release_site.requests) == 1
+
+    result = run(server_image, "claude", env={}, volumes={}, extra=(*mount(emptydir, "readonly"), "--user", "10002"))
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "fake claude\n"
+
+
 @pytest.mark.network
 def test_chart_default_checksums_match_the_manifest() -> None:
     claude_code = chart_claude_code()
@@ -276,9 +303,9 @@ def test_chart_default_installs(server_image: str, tmp_path: Path) -> None:
         check=False,
     )
     assert fetched.returncode == 0, fetched.stderr
-    assert fetched.stdout.splitlines()[-1] == str(tmp_path / "bin" / "claude")
+    assert fetched.stdout.splitlines()[-1] == str(tmp_path / "claude" / "bin" / "claude")
 
-    result = run(server_image, "claude", "--version", env={}, volumes={tmp_path: f"{CLAUDE_DIR}:ro"})
+    result = run(server_image, "claude", "--version", env={}, volumes={tmp_path / "claude": f"{CLAUDE_DIR}:ro"})
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.startswith(chart_claude_code()["version"])

@@ -1,13 +1,14 @@
 #!/bin/sh
-# fetch_claude.sh <server-image> <dest-dir>: install the chart's default Claude Code into <dest-dir> with the
+# fetch_claude.sh <server-image> <dest-dir>: install the chart's default Claude Code under <dest-dir> with the
 # server image's own install step, for tests that need the real CLI.
 #
 # The version, both checksums and the download site come from charts/klaude/values.yaml (claudeCode), the one
-# home of the version klaude is tested with. <dest-dir> is mounted at the image's /opt/klaude/claude, and the
-# step runs as the calling user, so the files are the caller's.
+# home of the version klaude is tested with. The install goes into <dest-dir>/claude, which this script creates
+# (it never changes the mode of <dest-dir> itself) and mounts at the image's /opt/klaude/claude; the step runs as
+# the calling user, so the files are the caller's.
 #
-# On success the LAST line on stdout is the installed binary's path, <dest-dir>/bin/claude, and the exit status
-# is 0. Any failure exits non-zero (the install step's own status when it fails).
+# On success the LAST line on stdout is the installed binary's path, <dest-dir>/claude/bin/claude, and the exit
+# status is 0. Any failure exits non-zero (the install step's own status when it fails).
 set -eu
 
 if [ "$#" -ne 2 ]; then
@@ -16,11 +17,15 @@ if [ "$#" -ne 2 ]; then
 fi
 image=$1
 mkdir -p -- "$2"
-dest=$(cd -- "$2" && pwd)
+dest=$(cd -- "$2" && pwd)/claude
 # Shaped like the chart's volume (an emptyDir), which any container's uid can enter: the install step runs as the
-# caller, the containers that then mount <dest-dir> as their own uid. A directory made 0700 (a pytest tmp_path)
-# would keep them out on Linux; Docker Desktop's file sharing hides that.
-chmod 0755 "$dest"
+# caller, the containers that then mount it as their own uid. Under a 0700 umask, or as a pytest tmp_path, a
+# directory would keep them out on Linux (Docker Desktop's file sharing hides that). Only a directory this script
+# made is opened up: an existing <dest-dir>/claude is the caller's, and keeps its mode.
+if [ ! -e "$dest" ]; then
+    mkdir -- "$dest"
+    chmod 0755 "$dest"
+fi
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 
 values=$(uv run --locked --project "$root" python -c '
