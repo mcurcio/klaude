@@ -52,8 +52,8 @@ jobs:
         with:
           node-version-file: .nvmrc
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      # The release rules (.releaserc.json) through the pinned commit-analyzer: what each title type releases.
-      # node --test takes files or globs, not a directory (Node 24); the quoted glob is expanded by node itself.
+      # The release rules (.releaserc.json) through the pinned plugins: what each title type releases, and its notes.
+      # node --test takes files or globs, not a directory; the quoted glob is expanded by node itself.
       - run: node --test 'tests/release/*.test.mjs'
 
   # Both image targets built from this commit (amd64, loaded into the runner's Docker), then their smoke tests, the
