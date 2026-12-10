@@ -17,6 +17,10 @@ fi
 image=$1
 mkdir -p -- "$2"
 dest=$(cd -- "$2" && pwd)
+# Shaped like the chart's volume (an emptyDir), which any container's uid can enter: the install step runs as the
+# caller, the containers that then mount <dest-dir> as their own uid. A directory made 0700 (a pytest tmp_path)
+# would keep them out on Linux; Docker Desktop's file sharing hides that.
+chmod 0755 "$dest"
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 
 values=$(uv run --locked --project "$root" python -c '

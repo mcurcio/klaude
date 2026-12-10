@@ -5,7 +5,8 @@ import json
 import os
 import subprocess
 import urllib.request
-from collections.abc import Mapping
+import uuid
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
 
@@ -35,6 +36,17 @@ SHA_VARIABLES = {"x86_64": "KLAUDE_CLAUDE_SHA256_AMD64", "aarch64": "KLAUDE_CLAU
 AS_TEST_USER = ("--user", f"{os.getuid()}:{os.getgid()}")
 
 
+def install_variables(site: ReleaseSite, env: Mapping[str, str] = MappingProxyType({})) -> dict[str, str]:
+    """The install step's environment for the stand-in site; env adds to (or, set to "", empties) the defaults."""
+    return {
+        "KLAUDE_CLAUDE_VERSION": VERSION,
+        "KLAUDE_CLAUDE_SHA256_AMD64": SHA256,
+        "KLAUDE_CLAUDE_SHA256_ARM64": SHA256,
+        "KLAUDE_CLAUDE_DOWNLOAD_BASE_URL": site.base_url,
+        **env,
+    }
+
+
 def install(
     image: str,
     site: ReleaseSite,
@@ -43,14 +55,8 @@ def install(
     stub_machine: Path | None = None,
     env: Mapping[str, str] = MappingProxyType({}),
 ) -> subprocess.CompletedProcess[str]:
-    """Run the install step with dest mounted at CLAUDE_DIR; env adds to (or, set to "", empties) the defaults."""
-    variables = {
-        "KLAUDE_CLAUDE_VERSION": VERSION,
-        "KLAUDE_CLAUDE_SHA256_AMD64": SHA256,
-        "KLAUDE_CLAUDE_SHA256_ARM64": SHA256,
-        "KLAUDE_CLAUDE_DOWNLOAD_BASE_URL": site.base_url,
-        **env,
-    }
+    """Run the install step with dest mounted at CLAUDE_DIR; env as in install_variables."""
+    variables = install_variables(site, env)
     volumes = {dest: CLAUDE_DIR}
     if stub_machine is not None:
         volumes[stub_machine] = "/stub:ro"
@@ -201,6 +207,50 @@ def test_install_replaces_a_binary_with_the_wrong_checksum(
 
     assert result.returncode == 0, result.stderr
     assert installed(tmp_path).read_bytes() == BINARY
+
+
+@pytest.fixture
+def emptydir(server_image: str) -> Iterator[str]:
+    """A named Docker volume shaped like the chart's claude emptyDir: world-writable, with Linux file permissions.
+
+    Not a bind mount: Docker Desktop's file sharing hides modes and owners. volume-nocopy keeps Docker from copying
+    the image's CLAUDE_DIR (owner and mode included) into the volume at each mount while it is empty.
+    """
+    name = f"klaude-test-{uuid.uuid4().hex[:12]}"
+    subprocess.run(["docker", "volume", "create", name], capture_output=True, check=True, timeout=60)
+    try:
+        made = run(server_image, "chmod", "0777", CLAUDE_DIR, env={}, volumes={}, extra=(*mount(name), "--user", "0"))
+        assert made.returncode == 0, made.stderr
+        yield name
+    finally:
+        subprocess.run(["docker", "volume", "rm", "-f", name], capture_output=True, check=False, timeout=60)
+
+
+def mount(volume: str, *options: str) -> tuple[str, str]:
+    return ("--mount", ",".join((f"type=volume,src={volume},dst={CLAUDE_DIR},volume-nocopy", *options)))
+
+
+def test_install_leaves_the_binary_runnable_by_any_uid(
+    server_image: str, release_site: ReleaseSite, emptydir: str
+) -> None:
+    # The pod's install step writes the volume as one uid; whichever uid another container runs as, and whatever
+    # umask the install step inherits, the binary must run there.
+    serve_for_every_platform(release_site)
+    step = run(
+        server_image,
+        "sh",
+        "-c",
+        "umask 077 && exec klaude-install-claude",
+        env=install_variables(release_site),
+        volumes={},
+        extra=(*HOST_GATEWAY, *mount(emptydir), "--user", "10001:10001"),
+    )
+    assert step.returncode == 0, step.stderr
+
+    result = run(server_image, "claude", env={}, volumes={}, extra=(*mount(emptydir, "readonly"), "--user", "10002"))
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "fake claude\n"
 
 
 @pytest.mark.network

@@ -18,6 +18,8 @@
 #   platform = linux-x64 for `uname -m` x86_64, linux-arm64 for aarch64
 #   GET <base>/<version>/<platform>/claude into a temporary file beside the destination,
 #   check its SHA-256 against this platform's variable, chmod 0755, rename onto KLAUDE_CLAUDE_BIN.
+#   Whatever umask it inherits, the directories it creates are 0755 and the binary 0755: every container that
+#   mounts the volume runs the binary, whatever its uid.
 #   When KLAUDE_CLAUDE_BIN already holds a file with the expected checksum, it downloads nothing (a restarted
 #   init container is a no-op). It never leaves an unverified file at KLAUDE_CLAUDE_BIN.
 #   The checksum is the integrity guarantee, whatever the transport.
@@ -29,6 +31,9 @@
 #   4  the download failed
 #   5  checksum mismatch (the downloaded file is removed)
 set -eu
+# Not the inherited umask: under 077 the bin directory would be 0700, and a container with another uid could not
+# reach the binary.
+umask 022
 
 fail() {
     status=$1
