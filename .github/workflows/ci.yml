@@ -453,7 +453,9 @@ jobs:
             *) echo "::error::publish-images gave no image digests"; exit 1 ;;
           esac
           printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io --username "$ACTOR" --password-stdin
-          if out=$(helm pull "oci://ghcr.io/$owner/charts/klaude" --version "$VERSION" -d "$RUNNER_TEMP/released" 2>&1)
+          # helm pull writes into an existing directory only: without one it fails after the download and this
+          # would push the version a second time.
+          if out=$(helm pull "oci://ghcr.io/$owner/charts/klaude" --version "$VERSION" --destination "$(mktemp -d)" 2>&1)
           then
             printf '%s\n' "$out"
             echo "Chart $VERSION already exists: not pushed again."
@@ -508,22 +510,41 @@ jobs:
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
       # What the README's install does, with no credentials: GHCR makes a new package private, so until the
       # repository's owner makes all three public (once, in each package's settings) this fails the run. Re-run it
-      # then: every step above keeps what an earlier attempt published.
+      # then: every step above keeps what an earlier attempt published. Each failed pull is named with the tool's own
+      # error; only a refusal from the registry is blamed on a package's visibility.
       - name: The release installs with no credentials
         run: |
           owner=${GITHUB_REPOSITORY_OWNER,,}
-          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous-docker"
-          mkdir -p "$DOCKER_CONFIG"
+          # A fresh Docker config and Helm registry config: no stored credentials. helm pull needs its destination
+          # directory to exist.
+          anonymous=$(mktemp -d)
+          export DOCKER_CONFIG="$anonymous/docker" HELM_REGISTRY_CONFIG="$anonymous/registry.json"
+          mkdir "$DOCKER_CONFIG" "$anonymous/chart"
           failed=0
-          helm pull "oci://ghcr.io/$owner/charts/klaude" --version "$VERSION" -d "$RUNNER_TEMP/anonymous" \
-            --registry-config "$RUNNER_TEMP/anonymous-registry.json" || failed=1
+          refused=0
+          # pull <artifact> <command...>: runs the pull, and on failure names the artifact and the tool's error.
+          pull() {
+            local artifact=$1 out
+            shift
+            if out=$("$@" 2>&1); then
+              printf '%s\n' "$out"
+              return
+            fi
+            printf '%s\n' "$out" >&2
+            failed=1
+            case "$out" in
+              *" 401"*|*" 403"*|*nauthorized*|*denied*|*orbidden*)
+                refused=1
+                echo "::error::$artifact: the registry refused an anonymous pull: $(printf '%s' "$out" | tail -n 1)" ;;
+              *) echo "::error::$artifact could not be pulled: $(printf '%s' "$out" | tail -n 1)" ;;
+            esac
+          }
+          pull "Chart oci://ghcr.io/$owner/charts/klaude:$VERSION" \
+            helm pull "oci://ghcr.io/$owner/charts/klaude" --version "$VERSION" --destination "$anonymous/chart"
           for image in "ghcr.io/$owner/klaude-server:$VERSION" "ghcr.io/$owner/klaude-api:$VERSION"; do
-            docker buildx imagetools inspect "$image" > /dev/null || {
-              echo "::error::$image cannot be pulled without credentials"
-              failed=1
-            }
+            pull "Image $image" docker buildx imagetools inspect "$image"
           done
-          if [ "$failed" != 0 ]; then
+          if [ "$refused" != 0 ]; then
             echo "::error::Make the klaude-server, klaude-api and charts/klaude packages public, then re-run this job."
-            exit 1
           fi
+          exit "$failed"
