@@ -94,11 +94,20 @@ service:
   port: 8080
 
 persistence:
-  existingClaim: ""
-  size: 50Gi
-  storageClass: fast-example
-  accessModes:
-    - ReadWriteOncePod
+  config:
+    enabled: true
+    existingClaim: ""
+    size: 4Gi
+    storageClass: fast-example
+    accessModes:
+      - ReadWriteOncePod
+  workspace:
+    enabled: true
+    existingClaim: ""
+    size: 50Gi
+    storageClass: shared-example
+    accessModes:
+      - ReadWriteMany
 
 networkPolicy:
   enabled: true

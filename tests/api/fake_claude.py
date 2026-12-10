@@ -6,7 +6,7 @@ reads stdin line by line, as the real CLI does, and never echoes:
 
 - a line without a non-empty code#state: "Invalid code. Please make sure the
   full code was copied." on stderr, and keeps reading;
-- :data:`EXPECTED_CODE`: writes HOME/.claude/.credentials.json with a
+- :data:`EXPECTED_CODE`: writes CLAUDE_CONFIG_DIR/.credentials.json with a
   refreshToken, prints "Login successful." and exits 0;
 - any other code#state: "Login failed: invalid_grant" on stderr, exit 1.
 
@@ -63,7 +63,7 @@ def main() -> int:
         if line.strip() != EXPECTED_CODE:
             print(REFUSED, file=sys.stderr, flush=True)
             return 1
-        credentials = home / ".claude" / ".credentials.json"
+        credentials = Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".credentials.json"
         credentials.parent.mkdir(parents=True, exist_ok=True)
         credentials.write_text(json.dumps({"claudeAiOauth": {"refreshToken": "fake-refresh"}}))
         print(SUCCESS, flush=True)

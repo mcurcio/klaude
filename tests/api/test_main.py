@@ -20,6 +20,7 @@ import klaude_api.__main__ as entry
 from klaude_api import (
     ENV_ALLOWED_HOSTS,
     ENV_CLAUDE_BIN,
+    ENV_CLAUDE_CONFIG_DIR,
     ENV_CLAUDE_HOME,
     ENV_METRICS_PORT,
     ENV_POD_IPS,
@@ -75,6 +76,7 @@ def environ_for(tmp_path: Path, *, port: int = 8080, metrics_port: int = 9090) -
         ENV_METRICS_PORT: str(metrics_port),
         ENV_READY_SCRIPT: str(script),
         ENV_CLAUDE_HOME: str(tmp_path),
+        ENV_CLAUDE_CONFIG_DIR: str(tmp_path / ".claude"),
         ENV_WORKSPACE_DIR: "workspace",
     }
 

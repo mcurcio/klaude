@@ -16,8 +16,10 @@ from __future__ import annotations
 from typing import Final
 
 __all__ = [
+    "CLAUDE_CONFIG_DIR",
     "ENV_ALLOWED_HOSTS",
     "ENV_CLAUDE_BIN",
+    "ENV_CLAUDE_CONFIG_DIR",
     "ENV_CLAUDE_HOME",
     "ENV_METRICS_PORT",
     "ENV_POD_IPS",
@@ -48,8 +50,11 @@ ENV_PORT: Final = "KLAUDE_API_PORT"
 ENV_METRICS_PORT: Final = "KLAUDE_API_METRICS_PORT"
 # Absolute path of the ready script inside the API image (set by the image).
 ENV_READY_SCRIPT: Final = "KLAUDE_API_READY_SCRIPT"
-# Absolute path of the server's home, mounted into the API container; given only to children.
+# Absolute path of the server's home; given only to children (as HOME). The workspace's trust entry is keyed by it.
 ENV_CLAUDE_HOME: Final = "KLAUDE_API_CLAUDE_HOME"
+# Absolute path of Claude Code's state directory (the config volume, mounted into the API container); given only
+# to children, as CLAUDE_CONFIG_DIR.
+ENV_CLAUDE_CONFIG_DIR: Final = "KLAUDE_API_CLAUDE_CONFIG_DIR"
 # "true" or "false"; absent means "false". Only "true" registers the sign-in routes.
 ENV_SIGN_IN: Final = "KLAUDE_API_SIGN_IN"
 # Shared with the server image: absolute path of the installed Claude Code binary (set by both images).
@@ -63,6 +68,11 @@ ENV_ALLOWED_HOSTS: Final = "KLAUDE_API_ALLOWED_HOSTS"
 # The pod's own IP addresses, comma-separated (the downward API's status.podIPs): the Host the kubelet's probes and
 # a PodMonitor's scrape send. Absent or empty: none.
 ENV_POD_IPS: Final = "KLAUDE_API_POD_IPS"
+
+# -- Claude Code's own environment, given to the children ------------------------------
+
+# Where Claude Code keeps all its state, .claude.json and the sign-in included (the server image sets it too).
+CLAUDE_CONFIG_DIR: Final = "CLAUDE_CONFIG_DIR"
 
 # -- Routes on ENV_PORT --------------------------------------------------------------
 

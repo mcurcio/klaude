@@ -8,8 +8,8 @@ Remote Control server in a pod, so you can drive coding sessions on your cluster
 - **the control API image** (`ghcr.io/mcurcio/klaude-api`): a small sidecar that reports whether the server's
   one-time setup is done, as a status route and Prometheus metrics, and, when you turn it on
   (`api.signIn.enabled`), starts a sign-in and returns its link, with a page around it;
-- **the Helm chart** (`oci://ghcr.io/mcurcio/charts/klaude`): the pod, its home volume, a Service and a
-  NetworkPolicy.
+- **the Helm chart** (`oci://ghcr.io/mcurcio/charts/klaude`): the pod, its two volumes (Claude Code's state, and
+  the code it works on), a Service and a NetworkPolicy.
 
 One version names all three: a release `X.Y.Z` publishes both images at tag `X.Y.Z` and the chart at version
 `X.Y.Z`, and the chart's image tags default to it.
@@ -46,7 +46,8 @@ then too.
 
 - Kubernetes 1.29 or later (the API runs as a native sidecar).
 - Helm 3.8 or later (the chart is an OCI artifact).
-- A default StorageClass, or an existing claim for `persistence.existingClaim`.
+- A default StorageClass, or existing claims for `persistence.config.existingClaim` and
+  `persistence.workspace.existingClaim`.
 - linux/amd64 or linux/arm64 nodes.
 - Outbound HTTPS from the pod to `downloads.claude.ai` (the install step) and to Anthropic's services.
 
@@ -56,14 +57,22 @@ then too.
 helm install klaude oci://ghcr.io/mcurcio/charts/klaude --version <version> -n klaude --create-namespace
 ```
 
-Pick `<version>` from the [releases](https://github.com/mcurcio/klaude/releases). The chart creates a 20 GiB
-volume for the server's home (its login, settings and workspace) on your default StorageClass; set
-`persistence.existingClaim` to use your own.
+Pick `<version>` from the [releases](https://github.com/mcurcio/klaude/releases). The chart creates two volumes
+on your default StorageClass, each configured on its own:
 
-The home volume is kept when you `helm uninstall` (it holds the login). Installing a release of the same name in
-the same namespace again adopts it (Helm 3.2 or later). A release under another name, or a changed
-`nameOverride` or `fullnameOverride`, names a new claim and starts on an empty home: point
-`persistence.existingClaim` at the old claim (`klaude-home` above) to keep it, or delete the claim to start fresh.
+- **config** (`persistence.config`, 2 GiB): Claude Code's state, at `~/.claude` (`CLAUDE_CONFIG_DIR`): the login,
+  settings, `.claude.json`, MCP servers and the sessions' history;
+- **workspace** (`persistence.workspace`, 20 GiB): the code, at `~/workspace` (`server.workspaceDir`).
+
+Set a volume's `existingClaim` to use your own claim, or its `storageClass`, `size` and `accessModes`; see the
+[chart's README](charts/klaude/README.md#the-volumes). The rest of the home is the container's own filesystem,
+lost when it restarts.
+
+Both volumes are kept when you `helm uninstall` (the config volume holds the login). Installing a release of the
+same name in the same namespace again adopts them (Helm 3.2 or later). A release under another name, or a changed
+`nameOverride` or `fullnameOverride`, names new claims and starts signed out with an empty workspace: point each
+`existingClaim` at the old claim (`klaude-config` and `klaude-workspace` above) to keep it, or delete the claims
+to start fresh.
 
 ### First sign-in
 
@@ -75,7 +84,7 @@ kubectl exec -it deploy/klaude -n klaude -c server -- claude auth login
 ```
 
 Open the link it prints, approve it with your claude.ai account, and paste the code back. The login is stored on
-the home volume and survives restarts.
+the config volume and survives restarts.
 
 ### Finishing the setup
 
@@ -174,9 +183,10 @@ bumps it by hand (no bot watches Claude Code's releases), so set the version you
 
 ## Security model
 
-- **The trust boundary is the API.** The sessions can write the home volume, so the API trusts nothing on it: it
-  runs from a read-only root filesystem, with an isolated Python interpreter, and reads the home only as data. A
-  sign-in link is shown only when it points at Anthropic's own sign-in hosts.
+- **The trust boundary is the API.** The sessions can write the config volume, so the API trusts nothing on it:
+  it runs from a read-only root filesystem, with an isolated Python interpreter, and reads that volume only as
+  data. It never mounts the workspace. A sign-in link is shown only when it points at Anthropic's own sign-in
+  hosts.
 - **In-pod callers reach the API unauthenticated.** Containers in a pod share one network namespace, and a
   NetworkPolicy does not apply inside the pod: the server's sessions can call the API on localhost. Today's
   routes give them little (a sign-in cannot start while signed in), but weigh it before you add routes.

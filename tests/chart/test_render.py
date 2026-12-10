@@ -42,7 +42,8 @@ def _mounts(container: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def test_defaults_render_exactly_the_base_objects() -> None:
-    assert sorted(d["kind"] for d in render()) == sorted(DEFAULT_KINDS)
+    # One PersistentVolumeClaim per volume: config and workspace.
+    assert sorted(d["kind"] for d in render()) == sorted([*DEFAULT_KINDS, "PersistentVolumeClaim"])
 
 
 @pytest.mark.parametrize("values_file", CI_VALUES, ids=[p.name for p in CI_VALUES])
@@ -84,15 +85,17 @@ def test_sign_in_off_by_default() -> None:
     api = _container(_pod(render()), "api")
     assert _env(api)["KLAUDE_API_SIGN_IN"] == "false"
     mounts = _mounts(api)
-    assert mounts["home"]["readOnly"] is True
+    assert mounts["config"] == {"name": "config", "mountPath": "/home/claude/.claude", "readOnly": True}
     assert "claude" not in mounts
+    assert "workspace" not in mounts
 
 
 def test_sign_in_on() -> None:
     api = _container(_pod(render({"api": {"signIn": {"enabled": True}}})), "api")
     assert _env(api)["KLAUDE_API_SIGN_IN"] == "true"
     mounts = _mounts(api)
-    assert mounts["home"]["readOnly"] is False
+    assert mounts["config"]["readOnly"] is False
+    assert "workspace" not in mounts
     assert mounts["claude"] == {"name": "claude", "mountPath": "/opt/klaude/claude", "readOnly": True}
 
 
@@ -158,14 +161,16 @@ def test_server_has_no_probes_and_runs_the_image_command() -> None:
 def test_volumes() -> None:
     pod = _pod(render())
     volumes = {v["name"]: v for v in pod["volumes"]}
-    assert volumes["home"]["persistentVolumeClaim"] == {"claimName": "t-klaude-home"}
+    assert volumes["config"]["persistentVolumeClaim"] == {"claimName": "t-klaude-config"}
+    assert volumes["workspace"]["persistentVolumeClaim"] == {"claimName": "t-klaude-workspace"}
     assert volumes["claude"]["emptyDir"] == {"sizeLimit": "1Gi"}
     assert volumes["tmp"]["emptyDir"] == {"sizeLimit": "8Gi"}
     assert volumes["api-tmp"]["emptyDir"] == {"sizeLimit": "64Mi"}
     install = _mounts(_container(pod, "install"))
     assert install == {"claude": {"name": "claude", "mountPath": "/opt/klaude/claude"}}
     server = _mounts(_container(pod, "server"))
-    assert server["home"]["mountPath"] == "/home/claude"
+    assert server["config"] == {"name": "config", "mountPath": "/home/claude/.claude"}
+    assert server["workspace"] == {"name": "workspace", "mountPath": "/home/claude/workspace"}
     assert server["tmp"]["mountPath"] == "/tmp"  # noqa: S108 - the container's own /tmp, an emptyDir
     assert server["claude"] == {"name": "claude", "mountPath": "/opt/klaude/claude", "readOnly": True}
 
@@ -200,6 +205,7 @@ def test_one_port_for_api_and_metrics_is_refused() -> None:
 @pytest.mark.parametrize(
     ("values", "name"),
     [
+        ({}, "CLAUDE_CONFIG_DIR"),
         ({}, "KLAUDE_WORKSPACE_DIR"),
         ({}, "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"),
         ({}, "KLAUDE_MCP_SERVERS"),
@@ -221,25 +227,71 @@ def test_extra_env_may_set_a_git_name_the_chart_leaves_unset() -> None:
 # -- A5: persistence -------------------------------------------------------------------
 
 
-def test_default_home_claim_is_kept_on_uninstall() -> None:
-    (claim,) = by_kind(render(), "PersistentVolumeClaim")
-    assert claim["metadata"]["name"] == "t-klaude-home"
-    assert claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
-    assert claim["spec"]["accessModes"] == ["ReadWriteOnce"]
-    assert claim["spec"]["resources"] == {"requests": {"storage": "20Gi"}}
-    assert "storageClassName" not in claim["spec"]
+def _claims(values: dict[str, object] | None = None) -> dict[str, dict[str, Any]]:
+    return {claim["metadata"]["name"]: claim for claim in by_kind(render(values), "PersistentVolumeClaim")}
 
 
-def test_storage_class() -> None:
-    (claim,) = by_kind(render({"persistence": {"storageClass": "fast"}}), "PersistentVolumeClaim")
-    assert claim["spec"]["storageClassName"] == "fast"
+def _volumes(values: dict[str, object] | None = None) -> dict[str, dict[str, Any]]:
+    return {v["name"]: v for v in _pod(render(values))["volumes"]}
 
 
-def test_existing_claim_is_mounted_and_none_created() -> None:
-    docs = render({"persistence": {"existingClaim": "my-home"}})
-    assert not by_kind(docs, "PersistentVolumeClaim")
-    volumes = {v["name"]: v for v in _pod(docs)["volumes"]}
-    assert volumes["home"]["persistentVolumeClaim"] == {"claimName": "my-home"}
+def test_default_claims_are_two_and_kept_on_uninstall() -> None:
+    claims = _claims()
+    assert sorted(claims) == ["t-klaude-config", "t-klaude-workspace"]
+    for claim in claims.values():
+        assert claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+        assert claim["spec"]["accessModes"] == ["ReadWriteOnce"]
+        assert "storageClassName" not in claim["spec"]
+        assert claim["metadata"]["labels"]["app.kubernetes.io/instance"] == "t"
+    assert claims["t-klaude-config"]["spec"]["resources"] == {"requests": {"storage": "2Gi"}}
+    assert claims["t-klaude-workspace"]["spec"]["resources"] == {"requests": {"storage": "20Gi"}}
+
+
+def test_each_volume_is_configured_on_its_own() -> None:
+    claims = _claims(
+        {
+            "persistence": {
+                "config": {"storageClass": "fast", "size": "1Gi", "accessModes": ["ReadWriteOncePod"]},
+                "workspace": {"storageClass": "shared", "size": "100Gi", "accessModes": ["ReadWriteMany"]},
+            }
+        }
+    )
+    assert {name: claim["spec"] for name, claim in claims.items()} == {
+        "t-klaude-config": {
+            "accessModes": ["ReadWriteOncePod"],
+            "storageClassName": "fast",
+            "resources": {"requests": {"storage": "1Gi"}},
+        },
+        "t-klaude-workspace": {
+            "accessModes": ["ReadWriteMany"],
+            "storageClassName": "shared",
+            "resources": {"requests": {"storage": "100Gi"}},
+        },
+    }
+
+
+@pytest.mark.parametrize(("volume", "other"), [("config", "workspace"), ("workspace", "config")])
+def test_an_existing_claim_is_mounted_and_only_the_other_created(volume: str, other: str) -> None:
+    values: dict[str, object] = {"persistence": {volume: {"existingClaim": f"my-{volume}"}}}
+    assert sorted(_claims(values)) == [f"t-klaude-{other}"]
+    volumes = _volumes(values)
+    assert volumes[volume]["persistentVolumeClaim"] == {"claimName": f"my-{volume}"}
+    assert volumes[other]["persistentVolumeClaim"] == {"claimName": f"t-klaude-{other}"}
+
+
+@pytest.mark.parametrize(("volume", "other"), [("config", "workspace"), ("workspace", "config")])
+def test_a_disabled_volume_is_an_empty_dir_of_its_size(volume: str, other: str) -> None:
+    values: dict[str, object] = {"persistence": {volume: {"enabled": False, "existingClaim": "ignored", "size": "3Gi"}}}
+    assert sorted(_claims(values)) == [f"t-klaude-{other}"]
+    volumes = _volumes(values)
+    assert volumes[volume] == {"name": volume, "emptyDir": {"sizeLimit": "3Gi"}}
+    assert "persistentVolumeClaim" in volumes[other]
+
+
+def test_the_workspace_volume_is_mounted_at_the_workspace_dir() -> None:
+    server = _mounts(_container(_pod(render({"server": {"workspaceDir": "Code/projects"}})), "server"))
+    assert server["workspace"]["mountPath"] == "/home/claude/Code/projects"
+    assert server["config"]["mountPath"] == "/home/claude/.claude"
 
 
 # -- A6: the environment contract ------------------------------------------------------------
@@ -268,6 +320,7 @@ def test_api_env() -> None:
         "KLAUDE_API_PORT": "8081",
         "KLAUDE_API_METRICS_PORT": "9091",
         "KLAUDE_API_CLAUDE_HOME": "/home/claude",
+        "KLAUDE_API_CLAUDE_CONFIG_DIR": "/home/claude/.claude",
         "KLAUDE_WORKSPACE_DIR": "workspace",
         "KLAUDE_API_SIGN_IN": "false",
         "KLAUDE_API_POD_IPS": {"fieldRef": {"fieldPath": "status.podIPs"}},
@@ -317,6 +370,7 @@ def test_hostname_from_prefix_and_version() -> None:
 def test_server_env_defaults() -> None:
     server = _container(_pod(render()), "server")
     assert server["env"] == [
+        {"name": "CLAUDE_CONFIG_DIR", "value": "/home/claude/.claude"},
         {"name": "KLAUDE_WORKSPACE_DIR", "value": "workspace"},
         {"name": "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX", "value": "t-klaude"},
         {"name": "KLAUDE_MCP_SERVERS", "value": "{}"},
@@ -362,7 +416,7 @@ def test_git_identity_token_and_extra_env_last() -> None:
     }
     server = _container(_pod(render(values)), "server")
     token = {"secretKeyRef": {"name": "gh", "key": "pat"}}
-    assert server["env"][3:] == [
+    assert server["env"][4:] == [
         {"name": "GIT_AUTHOR_NAME", "value": "Alice Example"},
         {"name": "GIT_COMMITTER_NAME", "value": "Alice Example"},
         {"name": "GIT_AUTHOR_EMAIL", "value": "alice@example.com"},

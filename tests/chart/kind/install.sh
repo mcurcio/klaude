@@ -6,6 +6,8 @@
 # Installs the chart with tests/chart/kind/values.yaml and checks, while the server is signed out:
 #   - the pod becomes Ready (readiness is the API serving, not the sign-in; the kubelet's probe names the pod's IP as
 #     its Host, which the API's Host allowlist must take);
+#   - both volumes' PVCs (config and workspace) are Bound, and the server has the config volume at CLAUDE_CONFIG_DIR
+#     and the workspace volume at the workspace, two separate mounts; the API has the config volume only;
 #   - the Service's EndpointSlice holds the pod with its port resolved to api.port (the API is a native sidecar);
 #   - `claude --version` in the server starts with the chart's Claude Code version, and the binary is read-only;
 #   - the API's status says the next step is login and carries no sign-in attempt; the sign-in route is off (404);
@@ -18,8 +20,8 @@
 #   - POST /api/v1/login starts an attempt that reaches awaiting_code with a link on an Anthropic sign-in host
 #     whose path holds /oauth/authorize (only its host and path are printed);
 # and last:
-#   - after `helm uninstall` the home PVC is still there;
-#   - `helm install` of the same release name, with no persistence.existingClaim, adopts that same claim.
+#   - after `helm uninstall` both PVCs are still there;
+#   - `helm install` of the same release name, with no existingClaim, adopts those same claims.
 # The pod downloads the real Claude Code at start; it is used on this runner only, never republished.
 # On failure it prints the pod's description and its three containers' logs.
 # Needs bash 4.1 or later, kubectl, helm, jq, curl and docker (holding the API image).
@@ -109,11 +111,38 @@ version=$(jq -r '.claudeCode.version' <<<"$values")
 api_port=$(jq -r '.service.port' <<<"$values")
 api_target_port=$(jq -r '.api.port' <<<"$values")
 metrics_port=$(jq -r '.metrics.port' <<<"$values")
-claim=$(jq -r '.persistence.existingClaim // ""' <<<"$values")
-[[ -n "$claim" ]] || claim="$release-home"
+# Both volumes' claims, in the chart's order (config, workspace): each the chart's own, as values.yaml leaves them.
+claims=()
+for volume in config workspace; do
+  claim=$(jq -r --arg v "$volume" '.persistence[$v].existingClaim // ""' <<<"$values")
+  [[ -n "$claim" ]] || claim="$release-$volume"
+  claims+=("$claim")
+done
+workspace_dir=$(jq -r '.server.workspaceDir' <<<"$values")
 
 kubectl -n "$namespace" wait pod -l "app.kubernetes.io/instance=$release" --for=condition=Ready --timeout=60s
 echo "ok: pod Ready while signed out"
+
+for claim in "${claims[@]}"; do
+  phase=$(kubectl -n "$namespace" get pvc "$claim" -o jsonpath='{.status.phase}')
+  [[ "$phase" == Bound ]] || fail "the PVC $claim is $phase, want Bound"
+done
+echo "ok: both PVCs Bound: ${claims[*]}"
+
+# The mounts as the containers see them: the config volume at CLAUDE_CONFIG_DIR and the workspace at the workspace
+# directory, each its own mount point in the server (mountinfo's fifth field); only the config volume in the API.
+# shellcheck disable=SC2016 # expanded by the container's shell
+config_dir=$(kubectl -n "$namespace" exec "deploy/$release" -c server -- sh -c 'echo "$CLAUDE_CONFIG_DIR"')
+[[ "$config_dir" == /home/claude/.claude ]] || fail "the server's CLAUDE_CONFIG_DIR is $config_dir"
+# shellcheck disable=SC2016 # awk's field, not the shell's
+mount_points=$(kubectl -n "$namespace" exec "deploy/$release" -c server -- awk '{print $5}' /proc/self/mountinfo)
+for path in "$config_dir" "/home/claude/$workspace_dir"; do
+  grep -qx -- "$path" <<<"$mount_points" || fail "no volume is mounted at $path in the server: $mount_points"
+done
+api_volumes=$(kubectl -n "$namespace" get deploy "$release" -o json \
+  | jq -r '.spec.template.spec.initContainers[] | select(.name == "api") | [.volumeMounts[].name] | sort | join(",")')
+[[ "$api_volumes" == "api-tmp,config" ]] || fail "the API mounts $api_volumes, want api-tmp,config"
+echo "ok: config volume at $config_dir and the workspace at ~/$workspace_dir, apart; the API has the config only"
 
 # The endpoints, not a port-forward (which bypasses them): the Service must resolve to the API's port on the pod.
 # The endpoint controller follows readiness within moments: allow it 30 s.
@@ -214,16 +243,23 @@ hosts=$(docker run --rm --entrypoint python "$2" -I -c \
 [[ "$link_path" == */oauth/authorize* ]] || fail "the link's path is $link_path"
 echo "ok: sign-in on: awaiting_code, link https://$link_host$link_path"
 
-claim_uid=$(kubectl -n "$namespace" get pvc "$claim" -o jsonpath='{.metadata.uid}')
+claim_uids=()
+for claim in "${claims[@]}"; do
+  claim_uids+=("$(kubectl -n "$namespace" get pvc "$claim" -o jsonpath='{.metadata.uid}')")
+done
 helm uninstall "$release" --namespace "$namespace" --wait
-kubectl -n "$namespace" get pvc "$claim" >/dev/null || fail "the home PVC $claim was deleted on uninstall"
-echo "ok: the home PVC outlives the release"
+for claim in "${claims[@]}"; do
+  kubectl -n "$namespace" get pvc "$claim" >/dev/null || fail "the PVC $claim was deleted on uninstall"
+done
+echo "ok: both PVCs outlive the release"
 
-# The kept claim still carries this release's ownership metadata, so a same-name install adopts it.
+# The kept claims still carry this release's ownership metadata, so a same-name install adopts them.
 install_chart
-[[ $(kubectl -n "$namespace" get pvc "$claim" -o jsonpath='{.metadata.uid}') == "$claim_uid" ]] \
-  || fail "the reinstalled release did not keep the home PVC $claim"
+for i in "${!claims[@]}"; do
+  [[ $(kubectl -n "$namespace" get pvc "${claims[$i]}" -o jsonpath='{.metadata.uid}') == "${claim_uids[$i]}" ]] \
+    || fail "the reinstalled release did not keep the PVC ${claims[$i]}"
+done
 mounted=$(kubectl -n "$namespace" get deploy "$release" \
   -o jsonpath='{.spec.template.spec.volumes[?(@.persistentVolumeClaim)].persistentVolumeClaim.claimName}')
-[[ "$mounted" == "$claim" ]] || fail "the reinstalled pod mounts $mounted, not $claim"
-echo "ok: a same-name reinstall adopts the kept home PVC"
+[[ "$mounted" == "${claims[*]}" ]] || fail "the reinstalled pod mounts $mounted, not ${claims[*]}"
+echo "ok: a same-name reinstall adopts both kept PVCs"

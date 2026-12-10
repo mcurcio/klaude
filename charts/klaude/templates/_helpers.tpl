@@ -61,10 +61,12 @@ Call with (dict "image" .Values.<x>.image "root" $).
 {{- end -}}
 
 {{/*
-The home volume's claim: persistence.existingClaim, or the one the chart creates.
+The claim of one of the server's volumes (a key of persistence: config or workspace): its existingClaim, or the one
+the chart creates, <fullname>-<volume>. Call with (dict "volume" "config" "root" $).
 */}}
 {{- define "klaude.claimName" -}}
-{{- default (printf "%s-home" (include "klaude.fullname" .)) .Values.persistence.existingClaim -}}
+{{- $persistence := index .root.Values.persistence .volume -}}
+{{- default (printf "%s-%s" (include "klaude.fullname" .root) .volume) $persistence.existingClaim -}}
 {{- end -}}
 
 {{/*

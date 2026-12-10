@@ -179,8 +179,8 @@ def test_refuses_mcp_server_without_url() -> None:
 @pytest.mark.parametrize(
     "values",
     [
-        {"persistence": {"size": 20}},
-        {"persistence": {"size": "20"}},
+        {"persistence": {"config": {"size": 20}}},
+        {"persistence": {"workspace": {"size": "20"}}},
         {"server": {"tmpSize": 1.5}},
         {"server": {"tmpSize": "8gb"}},
     ],
@@ -191,7 +191,9 @@ def test_refuses_a_quantity_without_a_unit(values: dict[str, object]) -> None:
     _refused(values)
 
 
-@pytest.mark.parametrize("values", [{"persistence": {"size": "1.5Gi"}}, {"server": {"tmpSize": "512Mi"}}])
+@pytest.mark.parametrize(
+    "values", [{"persistence": {"workspace": {"size": "1.5Gi"}}}, {"server": {"tmpSize": "512Mi"}}]
+)
 def test_accepts_a_quantity_with_a_unit(values: dict[str, object]) -> None:
     render(values)
 
@@ -204,3 +206,29 @@ def test_refuses_a_privileged_listener_port(key: str) -> None:
 
 def test_accepts_a_low_service_port() -> None:
     render({"service": {"port": 80}, "api": {"port": 1024}})
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("existingClaim", "my-home"), ("size", "20Gi"), ("storageClass", "fast"), ("accessModes", ["ReadWriteOnce"])],
+)
+def test_refuses_the_single_home_volume_keys_naming_the_key(key: str, value: object) -> None:
+    """The one-volume chart's keys, replaced by persistence.config and persistence.workspace, are refused by name."""
+    error = render_error({"persistence": {key: value}})
+    assert SCHEMA_ERROR in error
+    assert "persistence" in error
+    assert f"'{key}'" in error
+
+
+@pytest.mark.parametrize("volume", ["config", "workspace"])
+def test_refuses_an_unknown_volume_key(volume: str) -> None:
+    _refused({"persistence": {volume: {"mountPath": "/data"}}})
+
+
+def test_refuses_a_third_volume() -> None:
+    _refused({"persistence": {"cache": {"enabled": True}}})
+
+
+@pytest.mark.parametrize("volume", ["config", "workspace"])
+def test_refuses_an_unknown_access_mode(volume: str) -> None:
+    _refused({"persistence": {volume: {"accessModes": ["ReadOnlyMany"]}}})

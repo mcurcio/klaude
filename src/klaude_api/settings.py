@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Final
 from klaude_api import (
     ENV_ALLOWED_HOSTS,
     ENV_CLAUDE_BIN,
+    ENV_CLAUDE_CONFIG_DIR,
     ENV_CLAUDE_HOME,
     ENV_METRICS_PORT,
     ENV_POD_IPS,
@@ -128,6 +129,8 @@ class Settings:
     ready_script: Path  # absolute
     # Absolute; the home the ready script and the CLI run with. The server itself has no HOME.
     claude_home: Path
+    # Absolute; Claude Code's state directory, given to the ready script and the CLI as CLAUDE_CONFIG_DIR.
+    claude_config_dir: Path
     workspace_dir: PurePosixPath  # relative to claude_home
     sign_in: SignInSettings | None  # None: the sign-in routes are not registered
     # The Host names both listeners answer for besides loopback: the pod's IPs and the allowed hosts.
@@ -152,6 +155,7 @@ class Settings:
             metrics_port=metrics_port,
             ready_script=_absolute_path(environ, ENV_READY_SCRIPT),
             claude_home=_absolute_path(environ, ENV_CLAUDE_HOME),
+            claude_config_dir=_absolute_path(environ, ENV_CLAUDE_CONFIG_DIR),
             workspace_dir=_workspace_dir(environ),
             sign_in=_sign_in(environ),
             allowed_hosts=_allowed_hosts(environ),

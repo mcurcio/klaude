@@ -66,6 +66,7 @@ start() {
     -v "$plant:/plant" \
     -e HOME=/plant \
     -e KLAUDE_API_CLAUDE_HOME=/plant \
+    -e KLAUDE_API_CLAUDE_CONFIG_DIR=/plant/.claude \
     -e KLAUDE_API_PORT=8080 \
     -e KLAUDE_API_METRICS_PORT=9090 \
     -e KLAUDE_API_READY_SCRIPT=/plant/ready.sh \

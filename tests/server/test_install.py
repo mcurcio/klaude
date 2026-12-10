@@ -15,6 +15,7 @@ import pytest
 from tests.server.conftest import (
     CLAUDE_BIN,
     CLAUDE_DIR,
+    HOME,
     HOST_GATEWAY,
     REPO_ROOT,
     SYSTEM_PATH,
@@ -321,19 +322,54 @@ def test_chart_default_checksums_match_the_manifest() -> None:
     } == {"amd64": claude_code["amd64"], "arm64": claude_code["arm64"]}
 
 
-@pytest.mark.network
-def test_chart_default_installs(server_image: str, tmp_path: Path) -> None:
+@pytest.fixture(scope="module")
+def chart_default_claude(server_image: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The chart's default Claude Code, installed by the image's own install step once for this module: the
+    directory to mount at CLAUDE_DIR."""
+    dest = tmp_path_factory.mktemp("real-claude")
     fetched = subprocess.run(
-        ["sh", str(REPO_ROOT / "tests" / "server" / "fetch_claude.sh"), server_image, str(tmp_path)],
+        ["sh", str(REPO_ROOT / "tests" / "server" / "fetch_claude.sh"), server_image, str(dest)],
         capture_output=True,
         text=True,
         timeout=900,
         check=False,
     )
     assert fetched.returncode == 0, fetched.stderr
-    assert fetched.stdout.splitlines()[-1] == str(tmp_path / "claude" / "bin" / "claude")
+    assert fetched.stdout.splitlines()[-1] == str(dest / "claude" / "bin" / "claude")
+    return dest / "claude"
 
-    result = run(server_image, "claude", "--version", env={}, volumes={tmp_path / "claude": f"{CLAUDE_DIR}:ro"})
+
+@pytest.mark.network
+def test_chart_default_installs(server_image: str, chart_default_claude: Path) -> None:
+    result = run(server_image, "claude", "--version", env={}, volumes={chart_default_claude: f"{CLAUDE_DIR}:ro"})
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.startswith(chart_claude_code()["version"])
+
+
+@pytest.mark.network
+def test_the_real_claude_keeps_its_state_in_the_config_volume(server_image: str, chart_default_claude: Path) -> None:
+    """With the image's CLAUDE_CONFIG_DIR, Claude Code writes .claude.json into the config volume, not the home: the
+    home is read-only here, as the chart's layout makes everything outside its volumes ephemeral."""
+    entry = json.dumps({"type": "http", "url": "https://mcp.example.com/mcp"})
+    script = (
+        f"claude mcp add-json --scope user probe '{entry}' >/dev/null"
+        ' && test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude"'
+        ' && test ! -e "$HOME/.claude.json"'
+        ' && cat "$CLAUDE_CONFIG_DIR/.claude.json"'
+    )
+    # The container's own /tmp, as the chart's emptyDir; the config volume at the image's CLAUDE_CONFIG_DIR.
+    config_volume = ("--read-only", "--tmpfs", "/tmp", "--tmpfs", f"{HOME}/.claude:uid=10001,gid=10001")  # noqa: S108
+
+    result = run(
+        server_image,
+        "sh",
+        "-c",
+        script,
+        env={},
+        volumes={chart_default_claude: f"{CLAUDE_DIR}:ro"},
+        extra=config_volume,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["mcpServers"]["probe"] == json.loads(entry)

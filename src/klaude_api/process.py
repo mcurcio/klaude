@@ -18,6 +18,8 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 
+from klaude_api import CLAUDE_CONFIG_DIR
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -85,22 +87,24 @@ class PipeLoginProcess:
         threading.Thread(target=self._drain, name="claude-output", daemon=True).start()
 
     @classmethod
-    def spawn(cls, claude_bin: Path, *, claude_home: Path) -> PipeLoginProcess:
+    def spawn(cls, claude_bin: Path, *, claude_home: Path, claude_config_dir: Path) -> PipeLoginProcess:
         """argv [str(claude_bin), 'auth', 'login']; stdin PIPE, stdout PIPE,
         stderr STDOUT; start_new_session=True, close_fds=True, cwd '/'.
 
-        The env is built from nothing: HOME=claude_home, PATH='/usr/bin:/bin',
+        The env is built from nothing: HOME=claude_home,
+        CLAUDE_CONFIG_DIR=claude_config_dir (where the CLI writes the login), PATH='/usr/bin:/bin',
         LANG='C.UTF-8', TERM='dumb', DISABLE_AUTOUPDATER='1'.
         A daemon reader thread drains stdout and notifies a Condition.
         Raises SpawnError (OSError wrapped) when the binary cannot start.
         """
         env = {
             "HOME": str(claude_home),
+            CLAUDE_CONFIG_DIR: str(claude_config_dir),
             "PATH": _CHILD_PATH,
             "LANG": "C.UTF-8",
             "TERM": "dumb",
             # The API image does not set it (the server image does): without
-            # it the CLI would update itself into the home volume.
+            # it the CLI would update itself into the home.
             "DISABLE_AUTOUPDATER": "1",
         }
         try:

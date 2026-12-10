@@ -52,7 +52,11 @@ COPY --chmod=0755 images/server/entrypoint.sh /usr/local/bin/klaude-entrypoint
 COPY --chmod=0755 images/server/ready.sh /usr/local/bin/klaude-ready
 
 # The installed binary is pinned by the chart; a self-update would write a different one into HOME.
+# CLAUDE_CONFIG_DIR: Claude Code keeps all its state there, .claude.json included (without it that file sits in
+# HOME itself). It is the conventional ~/.claude, so the chart mounts one volume there for all of Claude Code's
+# state, apart from the workspace volume, and any path Claude Code builds from HOME/.claude still lands on it.
 ENV HOME=/home/claude \
+    CLAUDE_CONFIG_DIR=/home/claude/.claude \
     DISABLE_AUTOUPDATER=1 \
     KLAUDE_CLAUDE_BIN="${CLAUDE_DIR}/bin/claude" \
     PATH="${CLAUDE_DIR}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

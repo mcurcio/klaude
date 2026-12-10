@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
 READY_SH = """\
-if [ -f "$HOME/.claude/.credentials.json" ]; then exit 0; fi
+if [ -f "$CLAUDE_CONFIG_DIR/.credentials.json" ]; then exit 0; fi
 echo login
 exit 1
 """
@@ -85,10 +85,13 @@ def _serve(tmp_path: Path, *, sign_in: bool) -> Iterator[Server]:
     script.write_text(READY_SH)
     wrapper = write_wrapper(tmp_path)
     lines: list[str] = []
-    probe = ReadyScriptProbe(script, claude_home=home, workspace_dir=PurePosixPath("workspace"))
+    config = home / ".claude"
+    probe = ReadyScriptProbe(
+        script, claude_home=home, claude_config_dir=config, workspace_dir=PurePosixPath("workspace")
+    )
 
     def spawn() -> LoginProcess:
-        return PipeLoginProcess.spawn(wrapper, claude_home=home)
+        return PipeLoginProcess.spawn(wrapper, claude_home=home, claude_config_dir=config)
 
     service = LoginService(spawn=spawn, probe=probe, log=lines.append) if sign_in else None
     router = Router(v1_routes(probe, service))

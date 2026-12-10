@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from klaude_api import ENV_WORKSPACE_DIR
+from klaude_api import CLAUDE_CONFIG_DIR, ENV_WORKSPACE_DIR
 from klaude_api.setup_status import (
     ReadyScriptProbe,
     SetupCheckError,
@@ -22,7 +22,9 @@ def probe_for(tmp_path: Path, body: str, *, timeout_s: float = 10.0) -> ReadyScr
     script.write_text(body)
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    return ReadyScriptProbe(script, claude_home=home, workspace_dir=WORKSPACE, timeout_s=timeout_s)
+    return ReadyScriptProbe(
+        script, claude_home=home, claude_config_dir=home / ".claude", workspace_dir=WORKSPACE, timeout_s=timeout_s
+    )
 
 
 def test_exit_0_is_ready(tmp_path: Path) -> None:
@@ -61,13 +63,17 @@ def test_a_timeout_is_an_error(tmp_path: Path) -> None:
 
 def test_a_script_that_cannot_start_is_an_error(tmp_path: Path) -> None:
     probe = ReadyScriptProbe(
-        tmp_path / "missing" / "ready.sh", claude_home=tmp_path, workspace_dir=WORKSPACE, timeout_s=5.0
+        tmp_path / "missing" / "ready.sh",
+        claude_home=tmp_path,
+        claude_config_dir=tmp_path,
+        workspace_dir=WORKSPACE,
+        timeout_s=5.0,
     )
     with pytest.raises(SetupCheckError):
         probe.check()
 
 
-def test_the_script_gets_exactly_home_path_and_the_workspace_in_root(
+def test_the_script_gets_exactly_home_config_dir_path_and_the_workspace_in_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("KLAUDE_API_TEST_SENTINEL", "leak")
@@ -81,6 +87,7 @@ def test_the_script_gets_exactly_home_path_and_the_workspace_in_root(
     given = {key: value for key, value in env.items() if key not in shell_own}
     assert given == {
         "HOME": str(tmp_path / "home"),
+        CLAUDE_CONFIG_DIR: str(tmp_path / "home" / ".claude"),
         "PATH": "/usr/bin:/bin",
         ENV_WORKSPACE_DIR: str(WORKSPACE),
     }

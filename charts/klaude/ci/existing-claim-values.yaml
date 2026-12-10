@@ -1,3 +1,6 @@
-# The home on a PVC the installer manages: the chart creates none.
+# Both volumes on PVCs the installer manages: the chart creates none.
 persistence:
-  existingClaim: klaude-home-example
+  config:
+    existingClaim: klaude-config-example
+  workspace:
+    existingClaim: klaude-workspace-example

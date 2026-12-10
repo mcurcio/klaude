@@ -44,10 +44,14 @@ CASES: dict[str, tuple[FileState, FileState, int, str]] = {
 
 
 def make_home(root: Path, credentials: FileState, config: FileState) -> Path:
-    """A home the image's user can read through a read-only mount."""
+    """A home the image's user can read through a read-only mount, its config directory at .claude (the image's
+    CLAUDE_CONFIG_DIR): the sign-in and .claude.json both there."""
     home = root / "home"
     (home / ".claude").mkdir(parents=True)
-    for path, content in ((home / ".claude" / ".credentials.json", credentials), (home / ".claude.json", config)):
+    for path, content in (
+        (home / ".claude" / ".credentials.json", credentials),
+        (home / ".claude" / ".claude.json", config),
+    ):
         if content is None:
             continue
         path.write_text(content if isinstance(content, str) else json.dumps(content))
@@ -89,6 +93,8 @@ INVALID_ENV: dict[str, dict[str, str]] = {
     "empty segment": {"KLAUDE_WORKSPACE_DIR": "a//b"},
     "newline": {"KLAUDE_WORKSPACE_DIR": "a\nb"},
     "home relative": {"KLAUDE_WORKSPACE_DIR": WORKSPACE, "HOME": "home"},
+    "config dir relative": {"KLAUDE_WORKSPACE_DIR": WORKSPACE, "CLAUDE_CONFIG_DIR": "home/.claude"},
+    "config dir empty": {"KLAUDE_WORKSPACE_DIR": WORKSPACE, "CLAUDE_CONFIG_DIR": ""},
 }
 
 
@@ -99,5 +105,26 @@ def test_ready_refuses_an_invalid_environment(server_image: str, tmp_path: Path,
     result = run(server_image, "klaude-ready", env=env, volumes={home: f"{HOME}:ro"})
 
     assert (result.returncode, result.stdout) == (2, "")
-    variable = "HOME" if "HOME" in env else "KLAUDE_WORKSPACE_DIR"
+    variable = next((name for name in ("HOME", "CLAUDE_CONFIG_DIR") if name in env), "KLAUDE_WORKSPACE_DIR")
     assert variable in result.stderr
+
+
+def test_ready_reads_the_config_directory_not_the_home(server_image: str, tmp_path: Path) -> None:
+    """A .claude.json directly in the home (where Claude Code keeps it without CLAUDE_CONFIG_DIR) is not the one."""
+    home = make_home(tmp_path, SIGNED_IN, None)
+    (home / ".claude.json").write_text(json.dumps(ALL_DONE))
+    (home / ".claude.json").chmod(0o644)
+
+    result = run(server_image, "klaude-ready", env={"KLAUDE_WORKSPACE_DIR": WORKSPACE}, volumes={home: f"{HOME}:ro"})
+
+    assert (result.returncode, result.stdout) == (1, "remote-control\n"), result.stderr
+
+
+def test_ready_follows_claude_config_dir(server_image: str, tmp_path: Path) -> None:
+    home = make_home(tmp_path, None, None)
+    elsewhere = make_home(tmp_path / "elsewhere", SIGNED_IN, ALL_DONE) / ".claude"
+    env = {"KLAUDE_WORKSPACE_DIR": WORKSPACE, "CLAUDE_CONFIG_DIR": "/state"}
+
+    result = run(server_image, "klaude-ready", env=env, volumes={home: f"{HOME}:ro", elsewhere: "/state:ro"})
+
+    assert (result.returncode, result.stdout) == (0, ""), result.stderr

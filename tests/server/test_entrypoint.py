@@ -5,12 +5,12 @@ import shlex
 import subprocess
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 
 import pytest
 
-from tests.server.conftest import CLAUDE_DIR, HOME, run, write_executable
+from tests.server.conftest import CLAUDE_DIR, CONFIG_DIR, HOME, run, write_executable
 
 pytestmark = pytest.mark.docker
 
@@ -39,9 +39,11 @@ def wait_until[T](probe: Callable[[], T | None], timeout: float) -> T | None:
 class Server:
     """A detached server container running the entrypoint, after an optional shell setup of its home."""
 
-    def __init__(self, image: str, claude_dir: Path, env: Mapping[str, str], setup: str) -> None:
+    def __init__(
+        self, image: str, claude_dir: Path, env: Mapping[str, str], setup: str, extra: Sequence[str] = ()
+    ) -> None:
         self.name = f"klaude-server-test-{uuid.uuid4().hex[:12]}"
-        command = ["docker", "run", "-d", "--name", self.name, "-v", f"{claude_dir}:{CLAUDE_DIR}:ro"]
+        command = ["docker", "run", "-d", "--name", self.name, "-v", f"{claude_dir}:{CLAUDE_DIR}:ro", *extra]
         for name, value in env.items():
             command += ["-e", f"{name}={value}"]
         command += [image, "sh", "-c", f"set -e\n{setup}\nexec klaude-entrypoint"]
@@ -107,8 +109,8 @@ type StartServer = Callable[..., Server]
 def start_server(server_image: str, stub_claude_dir: Path) -> Iterator[StartServer]:
     servers: list[Server] = []
 
-    def start(env: Mapping[str, str] = BASE_ENV, setup: str = "") -> Server:
-        server = Server(server_image, stub_claude_dir, env, setup)
+    def start(env: Mapping[str, str] = BASE_ENV, setup: str = "", extra: Sequence[str] = ()) -> Server:
+        server = Server(server_image, stub_claude_dir, env, setup, extra)
         servers.append(server)
         return server
 
@@ -124,10 +126,9 @@ def write_file(path: str, content: object) -> str:
 
 
 def set_up_home(config: Mapping[str, object]) -> str:
-    """Shell that leaves the home signed in with the given ~/.claude.json."""
-    return (
-        f"{write_file(f'{HOME}/.claude/.credentials.json', CREDENTIALS)}\n{write_file(f'{HOME}/.claude.json', config)}"
-    )
+    """Shell that leaves the config directory signed in with the given .claude.json."""
+    credentials = write_file(f"{CONFIG_DIR}/.credentials.json", CREDENTIALS)
+    return f"{credentials}\n{write_file(f'{CONFIG_DIR}/.claude.json', config)}"
 
 
 def started(server: Server) -> Call:
@@ -144,13 +145,13 @@ def test_entrypoint_waits_for_setup_on_file_events(start_server: StartServer) ->
     assert server.remote_control_call() is None
     assert server.running(), server.logs()
 
-    signed_in = server.sh(write_file(f"{HOME}/.claude/.credentials.json", CREDENTIALS))
+    signed_in = server.sh(write_file(f"{CONFIG_DIR}/.credentials.json", CREDENTIALS))
     assert signed_in.returncode == 0, signed_in.stderr
     time.sleep(1)
     assert server.remote_control_call() is None
     enabled = server.sh(
-        f"jq '.remoteDialogSeen = true' {HOME}/.claude.json >{HOME}/.claude.json.tmp"
-        f" && mv {HOME}/.claude.json.tmp {HOME}/.claude.json"
+        f"jq '.remoteDialogSeen = true' {CONFIG_DIR}/.claude.json >{CONFIG_DIR}/.claude.json.tmp"
+        f" && mv {CONFIG_DIR}/.claude.json.tmp {CONFIG_DIR}/.claude.json"
     )
     assert enabled.returncode == 0, enabled.stderr
 
@@ -166,7 +167,7 @@ def test_entrypoint_declares_trust_and_keeps_other_settings(start_server: StartS
 
     started(server)
 
-    assert server.read_json(f"{HOME}/.claude.json") == {
+    assert server.read_json(f"{CONFIG_DIR}/.claude.json") == {
         "remoteDialogSeen": True,
         "keep": {"me": [1, 2]},
         "projects": {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}},
@@ -176,20 +177,37 @@ def test_entrypoint_declares_trust_and_keeps_other_settings(start_server: StartS
 
 def test_entrypoint_leaves_an_already_trusted_config_untouched(start_server: StartServer) -> None:
     config = {"remoteDialogSeen": True, "projects": {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}}}
-    identity = f"stat -c '%i %Y' {HOME}/.claude.json"
+    identity = f"stat -c '%i %Y' {CONFIG_DIR}/.claude.json"
     server = start_server(setup=f"{set_up_home(config)}\n{identity} >{HOME}/before")
 
     started(server)
 
-    assert server.sh(f"cat {HOME}/.claude.json").stdout == json.dumps(config)
+    assert server.sh(f"cat {CONFIG_DIR}/.claude.json").stdout == json.dumps(config)
     assert server.sh(identity).stdout == server.sh(f"cat {HOME}/before").stdout
 
 
-# A klaude-ready stand-in on the stub directory (first on the image's PATH): `login` until $HOME/fail exists,
-# then the status that file holds.
+def test_entrypoint_runs_on_the_charts_two_volumes(start_server: StartServer) -> None:
+    """The config directory and the workspace as separate mounts, as the chart lays them out: setup is read from and
+    trust written to the config volume, and the server runs in the workspace volume."""
+    mounts = ("--tmpfs", f"{CONFIG_DIR}:uid=10001,gid=10001", "--tmpfs", f"{HOME}/{WORKSPACE}:uid=10001,gid=10001")
+    server = start_server(setup=set_up_home({"remoteDialogSeen": True}), extra=mounts)
+
+    assert started(server) == (f"{HOME}/{WORKSPACE}", REMOTE_CONTROL)
+
+    assert server.read_json(f"{CONFIG_DIR}/.claude.json") == {
+        "remoteDialogSeen": True,
+        "projects": {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}},
+    }
+    assert server.sh(f"test -e {HOME}/.claude.json").returncode != 0
+    mounted = server.sh(f"grep -c -e ' {CONFIG_DIR} ' -e ' {HOME}/{WORKSPACE} ' /proc/mounts")
+    assert mounted.stdout.strip() == "2", mounted.stdout
+
+
+# A klaude-ready stand-in on the stub directory (first on the image's PATH): `login` until $CLAUDE_CONFIG_DIR/fail
+# exists (the directory the entrypoint watches), then the status that file holds.
 STUB_READY = """#!/bin/sh
-if [ -e "$HOME/fail" ]; then
-    exit "$(cat "$HOME/fail")"
+if [ -e "$CLAUDE_CONFIG_DIR/fail" ]; then
+    exit "$(cat "$CLAUDE_CONFIG_DIR/fail")"
 fi
 echo login
 exit 1
@@ -210,7 +228,7 @@ def test_entrypoint_exits_with_a_ready_failure_while_waiting(start_server: Start
     server = start_server()
     assert wait_until(lambda: True if WAITING_FOR_LOGIN in server.logs() else None, timeout=20), server.logs()
 
-    assert server.sh(f"echo 4 >{HOME}/fail.tmp && mv {HOME}/fail.tmp {HOME}/fail").returncode == 0
+    assert server.sh(f"echo 4 >{CONFIG_DIR}/fail.tmp && mv {CONFIG_DIR}/fail.tmp {CONFIG_DIR}/fail").returncode == 0
 
     waited = subprocess.run(["docker", "wait", server.name], capture_output=True, text=True, timeout=20, check=True)
     assert waited.stdout.strip() == "4", server.logs()
