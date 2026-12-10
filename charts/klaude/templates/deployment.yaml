@@ -37,6 +37,12 @@ spec:
     metadata:
       labels:
         {{- include "klaude.selectorLabels" . | nindent 8 }}
+        {{- range $key, $value := .Values.podLabels }}
+        {{- if hasKey (include "klaude.selectorLabels" $ | fromYaml) $key }}
+        {{- fail (printf "podLabels must not set %s: the chart's selector uses it" $key) }}
+        {{- end }}
+        {{ $key }}: {{ $value | quote }}
+        {{- end }}
       {{- with .Values.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
@@ -68,6 +74,13 @@ spec:
       {{- with .Values.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
       {{- end }}
       initContainers:
         # Downloads the pinned Claude Code and checks its checksum (no klaude image carries the binary).

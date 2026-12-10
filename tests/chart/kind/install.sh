@@ -10,10 +10,15 @@
 #   - the API's status says the next step is login and carries no sign-in attempt; the sign-in route is off (404);
 #   - the metrics say klaude_setup_ready{next_step="login"} 0 and klaude_setup_check_success 1;
 #   - the server logs that it is waiting for setup;
-#   - after `helm uninstall` the home PVC is still there.
+# then, upgraded with api.signIn.enabled=true, through a port-forward (no credentials, no code submitted):
+#   - POST /api/v1/login starts an attempt that reaches awaiting_code with a link on an Anthropic sign-in host
+#     whose path holds /oauth/authorize (only its host and path are printed);
+# and last:
+#   - after `helm uninstall` the home PVC is still there;
+#   - `helm install` of the same release name, with no persistence.existingClaim, adopts that same claim.
 # The pod downloads the real Claude Code at start; it is used on this runner only, never republished.
 # On failure it prints the pod's description and its three containers' logs.
-# Needs bash 4.1 or later, kubectl, helm, jq and curl.
+# Needs bash 4.1 or later, kubectl, helm, jq, curl and docker (holding the API image).
 
 # Run by `sh install.sh` too: re-run under bash.
 if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
@@ -83,13 +88,17 @@ port_forward() {
 read -r server_repository server_tag < <(split_image "$1")
 read -r api_repository api_tag < <(split_image "$2")
 
-helm install "$release" "$chart" \
-  --namespace "$namespace" --create-namespace \
-  --values "$root/tests/chart/kind/values.yaml" \
-  --set-string "server.image.repository=$server_repository,server.image.tag=$server_tag" \
-  --set-string "api.image.repository=$api_repository,api.image.tag=$api_tag" \
-  --set server.image.pullPolicy=Never,api.image.pullPolicy=Never \
-  --wait --timeout 10m
+install_chart() {
+  helm install "$release" "$chart" \
+    --namespace "$namespace" --create-namespace \
+    --values "$root/tests/chart/kind/values.yaml" \
+    --set-string "server.image.repository=$server_repository,server.image.tag=$server_tag" \
+    --set-string "api.image.repository=$api_repository,api.image.tag=$api_tag" \
+    --set server.image.pullPolicy=Never,api.image.pullPolicy=Never \
+    --wait --timeout 10m
+}
+
+install_chart
 
 values=$(helm get values "$release" --namespace "$namespace" --all --output json)
 version=$(jq -r '.claudeCode.version' <<<"$values")
@@ -149,6 +158,42 @@ logs=$(kubectl -n "$namespace" logs "deploy/$release" -c server)
 grep -q 'waiting for setup.*login' <<<"$logs" || fail "the server log has no waiting line: $logs"
 echo "ok: the server waits for setup"
 
+# The sign-in routes on: the chart's wiring (the API's writable home, the shared binary, the switch) in a cluster.
+helm upgrade "$release" "$chart" --namespace "$namespace" --reuse-values --set api.signIn.enabled=true \
+  --wait --timeout 10m
+kubectl -n "$namespace" rollout status "deploy/$release" --timeout=120s
+port_forward "svc/$release" "$api_port"
+port=$forwarded_port
+view=$(curl -fsS -H 'Content-Type: application/json' -H "Origin: http://127.0.0.1:$port" --data '{}' \
+  "http://127.0.0.1:$port/api/v1/login") || fail "POST /api/v1/login failed with the sign-in routes on"
+attempt=$(jq -r '.attempt' <<<"$view")
+state=$(jq -r '.state' <<<"$view")
+for _ in $(seq 6); do
+  [[ "$state" == starting ]] || break
+  view=$(curl -fsS -m 15 "http://127.0.0.1:$port/api/v1/login/$attempt?after=$state")
+  state=$(jq -r '.state' <<<"$view")
+done
+[[ "$state" == awaiting_code ]] \
+  || fail "the sign-in attempt is $state ($(jq -r '.reason // "-"' <<<"$view")), want awaiting_code"
+link_host=$(jq -r '.url | capture("^https://(?<h>[^/?#]+)").h' <<<"$view")
+link_path=$(jq -r '.url | capture("^https://[^/?#]+(?<p>[^?#]*)").p' <<<"$view")
+# The API's own list of sign-in hosts, read from its image (one home for the list).
+hosts=$(docker run --rm --entrypoint python "$2" -I -c \
+  'from klaude_api.terminal import LOGIN_HOSTS; print(" ".join(sorted(LOGIN_HOSTS)))')
+[[ " $hosts " == *" $link_host "* ]] || fail "the link's host $link_host is not in LOGIN_HOSTS ($hosts)"
+[[ "$link_path" == */oauth/authorize* ]] || fail "the link's path is $link_path"
+echo "ok: sign-in on: awaiting_code, link https://$link_host$link_path"
+
+claim_uid=$(kubectl -n "$namespace" get pvc "$claim" -o jsonpath='{.metadata.uid}')
 helm uninstall "$release" --namespace "$namespace" --wait
 kubectl -n "$namespace" get pvc "$claim" >/dev/null || fail "the home PVC $claim was deleted on uninstall"
 echo "ok: the home PVC outlives the release"
+
+# The kept claim still carries this release's ownership metadata, so a same-name install adopts it.
+install_chart
+[[ $(kubectl -n "$namespace" get pvc "$claim" -o jsonpath='{.metadata.uid}') == "$claim_uid" ]] \
+  || fail "the reinstalled release did not keep the home PVC $claim"
+mounted=$(kubectl -n "$namespace" get deploy "$release" \
+  -o jsonpath='{.spec.template.spec.volumes[?(@.persistentVolumeClaim)].persistentVolumeClaim.claimName}')
+[[ "$mounted" == "$claim" ]] || fail "the reinstalled pod mounts $mounted, not $claim"
+echo "ok: a same-name reinstall adopts the kept home PVC"

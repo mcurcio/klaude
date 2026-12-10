@@ -124,14 +124,9 @@
           }
         },
         "tmpSize": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "number"
-            }
-          ]
+          "type": "string",
+          "description": "a Kubernetes quantity with a unit, e.g. 8Gi (a bare number would mean bytes)",
+          "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)$"
         },
         "resources": {
           "type": "object",
@@ -251,7 +246,8 @@
         },
         "port": {
           "type": "integer",
-          "minimum": 1,
+          "description": "a container port the API binds as a non-root user without capabilities: 1024 or above",
+          "minimum": 1024,
           "maximum": 65535
         },
         "signIn": {
@@ -343,7 +339,8 @@
       "properties": {
         "port": {
           "type": "integer",
-          "minimum": 1,
+          "description": "a container port the API binds as a non-root user without capabilities: 1024 or above",
+          "minimum": 1024,
           "maximum": 65535
         },
         "podMonitor": {
@@ -393,14 +390,9 @@
           "type": "string"
         },
         "size": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "number"
-            }
-          ]
+          "type": "string",
+          "description": "a Kubernetes quantity with a unit, e.g. 8Gi (a bare number would mean bytes)",
+          "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)$"
         },
         "storageClass": {
           "type": "string"
@@ -451,6 +443,18 @@
       "additionalProperties": {
         "type": "string"
       }
+    },
+    "podLabels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "affinity": {
+      "type": "object"
+    },
+    "priorityClassName": {
+      "type": "string"
     },
     "nodeSelector": {
       "type": "object",

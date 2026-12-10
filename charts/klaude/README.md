@@ -22,15 +22,26 @@ order:
 2. **api** (native sidecar, API image): health, setup status and metrics. The pod is Ready when the API
    serves, signed in or not: whether the server is signed in is the API's status (`/api/v1/status`) and the
    `klaude_setup_ready` metric, never readiness. The Service publishes the pod's address even while the pod is
-   not Ready (`publishNotReadyAddresses`), so the API stays reachable while the server container restarts. It mounts the home read-only unless the sign-in routes are on.
+   not Ready (`publishNotReadyAddresses`), so the API stays reachable while the server container restarts. It
+   mounts the home read-only unless the sign-in routes are on.
 3. **server** (server image): prepares the home, waits until the one-time setup is done, then runs
    `claude remote-control` in the workspace. It has no probes: it exits on a connection it cannot restore and
    the kubelet restarts it. It mounts the Claude Code binary read-only.
 
 All three run as UID/GID 10001 without privilege escalation and with every capability dropped; install and api
 have read-only root filesystems. The pod gets no service-account token. The home is a PVC, kept when the
-release is uninstalled; a new release of the same name reuses it only through
-`persistence.existingClaim=<release>-home`.
+release is uninstalled. Installing a release of the same name in the same namespace again adopts it (Helm 3.2 or
+later). Another release name, or a changed `nameOverride` or `fullnameOverride`, names a new, empty claim: set
+`persistence.existingClaim` to the old one (`<old full name>-home`) to keep the home.
+
+`persistence.storageClass` and `persistence.accessModes` are fixed once the chart has created the PVC (Kubernetes
+cannot change them), and `persistence.size` can only grow, on a StorageClass that allows expansion; a
+`helm upgrade` that changes them otherwise fails. To move the home, copy it to a new claim and set
+`persistence.existingClaim` to it.
+
+The released chart's image defaults name the images its release built, by digest
+(`server.image.digest`, `api.image.digest`). Setting another `repository` or `tag` keeps that digest, which then
+wins: set the matching `digest` too, or `""` to pull by tag.
 
 ## Signing in
 
@@ -60,7 +71,7 @@ that proxy. A NetworkPolicy is only enforced when the cluster's network plugin s
 | `claudeCode.downloadBaseUrl` | string | `https://downloads.claude.ai/claude-code-releases` | The release site, no trailing slash. |
 | `server.image.repository` | string | `ghcr.io/mcurcio/klaude-server` | The server image (also runs the install step). |
 | `server.image.tag` | string | `""` (the chart's appVersion) | The image tag. |
-| `server.image.digest` | string | `""` | `sha256:<64 hex>`; when set the image is pulled by digest. |
+| `server.image.digest` | string | the release's image | `sha256:<64 hex>`; when set the image is pulled by digest. `""` pulls by tag. |
 | `server.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
 | `server.sessionNamePrefix` | string | `""` (the release's full name) | The name Remote Control sessions carry (`<prefix>-...`). |
 | `server.hostnamePrefix` | string | `""` (the pod name) | When set, the pod's hostname is `<prefix>-<version, dots as dashes>`, e.g. `claude-2-1-332`. A DNS label. |
@@ -72,32 +83,35 @@ that proxy. A NetworkPolicy is only enforced when the cluster's network plugin s
 | `git.authorEmail` | string | `""` | Commit email (`GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_EMAIL`); unset when empty. |
 | `git.tokenSecret.name` | string | `""` | A Secret holding a GitHub token, given to the server as `GH_TOKEN` and `GITHUB_TOKEN`, with a git credential helper for `https://github.com`. Unset when empty. |
 | `git.tokenSecret.key` | string | `token` | The key in that Secret. |
-| `mcpServers` | map | `{}` | HTTP MCP servers registered at user scope on every start: `<name>: {url, headers}`. Names use `A-Z a-z 0-9 _ -`. Header values may hold `${VAR}` references, expanded by Claude Code from the server's environment when it connects. |
+| `mcpServers` | map | `{}` | HTTP MCP servers registered at user scope on every start: `<name>: {url, headers}`. Names use `A-Z a-z 0-9 _ -`. Header values may hold `${VAR}` references, expanded by Claude Code from the server's environment when it connects. An entry Claude Code refuses stops the server container, its log naming the entry. |
 | `api.image.repository` | string | `ghcr.io/mcurcio/klaude-api` | The control API image. |
 | `api.image.tag` | string | `""` (the chart's appVersion) | The image tag. |
-| `api.image.digest` | string | `""` | `sha256:<64 hex>`; when set the image is pulled by digest. |
+| `api.image.digest` | string | the release's image | `sha256:<64 hex>`; when set the image is pulled by digest. `""` pulls by tag. |
 | `api.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
 | `api.port` | integer | `8080` | Health, status and (when enabled) the sign-in routes; the Service sends `service.port` here. |
 | `api.signIn.enabled` | boolean | `false` | The routes that start a sign-in. See the warning above. |
 | `api.resources` | ResourceRequirements | requests 50m CPU, 128Mi memory; limit 1Gi memory | The API container's resources (a sign-in runs Claude Code inside it). |
 | `install.resources` | ResourceRequirements | requests 50m CPU, 64Mi memory; limit 256Mi memory | The install step's resources. |
 | `metrics.port` | integer | `9090` | The API's Prometheus metrics, on their own port: `klaude_setup_ready{next_step}` and `klaude_setup_check_success`. |
-| `metrics.podMonitor.enabled` | boolean | `false` | Renders a Prometheus Operator PodMonitor (needs its CRD). |
+| `metrics.podMonitor.enabled` | boolean | `false` | Renders a Prometheus Operator PodMonitor (needs its CRD). With `networkPolicy.enabled`, also admit your Prometheus in `networkPolicy.metricsFrom`, or the scrape is dropped. |
 | `metrics.podMonitor.interval` | string | `""` | The scrape interval; empty uses Prometheus' own. |
 | `metrics.podMonitor.labels` | map | `{}` | Extra labels on the PodMonitor, e.g. for your Prometheus' selector. |
 | `service.type` | string | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`. |
 | `service.port` | integer | `80` | The Service port (to the API). |
 | `persistence.existingClaim` | string | `""` | Mount this existing PVC as the home; the chart then creates none. |
-| `persistence.size` | quantity | `20Gi` | Otherwise the size of the PVC the chart creates (kept on uninstall). |
-| `persistence.storageClass` | string | `""` | Empty uses the cluster's default StorageClass. |
-| `persistence.accessModes` | list | `[ReadWriteOnce]` | The created PVC's access modes. |
+| `persistence.size` | quantity | `20Gi` | Otherwise the size of the PVC the chart creates (kept on uninstall). Can only grow after install. |
+| `persistence.storageClass` | string | `""` | Empty uses the cluster's default StorageClass. Fixed at install. |
+| `persistence.accessModes` | list | `[ReadWriteOnce]` | The created PVC's access modes. Fixed at install. |
 | `networkPolicy.enabled` | boolean | `true` | A NetworkPolicy for the pod's ingress (egress is not restricted). |
 | `networkPolicy.apiFrom` | list of NetworkPolicyPeer | `[]` | Peers admitted to the API port, e.g. your authenticating proxy. |
 | `networkPolicy.metricsFrom` | list of NetworkPolicyPeer | `[]` | Peers admitted to the metrics port, e.g. your Prometheus. With both lists empty, nothing reaches the pod. |
 | `deploymentAnnotations` | map | `{}` | Annotations on the Deployment, e.g. a reloader's, so a rotated Secret rolls the pod. |
 | `podAnnotations` | map | `{}` | Annotations on the pod. |
+| `podLabels` | map | `{}` | Extra labels on the pod. The selector labels (`app.kubernetes.io/name`, `app.kubernetes.io/instance`) are refused. |
 | `nodeSelector` | map | `{}` | The pod's node selector. |
 | `tolerations` | list | `[]` | The pod's tolerations. |
+| `affinity` | Affinity | `{}` | The pod's affinity, e.g. to keep it in the zone of a zonal volume. |
+| `priorityClassName` | string | `""` | The pod's PriorityClass. |
 | `imagePullSecrets` | list | `[]` | `[{name: ...}]` Secrets for pulling the images. |
 
 The chart renders no Ingress, HTTPRoute or Gateway and no alert rules: how the API is reached, and which

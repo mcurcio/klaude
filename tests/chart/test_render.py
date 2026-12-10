@@ -399,6 +399,17 @@ def test_pod_monitor_without_interval() -> None:
     assert monitor["spec"]["podMetricsEndpoints"] == [{"port": "metrics", "path": "/metrics"}]
 
 
+AFFINITY = {
+    "nodeAffinity": {
+        "requiredDuringSchedulingIgnoredDuringExecution": {
+            "nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "topology.kubernetes.io/zone", "operator": "In", "values": ["a"]}]}
+            ]
+        }
+    }
+}
+
+
 def test_annotations_and_scheduling() -> None:
     values = {
         "deploymentAnnotations": {"a": "1"},
@@ -406,6 +417,9 @@ def test_annotations_and_scheduling() -> None:
         "nodeSelector": {"kubernetes.io/arch": "arm64"},
         "tolerations": [{"key": "k", "operator": "Exists"}],
         "imagePullSecrets": [{"name": "creds"}],
+        "podLabels": {"team": "dev"},
+        "affinity": AFFINITY,
+        "priorityClassName": "high",
     }
     (deployment,) = by_kind(render(values), "Deployment")
     assert deployment["metadata"]["annotations"] == {"a": "1"}
@@ -414,3 +428,19 @@ def test_annotations_and_scheduling() -> None:
     assert pod["nodeSelector"] == {"kubernetes.io/arch": "arm64"}
     assert pod["tolerations"] == [{"key": "k", "operator": "Exists"}]
     assert pod["imagePullSecrets"] == [{"name": "creds"}]
+    assert pod["affinity"] == AFFINITY
+    assert pod["priorityClassName"] == "high"
+    labels = deployment["spec"]["template"]["metadata"]["labels"]
+    assert labels["team"] == "dev"
+    assert deployment["spec"]["selector"]["matchLabels"].items() <= labels.items()
+
+
+@pytest.mark.parametrize("key", ["app.kubernetes.io/name", "app.kubernetes.io/instance"])
+def test_pod_labels_cannot_change_the_selector(key: str) -> None:
+    assert f"podLabels must not set {key}" in render_error({"podLabels": {key: "other"}})
+
+
+def test_no_scheduling_extras_by_default() -> None:
+    pod = _pod(render())
+    assert "affinity" not in pod
+    assert "priorityClassName" not in pod

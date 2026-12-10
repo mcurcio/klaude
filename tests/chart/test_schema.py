@@ -83,3 +83,33 @@ def test_refuses_mcp_server_name_with_dot() -> None:
 
 def test_refuses_mcp_server_without_url() -> None:
     _refused({"mcpServers": {"tools": {"headers": {"X-Key": "v"}}}})
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"persistence": {"size": 20}},
+        {"persistence": {"size": "20"}},
+        {"server": {"tmpSize": 1.5}},
+        {"server": {"tmpSize": "8gb"}},
+    ],
+    ids=["size-number", "size-bare-string", "tmpSize-number", "tmpSize-bad-unit"],
+)
+def test_refuses_a_quantity_without_a_unit(values: dict[str, object]) -> None:
+    # A bare number is bytes to Kubernetes: a 20-byte home, a 1.5-byte /tmp.
+    _refused(values)
+
+
+@pytest.mark.parametrize("values", [{"persistence": {"size": "1.5Gi"}}, {"server": {"tmpSize": "512Mi"}}])
+def test_accepts_a_quantity_with_a_unit(values: dict[str, object]) -> None:
+    render(values)
+
+
+@pytest.mark.parametrize("key", ["api", "metrics"])
+def test_refuses_a_privileged_listener_port(key: str) -> None:
+    # The API binds as UID 10001 with every capability dropped.
+    _refused({key: {"port": 80}})
+
+
+def test_accepts_a_low_service_port() -> None:
+    render({"service": {"port": 80}, "api": {"port": 1024}})

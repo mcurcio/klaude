@@ -23,7 +23,8 @@ server:
     repository: ghcr.io/mcurcio/klaude-server
     # Defaults to the chart's appVersion.
     tag: ""
-    # When set (sha256:...), the image is pulled by digest.
+    # When set (sha256:...), the image is pulled by digest. A released chart sets it to the image its release
+    # built: when you change repository or tag, set the matching digest, or "" to pull by tag.
     digest: ""
     pullPolicy: IfNotPresent
   # The name Remote Control sessions carry (each spawned session is named <prefix>-...). Default: the release's
@@ -63,7 +64,8 @@ git:
 
 # MCP servers registered at user scope on every start, by name. Header values may hold ${VAR} references, which
 # Claude Code expands from the server's environment (see server.extraEnv) when it connects, so a key never lands
-# on the home volume. Example:
+# on the home volume. An entry Claude Code refuses stops the server (its log names the entry), rather than running
+# without it. Example:
 #   mcpServers:
 #     tools:
 #       url: https://mcp.example.com/mcp
@@ -76,6 +78,7 @@ api:
   image:
     repository: ghcr.io/mcurcio/klaude-api
     tag: ""
+    # As server.image.digest.
     digest: ""
     pullPolicy: IfNotPresent
   # Health, status and (when enabled) the sign-in routes. The Service sends service.port here.
@@ -106,7 +109,8 @@ install:
 # The API's Prometheus metrics, on their own port: klaude_setup_ready{next_step} and klaude_setup_check_success.
 metrics:
   port: 9090
-  # A Prometheus Operator PodMonitor (needs its CRD).
+  # A Prometheus Operator PodMonitor (needs its CRD). With networkPolicy.enabled, also admit your Prometheus in
+  # networkPolicy.metricsFrom, or the scrape is dropped.
   podMonitor:
     enabled: false
     # The scrape interval; empty uses Prometheus' own.
@@ -121,9 +125,11 @@ service:
 persistence:
   # Mount this existing PVC instead; the chart then creates none.
   existingClaim: ""
-  # Otherwise the chart creates a PVC of this size, kept when the release is uninstalled.
+  # Otherwise the chart creates a PVC of this size, kept when the release is uninstalled. It can only grow after
+  # install (on a StorageClass that allows expansion).
   size: 20Gi
-  # Empty uses the cluster's default StorageClass.
+  # Empty uses the cluster's default StorageClass. storageClass and accessModes are fixed at install: to change
+  # them, move the home to a new claim and set existingClaim.
   storageClass: ""
   accessModes:
     - ReadWriteOnce
@@ -140,6 +146,12 @@ networkPolicy:
 # Annotations on the Deployment, e.g. a reloader's, so a rotated Secret rolls the pod.
 deploymentAnnotations: {}
 podAnnotations: {}
+# Extra labels on the pod; the chart's selector labels (app.kubernetes.io/name, app.kubernetes.io/instance) are
+# refused.
+podLabels: {}
 nodeSelector: {}
 tolerations: []
+# The pod's affinity (a Kubernetes Affinity object), e.g. to keep it in the zone of a zonal volume.
+affinity: {}
+priorityClassName: ""
 imagePullSecrets: []
