@@ -66,6 +66,9 @@ api:
     - 2001:db8::10
   signIn:
     enabled: true
+    emailSecret:
+      name: sign-in
+      key: address
   resources:
     requests:
       cpu: 100m

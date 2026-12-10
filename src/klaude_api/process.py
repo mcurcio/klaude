@@ -87,8 +87,11 @@ class PipeLoginProcess:
         threading.Thread(target=self._drain, name="claude-output", daemon=True).start()
 
     @classmethod
-    def spawn(cls, claude_bin: Path, *, claude_home: Path, claude_config_dir: Path) -> PipeLoginProcess:
-        """argv [str(claude_bin), 'auth', 'login']; stdin PIPE, stdout PIPE,
+    def spawn(
+        cls, claude_bin: Path, *, claude_home: Path, claude_config_dir: Path, email: str | None = None
+    ) -> PipeLoginProcess:
+        """argv [str(claude_bin), 'auth', 'login'], plus ['--email', email] when
+        one is given (the CLI adds it to the link as login_hint); stdin PIPE, stdout PIPE,
         stderr STDOUT; start_new_session=True, close_fds=True, cwd '/'.
 
         The env is built from nothing: HOME=claude_home,
@@ -107,9 +110,12 @@ class PipeLoginProcess:
             # it the CLI would update itself into the home.
             "DISABLE_AUTOUPDATER": "1",
         }
+        argv = [str(claude_bin), "auth", "login"]
+        if email is not None:
+            argv += ["--email", email]
         try:
             popen = subprocess.Popen(  # noqa: S603 - a fixed argv from settings, no shell
-                [str(claude_bin), "auth", "login"],
+                argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,

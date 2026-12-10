@@ -75,6 +75,11 @@ def _login_view(attempt: LoginAttempt) -> dict[str, object]:
     }
 
 
+def _login_summary(attempt: LoginAttempt) -> dict[str, object]:
+    """The LoginView for the status route, which only reports: without the link, which can carry an address."""
+    return {key: value for key, value in _login_view(attempt).items() if key != "url"}
+
+
 def _json_object(body: bytes) -> dict[str, object] | None:
     """The body as a JSON object; {} for an empty body; None when it is not one."""
     if not body:
@@ -96,7 +101,7 @@ def v1_routes(probe: SetupProbe, sign_in: LoginService | None) -> tuple[Route, .
     """Always:
     - GET /healthz -> 200 {"status":"ok"}. Runs nothing.
     - GET /api/v1/status -> 200 {"setup": SetupView} plus "login": LoginView
-      when sign_in is given; 500 setup_check_failed on SetupCheckError.
+      without its url when sign_in is given; 500 setup_check_failed on SetupCheckError.
 
     Only when sign_in is given (otherwise these are not registered: 404 not_found):
     - GET /, GET /app.js, GET /app.css: the static files (static/index.html
@@ -127,7 +132,7 @@ def v1_routes(probe: SetupProbe, sign_in: LoginService | None) -> tuple[Route, .
             return Response.error(HTTPStatus.INTERNAL_SERVER_ERROR, "setup_check_failed")
         view: dict[str, object] = {"setup": _setup_view(setup)}
         if sign_in is not None:
-            view["login"] = _login_view(sign_in.current())
+            view["login"] = _login_summary(sign_in.current())
         return Response.json(HTTPStatus.OK, view)
 
     always = (

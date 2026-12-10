@@ -17,6 +17,7 @@ from klaude_api import (
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_SIGN_IN,
+    ENV_SIGN_IN_EMAIL,
 )
 from klaude_api.settings import Settings, SettingsError, SignInSettings
 from klaude_api.web import HostAllowlist
@@ -112,6 +113,56 @@ def test_a_missing_setting_is_an_error(name: str) -> None:
 def test_equal_ports_are_refused() -> None:
     with pytest.raises(SettingsError, match=ENV_METRICS_PORT):
         Settings.from_env({**GOOD, ENV_METRICS_PORT: GOOD[ENV_PORT]})
+
+
+# The shapes the API takes and refuses; tests/chart/test_schema.py holds the chart's schema to the same lists.
+EMAILS = ["someone@example.com", "some.one+tag@mail.example.com", "o'brien@example.com", "a@b"]
+NOT_EMAILS = [
+    "someone",
+    "@example.com",
+    "someone@",
+    "-someone@example.com",
+    "--help@example.com",
+    " someone@example.com",
+    "someone@example.com ",
+    "someone@example.com\n",
+    "some\tone@example.com",
+    "some\x00one@example.com",
+    "some\x7fone@example.com",
+    "someone@example.com,other@example.com",
+    "someone@example.com other@example.com",
+    "someone@other@example.com",
+    "Someone <someone@example.com>",
+    "someone@-example.com",
+    "someone@example..com",
+    "söme@example.com",
+    "a" * 250 + "@b.cd",
+]
+
+
+@pytest.mark.parametrize("email", EMAILS)
+def test_sign_in_carries_the_email_out_of_its_repr(email: str) -> None:
+    settings = Settings.from_env({**SIGN_IN, ENV_SIGN_IN_EMAIL: email})
+    assert settings.sign_in is not None
+    assert settings.sign_in.email == email
+    assert email not in repr(settings)
+
+
+def test_an_empty_email_is_none() -> None:
+    settings = Settings.from_env({**SIGN_IN, ENV_SIGN_IN_EMAIL: ""})
+    assert settings.sign_in is not None
+    assert settings.sign_in.email is None
+
+
+@pytest.mark.parametrize("email", NOT_EMAILS)
+def test_a_bad_email_names_the_variable_not_the_value(email: str) -> None:
+    with pytest.raises(SettingsError, match=ENV_SIGN_IN_EMAIL) as raised:
+        Settings.from_env({**SIGN_IN, ENV_SIGN_IN_EMAIL: email})
+    assert email not in str(raised.value)
+
+
+def test_sign_in_off_never_reads_the_email() -> None:
+    assert Settings.from_env({**GOOD, ENV_SIGN_IN_EMAIL: "not an address"}).sign_in is None
 
 
 def test_sign_in_true_needs_the_binary() -> None:

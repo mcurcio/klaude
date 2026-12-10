@@ -43,7 +43,7 @@ before anything else, on every route and both ports. Without the chart, the API 
 | Method | Path | Answer |
 |---|---|---|
 | GET | `/healthz` | 200 `{"status": "ok"}`. The pod's readiness. Runs nothing. |
-| GET | `/api/v1/status` | 200 `{"setup": Setup}`, plus `"login": Attempt` when sign-in is enabled. 500 `setup_check_failed` when the setup check could not run. |
+| GET | `/api/v1/status` | 200 `{"setup": Setup}`, plus `"login"`, the current `Attempt` without its `url`, when sign-in is enabled. 500 `setup_check_failed` when the setup check could not run. |
 
 `Setup` is `{"ready": bool, "next_step": "login" | null}`. Signing in is the only setup step: `next_step` is
 `login` while Claude Code holds no login (run `claude auth login` in the server container, or use the sign-in page),
@@ -72,10 +72,18 @@ Remote Control, so whoever approves the link controls the server.
   "url": "the sign-in link, only in awaiting_code",
   "reason": "spawn_error | no_link | exited | timeout | still_logged_out | shutdown, only in failed",
   "exit_status": "integer or null",
-  "detail": "the tail of Claude Code's output, only in failed",
+  "detail": "the tail of Claude Code's output, every word holding an email address redacted, only in failed",
   "expires_in_s": "seconds left in the current state while it is active, else null"
 }
 ```
+
+With an address configured (`api.signIn.email` or `api.signIn.emailSecret`; `KLAUDE_API_SIGN_IN_EMAIL` without the
+chart), the API runs `claude auth login --email <address>`, and the link carries it as `login_hint`, so Claude's page
+opens with it filled in. It does not restrict which account approves. Claude's own page sends any sign-in email;
+Claude Code cannot, and the code must still be submitted. The address appears in `url` and in no other answer, page,
+metric or log line.
+
+The page opens `url` in a new tab on the click on "Sign in", shows it as a link too, and submits a pasted code at once.
 
 One attempt runs at a time:
 
@@ -133,4 +141,4 @@ klaude_setup_check_success 1
 ## Logs
 
 One line per request (method, route name, status) and one per sign-in state change. No log line carries a sign-in
-link, a code, a token or Claude Code's output.
+link, the configured email address, a code, a token or Claude Code's output.

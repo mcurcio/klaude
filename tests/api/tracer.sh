@@ -14,6 +14,8 @@
 # It passes only when the attempt reaches awaiting_code with a link on one of
 # the API's LOGIN_HOSTS (read from the image, so the list has one home) whose
 # path holds /oauth/authorize, and the container then exits 0 on `docker stop`.
+# The link must also carry the address set here as its login_hint: it is what the
+# real CLI makes of `--email` (the kind install covers a sign-in without one).
 # It prints the link's host and path, never its query.
 set -eu
 
@@ -24,6 +26,7 @@ metrics_port=19091
 base="http://127.0.0.1:${port}"
 home=/home/claude
 config="$home/.claude"
+email=someone@example.com
 
 binary_dir=$(cd "$(dirname "$binary")" && pwd)
 binary="$binary_dir/$(basename "$binary")"
@@ -61,6 +64,7 @@ cid=$(docker run -d \
   -e KLAUDE_API_CLAUDE_HOME="$home" \
   -e KLAUDE_API_CLAUDE_CONFIG_DIR="$config" \
   -e KLAUDE_API_SIGN_IN=true \
+  -e KLAUDE_API_SIGN_IN_EMAIL="$email" \
   "$image")
 
 up=0
@@ -113,6 +117,11 @@ case "$link_path" in
   */oauth/authorize*) ;;
   *) fail "the link's path $link_path has no /oauth/authorize" ;;
 esac
+hint=$(jq -r '.url | capture("[?&]login_hint=(?<e>[^&#]*)").e' "$work/view.json")
+[ "$hint" = "someone%40example.com" ] || fail "the link's login_hint is '$hint', not the address the CLI was given"
+if docker logs "$cid" 2>&1 | grep -q someone; then
+  fail "the log holds the address"
+fi
 echo "tracer: awaiting_code, link https://$link_host$link_path"
 
 # The server's entrypoint relies on it: later saves of a file that exists take Claude Code's lock on it.

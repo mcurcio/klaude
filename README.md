@@ -124,10 +124,14 @@ reach (its git token, its MCP servers' keys) and check both volumes, which its s
 
 ## Enabling the sign-in page
 
-With `api.signIn.enabled: true`, the API serves a page that starts `claude auth login`, shows its link and takes
-the pasted code. It is **off by default** for a reason: **whoever approves that link with their claude.ai
-account controls the server**, and with it everything the server can reach (its git token, its MCP servers, its
-checkouts). Enable it only behind your own authentication:
+With `api.signIn.enabled: true`, the API serves a page for signing in: click **Sign in**, approve on Claude's page,
+which opens in a new tab, and paste the code it shows back into klaude's page, which submits it at once. If your
+browser blocks the tab, use the link on the page. The code always has to be pasted: that is how `claude auth login`
+finishes here.
+
+The page is **off by default** for a reason: **whoever approves that link with their claude.ai account controls the
+server**, and with it everything the server can reach (its git token, its MCP servers, its checkouts). Enable it only
+behind your own authentication:
 
 - put an authenticating proxy (for example oauth2-proxy, or an ingress or gateway that signs users in with your
   OIDC identity provider) in front of the klaude Service, and
@@ -146,7 +150,22 @@ kubectl port-forward -n klaude svc/klaude 8080:80     # then open http://localho
 The chart renders no Ingress or route: how the page is exposed is your installation's choice. A NetworkPolicy is
 only as good as your network plugin's support for it.
 
-Without the page, the link comes from two calls: `GET /api/v1/status` carries no link by itself.
+To find your email address already filled in on Claude's page, set it as `api.signIn.email`, or keep it in a Secret
+and name that in `api.signIn.emailSecret`:
+
+```yaml
+api:
+  signIn:
+    enabled: true
+    email: someone@example.com
+```
+
+This only pre-fills Claude's login page. It does **not** restrict who can sign in, and neither klaude nor Claude Code
+sends an email: if you sign in to Claude by email, Claude's own page sends that message. klaude puts the address in
+the sign-in link and nowhere else, not in its page, logs, status or metrics; whoever can start a sign-in can
+read it there.
+
+Without the page, the link comes from two calls: `GET /api/v1/status` never carries it.
 
 ```bash
 attempt=$(curl -fsS -X POST -H 'Content-Type: application/json' -H 'Origin: http://localhost:8080' \
@@ -163,7 +182,7 @@ describes.
 | Where | What |
 |---|---|
 | `GET /healthz` (API port, default 8080; the Service's port 80) | `{"status":"ok"}`: the pod's readiness. Runs nothing. |
-| `GET /api/v1/status` (API port) | `{"setup": {"ready": bool, "next_step": "login" \| null}}`, plus the current sign-in attempt when the sign-in page is enabled |
+| `GET /api/v1/status` (API port) | `{"setup": {"ready": bool, "next_step": "login" \| null}}`, plus the current sign-in attempt, without its link, when the sign-in page is enabled |
 | `GET /metrics` (metrics port, default 9090) | Prometheus text; the setup is checked once per scrape |
 
 The metrics:

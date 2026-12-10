@@ -8,6 +8,7 @@ import re
 import pytest
 
 from klaude_api.web import HostAllowlist
+from tests.api.test_settings import EMAILS, NOT_EMAILS
 from tests.chart.conftest import CHART, by_kind, render, render_error
 
 SCHEMA_ERROR = "values don't meet the specifications of the schema"
@@ -166,6 +167,16 @@ def test_refuses_bad_image_digest() -> None:
 )
 def test_refuses_unknown_keys(values: dict[str, object]) -> None:
     _refused(values)
+
+
+@pytest.mark.parametrize("email", NOT_EMAILS)
+def test_refuses_a_sign_in_email_the_api_refuses(email: str) -> None:
+    _refused({"api": {"signIn": {"email": email}}})
+
+
+@pytest.mark.parametrize("email", ["", *EMAILS])
+def test_accepts_a_sign_in_email_the_api_takes(email: str) -> None:
+    render({"api": {"signIn": {"enabled": True, "email": email}}})
 
 
 def test_refuses_mcp_server_name_with_dot() -> None:

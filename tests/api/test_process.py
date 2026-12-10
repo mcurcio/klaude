@@ -19,6 +19,7 @@ from tests.api.fake_claude import (
     INVALID,
     LOGIN_URL,
     SUCCESS,
+    login_url,
     write_wrapper,
 )
 
@@ -83,6 +84,20 @@ def test_the_child_gets_only_its_own_environment_in_root(
     assert {"HOME", "CLAUDE_CONFIG_DIR", "PATH", "TERM", "DISABLE_AUTOUPDATER"} <= set(record["env"])
     assert record["cwd"] == "/"
     assert record["argv"] == ["auth", "login"]
+
+
+def test_an_email_is_its_own_argument_and_in_the_link(tmp_path: Path) -> None:
+    email = "some.one+tag@example.com"
+    process = PipeLoginProcess.spawn(
+        write_wrapper(tmp_path), claude_home=tmp_path, claude_config_dir=tmp_path / ".claude", email=email
+    )
+    try:
+        assert wait_for_link(process) == login_url(email)
+        record = json.loads((tmp_path / CHILD_RECORD).read_text())
+        assert record["argv"] == ["auth", "login", "--email", email]
+    finally:
+        process.kill()
+        process.wait(WAIT_S)
 
 
 def test_a_malformed_line_keeps_the_cli_waiting(spawned: tuple[PipeLoginProcess, Path]) -> None:

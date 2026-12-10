@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import http.client
+import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import pytest
 
@@ -27,11 +29,13 @@ from klaude_api import (
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_SIGN_IN,
+    ENV_SIGN_IN_EMAIL,
 )
 from klaude_api.__main__ import InterpreterNotIsolated, main, require_isolated
 from klaude_api.process import PipeLoginProcess
 from klaude_api.service import LoginService
 from klaude_api.web import Request, Router
+from tests.api.fake_claude import CHILD_RECORD, login_url, write_wrapper
 from tests.api.listeners import listening_on_all_interfaces
 
 if TYPE_CHECKING:
@@ -189,6 +193,54 @@ def test_sign_in_on_builds_the_service_and_sigterm_shuts_it_down(
     assert "sign-in enabled" in capsys.readouterr().err
 
 
+def test_the_email_reaches_the_link_and_nothing_else(tmp_path: Path) -> None:
+    """The real server process: the address is an argument of the CLI and in the link, never in a log line, a status,
+    a metric, the page or an error's detail."""
+    email = "someone@example.com"
+    port, metrics_port = free_port(), free_port()
+    environ = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        **environ_for(tmp_path, port=port, metrics_port=metrics_port),
+        ENV_SIGN_IN: "true",
+        ENV_SIGN_IN_EMAIL: email,
+        ENV_CLAUDE_BIN: str(write_wrapper(tmp_path)),
+    }
+    log = tmp_path / "log"
+    with log.open("w") as stderr:
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-u", "-m", "klaude_api"], env=environ, cwd="/", stdout=stderr, stderr=stderr
+        )
+    try:
+        end = time.monotonic() + WAIT_S
+        while log.read_text().count("listening on port") < 2:
+            assert process.poll() is None, log.read_text()
+            assert time.monotonic() < end, log.read_text()
+            time.sleep(0.05)
+
+        view = post(port, "/api/v1/login", {})
+        attempt = view["attempt"]
+        while view["state"] == "starting":
+            view = json.loads(get(port, f"/api/v1/login/{attempt}?after=starting")[1])
+        assert view["state"] == "awaiting_code"
+        assert view["url"] == login_url(email)
+        assert json.loads((tmp_path / CHILD_RECORD).read_text())["argv"] == ["auth", "login", "--email", email]
+
+        seen = [get(port, "/api/v1/status")[1]]
+        assert json.loads(seen[0])["login"]["state"] == "awaiting_code"
+        post(port, f"/api/v1/login/{attempt}/code", {"code": "refused#code"})
+        while view["state"] != "failed":
+            view = json.loads(get(port, f"/api/v1/login/{attempt}?after={view['state']}")[1])
+        assert "invalid_grant" in view["detail"]
+        seen += [json.dumps(view), get(port, "/api/v1/status")[1], get(metrics_port, "/metrics")[1]]
+        seen += [get(port, path)[1] for path in ("/", "/app.js")]
+    finally:
+        process.terminate()
+        process.wait(WAIT_S)
+    for text in (*seen, log.read_text()):
+        assert "someone" not in text
+        assert "login_hint" not in text
+
+
 @pytest.mark.usefixtures("restore_sigterm")
 def test_a_port_in_use_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     with closing(listening_on_all_interfaces()) as taken:
@@ -211,6 +263,18 @@ def get(port: int, path: str, host: str | None = None) -> tuple[int, str]:
         connection.request("GET", path, headers={} if host is None else {"Host": host})
         response = connection.getresponse()
         return response.status, response.read().decode()
+    finally:
+        connection.close()
+
+
+def post(port: int, path: str, payload: object) -> dict[str, Any]:
+    """POST a JSON body to 127.0.0.1:port/path as the page does; the JSON answer."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=WAIT_S)
+    try:
+        headers = {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"}
+        connection.request("POST", path, body=json.dumps(payload), headers=headers)
+        answer: dict[str, Any] = json.loads(connection.getresponse().read())
+        return answer
     finally:
         connection.close()
 

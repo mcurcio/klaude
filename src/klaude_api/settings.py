@@ -7,7 +7,8 @@ value.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -22,6 +23,7 @@ from klaude_api import (
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_SIGN_IN,
+    ENV_SIGN_IN_EMAIL,
 )
 from klaude_api.web import HostAllowlist
 
@@ -33,6 +35,11 @@ __all__ = ["Settings", "SettingsError", "SignInSettings"]
 _MAX_PORT: Final = 65535
 _SIGN_IN_ON: Final = "true"
 _SIGN_IN_OFF: Final = "false"
+_MAX_EMAIL_CHARS: Final = 254  # RFC 5321's longest path, without its angle brackets
+# One address, as HTML's <input type=email> defines it, but never starting with '-': it becomes an argument of the CLI.
+# The chart's values.schema.json holds the same pattern.
+_LABEL: Final = "[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_EMAIL: Final = re.compile(rf"(?!-)[A-Za-z0-9.!#$%&'*+/=?^_`{{|}}~-]+@{_LABEL}(\.{_LABEL})*")
 
 
 class SettingsError(ValueError):
@@ -89,13 +96,22 @@ def _allowed_hosts(environ: Mapping[str, str]) -> HostAllowlist:
         raise SettingsError(f"{ENV_ALLOWED_HOSTS} must be DNS names or IP addresses, without a port") from None
 
 
+def _email(environ: Mapping[str, str]) -> str | None:
+    email = environ.get(ENV_SIGN_IN_EMAIL, "")
+    if not email:
+        return None
+    if len(email) > _MAX_EMAIL_CHARS or not _EMAIL.fullmatch(email):
+        raise SettingsError(f"{ENV_SIGN_IN_EMAIL} must be one email address, without spaces or a line break")
+    return email
+
+
 def _sign_in(environ: Mapping[str, str]) -> SignInSettings | None:
     raw = environ.get(ENV_SIGN_IN, _SIGN_IN_OFF)
     if raw == _SIGN_IN_OFF:
         return None
     if raw != _SIGN_IN_ON:
         raise SettingsError(f"{ENV_SIGN_IN} must be '{_SIGN_IN_ON}' or '{_SIGN_IN_OFF}'")
-    return SignInSettings(claude_bin=_absolute_path(environ, ENV_CLAUDE_BIN))
+    return SignInSettings(claude_bin=_absolute_path(environ, ENV_CLAUDE_BIN), email=_email(environ))
 
 
 @dataclass(frozen=True)
@@ -103,6 +119,8 @@ class SignInSettings:
     """What the sign-in routes need: present only when the installer enables them."""
 
     claude_bin: Path  # absolute
+    # What Claude's login page is pre-filled with. Out of the repr, so nothing that prints the settings shows it.
+    email: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -127,8 +145,9 @@ class Settings:
         non-absolute path, a sign-in value other than exactly 'true' or 'false', or sign-in 'true' without an
         absolute ENV_CLAUDE_BIN, an ENV_POD_IPS entry that is not an IP
         address, or an ENV_ALLOWED_HOSTS entry that is not a DNS name or an IP
-        address (an empty entry in either). ENV_CLAUDE_BIN is read only when
-        sign-in is 'true'. Never reads HOME."""
+        address (an empty entry in either), or an ENV_SIGN_IN_EMAIL that is
+        not one email address. ENV_CLAUDE_BIN and ENV_SIGN_IN_EMAIL are read
+        only when sign-in is 'true'. Never reads HOME."""
         port = _port(environ, ENV_PORT)
         metrics_port = _port(environ, ENV_METRICS_PORT)
         if metrics_port == port:
