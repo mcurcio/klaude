@@ -1,15 +1,16 @@
-// What each pull request title releases: .releaserc.json's rules run through the pinned commit-analyzer.
+// What each pull request title releases, and the release notes it gets: .releaserc.json's rules run through the pinned
+// commit-analyzer and release-notes-generator.
 // CI's check job runs this with `node --test 'tests/release/*.test.mjs'`; pytest does not collect it.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { analyzeCommits } from "@semantic-release/commit-analyzer";
+import { generateNotes } from "@semantic-release/release-notes-generator";
 
 const config = JSON.parse(readFileSync(new URL("../../.releaserc.json", import.meta.url), "utf8"));
-const [, analyzerConfig] = config.plugins.find(
-  (plugin) => Array.isArray(plugin) && plugin[0] === "@semantic-release/commit-analyzer",
-);
+const pluginConfig = (name) => config.plugins.find((plugin) => Array.isArray(plugin) && plugin[0] === name)[1];
+const analyzerConfig = pluginConfig("@semantic-release/commit-analyzer");
 const quiet = { log() {}, error() {}, success() {}, warn() {} };
 
 const cases = [
@@ -51,3 +52,33 @@ for (const [message, expected] of cases) {
     assert.equal(release, expected);
   });
 }
+
+// Only the release job on main writes notes, so a preset that the pinned generator cannot render must fail here.
+test("the notes show every breaking change and the configured sections", async () => {
+  const messages = [
+    "feat!: drop a flag\n\nBREAKING CHANGE: the flag is gone",
+    "docs: explain the list\n\nBREAKING CHANGE: the list is required",
+    "fix: handle an empty list",
+    "build(deps): bump a runtime dependency",
+    "chore: tidy",
+  ];
+  const notes = await generateNotes(pluginConfig("@semantic-release/release-notes-generator"), {
+    commits: messages.map((message, i) => ({ hash: String(i).repeat(40), message })),
+    logger: quiet,
+    cwd: process.cwd(),
+    options: { repositoryUrl: "https://github.com/example/example.git" },
+    lastRelease: { gitTag: "v0.1.0", version: "0.1.0" },
+    nextRelease: { gitTag: "v0.2.0", version: "0.2.0" },
+  });
+  for (const expected of [
+    "BREAKING CHANGES",
+    "the flag is gone",
+    "the list is required",
+    "### Features",
+    "### Bug Fixes",
+    "### Dependencies",
+  ]) {
+    assert.ok(notes.includes(expected), `${expected} is missing from:\n${notes}`);
+  }
+  assert.ok(!notes.includes("tidy"), notes);
+});

@@ -9,7 +9,7 @@ Thanks for helping. klaude is pre-release (`0.x`). The [README](README.md) says 
   development tools. The control API itself uses the standard library only.
 - Docker, for the image tests (`docker build --target server|api .`: one Dockerfile, two images).
 - [Helm](https://helm.sh) 3, for the chart tests. [kind](https://kind.sigs.k8s.io) for the install test.
-- Node 24 (`.nvmrc`) only for the release tooling; you do not need it to develop.
+- Node 26 (`.nvmrc`) only for the release tooling; you do not need it to develop.
 
 ## Checks
 
@@ -61,7 +61,7 @@ install script change, installs the chart on kind with both images built from th
 (`sh tests/chart/kind/install.sh <server-image> <api-image>`, against your current kind cluster).
 `Chart.yaml`'s `version` and `appVersion` stay `0.0.0`: the release packages the chart with its own version.
 
-The release rules have their own test (Node 24):
+The release rules have their own tests (Node 26):
 
 ```bash
 npm ci --ignore-scripts --no-audit --no-fund
@@ -82,7 +82,7 @@ are **squash-merged with the pull request's title as the commit message**, so th
 
 A breaking change raises the minor version only while the project is on `0.x`: that rule
 (`{"breaking": true, "release": "minor"}` in `.releaserc.json`) is deleted when the project goes 1.0.
-`tests/release/release_rules.test.mjs` runs these rules through the pinned commit analyzer in CI.
+`tests/release/release_rules.test.mjs` runs these rules through the pinned release plugins in CI.
 
 `build(deps)` is for what the images run: a base image bump (Dependabot uses that prefix), and a bump of the
 chart's default Claude Code version (`claudeCode.version` with both checksums from the release's
