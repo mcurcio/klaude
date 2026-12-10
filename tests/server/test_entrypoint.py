@@ -1,8 +1,10 @@
 """klaude-entrypoint, run inside the server image with a stub `claude` that records its calls."""
 
+import io
 import json
 import shlex
 import subprocess
+import tarfile
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -225,7 +227,75 @@ def test_entrypoint_leaves_an_already_answered_config_untouched(start_server: St
     assert server.sh(identity).stdout == server.sh(f"cat {HOME}/before").stdout
 
 
-@pytest.mark.parametrize("content", ["{not json", "[]"], ids=["malformed", "not an object"])
+# `claude auth login` saving the account details after the login: Claude Code's read, merge and rename under its lock
+# on the file (tests/server/test_install.py checks that the real CLI takes that lock).
+SAVE_ACCOUNT = f"""until mkdir {CONFIG}.lock 2>/dev/null; do sleep 0.02; done
+jq '.oauthAccount = {{organizationUuid: "o"}}' {CONFIG} >{CONFIG}.login && /bin/mv {CONFIG}.login {CONFIG}
+rmdir {CONFIG}.lock
+"""
+ACCOUNT = {"oauthAccount": {"organizationUuid": "o"}}
+
+
+def test_account_details_saved_during_the_entrypoints_write_are_kept(
+    start_server: StartServer, stub_claude_dir: Path
+) -> None:
+    """The login's save falls between the entrypoint's read of .claude.json and its rename: a stand-in `mv` starts the
+    save and gives it a second, in which an entrypoint without the lock would let it through and then undo it."""
+    save = f"({SAVE_ACCOUNT}) &\nsleep 1\n"
+    write_executable(stub_claude_dir / "bin" / "mv", f'#!/bin/sh\n{save}exec /bin/mv "$@"\n')
+    server = start_server(setup=f"{SIGN_IN.replace(' mv ', ' /bin/mv ')}\necho '{{\"before\": 1}}' >{CONFIG}")
+
+    started(server)
+
+    expected = {"before": 1, **ANSWERED, **ACCOUNT}
+    assert wait_until(lambda: True if server.read_json(CONFIG) == expected else None, timeout=5), server.logs()
+    assert server.sh(f"test -e {CONFIG}.lock").returncode != 0
+
+
+def test_the_entrypoint_waits_for_a_save_in_progress(start_server: StartServer) -> None:
+    """The login holds the lock, with .claude.json already read, when the stored login ends the wait."""
+    server = start_server(setup=f"{write_file(CONFIG, {'before': 1})}\nmkdir {CONFIG}.lock")
+    waiting(server)
+    assert server.sh(SIGN_IN).returncode == 0
+    assert wait_until(lambda: True if "waiting for Claude Code's lock" in server.logs() else None, timeout=10)
+    assert server.remote_control_call() is None
+
+    saved = server.sh(f"{write_file(CONFIG, {'before': 1, **ACCOUNT})} && rmdir {CONFIG}.lock")
+    assert saved.returncode == 0, saved.stderr
+
+    started(server)
+    assert server.read_json(CONFIG) == {"before": 1, **ANSWERED, **ACCOUNT}
+
+
+def test_a_stale_lock_does_not_block_the_start(start_server: StartServer) -> None:
+    """A killed process leaves its lock behind, never renewed."""
+    server = start_server(setup=f"{SIGN_IN}\nmkdir {CONFIG}.lock\ntouch -d '1 minute ago' {CONFIG}.lock")
+
+    started(server)
+
+    assert server.read_json(CONFIG) == ANSWERED
+    assert server.sh(f"test -e {CONFIG}.lock").returncode != 0
+
+
+@pytest.mark.parametrize("content", ["", " \n\n"], ids=["empty", "whitespace"])
+def test_entrypoint_treats_a_blank_config_as_empty(start_server: StartServer, content: str) -> None:
+    server = start_server(setup=f"{SIGN_IN}\nprintf %s {shlex.quote(content)} >{CONFIG}")
+
+    started(server)
+
+    assert server.read_json(CONFIG) == ANSWERED
+
+
+UNREADABLE_CONFIGS = {
+    "malformed": "{not json",
+    "not an object": "[]",
+    "null": "null",
+    "two values": '{"a": 1}\n{"b": 2}',
+    "a second value with both answers": f"{{}} {json.dumps(ANSWERED)}",
+}
+
+
+@pytest.mark.parametrize("content", UNREADABLE_CONFIGS.values(), ids=UNREADABLE_CONFIGS.keys())
 def test_entrypoint_stops_on_a_config_it_cannot_read(start_server: StartServer, content: str) -> None:
     server = start_server(setup=f"{SIGN_IN}\nprintf %s {shlex.quote(content)} >{CONFIG}")
 
@@ -234,7 +304,12 @@ def test_entrypoint_stops_on_a_config_it_cannot_read(start_server: StartServer, 
     assert waited.stdout.strip() == "1", server.logs()
     assert f"{CONFIG} is not a valid JSON object" in server.logs()
     left = subprocess.run(["docker", "diff", server.name], capture_output=True, text=True, timeout=20, check=True)
-    assert f"{CONFIG}." not in left.stdout, "a temporary file was left behind"
+    assert f"{CONFIG}." not in left.stdout, "a temporary file or the lock was left behind"
+    kept = subprocess.run(["docker", "cp", f"{server.name}:{CONFIG}", "-"], capture_output=True, timeout=20, check=True)
+    with tarfile.open(fileobj=io.BytesIO(kept.stdout)) as archive:
+        member = archive.extractfile(".claude.json")
+        assert member is not None
+        assert member.read().decode() == content
 
 
 def test_entrypoint_runs_on_the_charts_two_volumes(start_server: StartServer) -> None:

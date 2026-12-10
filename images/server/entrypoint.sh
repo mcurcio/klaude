@@ -43,8 +43,9 @@
 #   6. Declare the two answers Claude Code asks for at a terminal before it starts Remote Control, in
 #      $CLAUDE_CONFIG_DIR/.claude.json: remoteDialogSeen = true ("Enable Remote Control?") and
 #      projects["$HOME/$KLAUDE_WORKSPACE_DIR"].hasTrustDialogAccepted = true (workspace trust). One write, only when
-#      either is not already true, through a temporary file renamed into place; every other key kept. A file that is
-#      not a JSON object exits the entrypoint 1, naming it.
+#      either is not already true, through a temporary file renamed into place, under Claude Code's own lock on that
+#      file; every other key kept. A missing, empty or blank file counts as {}; one that holds anything but a single
+#      JSON object exits the entrypoint 1, naming it, and is left as it is.
 #   7. cd $HOME/$KLAUDE_WORKSPACE_DIR and exec claude remote-control --name "$CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX".
 #
 # The server exits after a lost connection it cannot restore; the kubelet then restarts the container.
@@ -68,6 +69,34 @@ check_setup() {
     else
         return $?
     fi
+}
+
+# Take Claude Code's own lock on $config, so that no save of its own is lost to a write here, nor the other way round.
+# The protocol is the pinned CLI's (its proper-lockfile-style lock): the lock is the directory $config.lock, whoever
+# creates it holds it, the holder renews its modification time every few seconds, and removing it releases it. One
+# left by a killed process is never renewed: it is taken over once it has gone 30 seconds without (Claude Code's own
+# limits are 10 and 30 seconds, depending on the code path). Waiting is by trying again, as Claude Code does. Release it
+# within a second: Claude Code waits 1.5 seconds or more for it, then may save without it.
+lock_config() {
+    renewed=none
+    while ! mkdir -- "$config.lock" 2>/dev/null; do
+        now=$(date +%s)
+        # Empty when it was released just now, or when it cannot be created at all.
+        seen=$(stat -c %Y -- "$config.lock" 2>/dev/null) || seen=
+        if [ "$seen" != "$renewed" ]; then
+            [ "$renewed" != none ] || log "waiting for Claude Code's lock on $config"
+            renewed=$seen
+            since=${seen:-$now}
+            # A time in the future (another clock) counts from now.
+            [ "$since" -le "$now" ] || since=$now
+        fi
+        if [ $((now - since)) -gt 30 ]; then
+            rmdir -- "$config.lock" || fail 1 "could not take Claude Code's lock on $config ($config.lock)"
+            renewed=none
+        else
+            sleep 0.1
+        fi
+    done
 }
 
 # 1. Validate. klaude-ready checks CLAUDE_CONFIG_DIR (exit 2, naming it, when it is invalid).
@@ -159,23 +188,36 @@ done
 # 6. The answers Claude Code itself saves when someone accepts its two prompts at a terminal. Whoever installs klaude,
 # whose one purpose is this server, and signs it in has chosen both; the pod has no terminal to ask at. (Trust is
 # inherited by subdirectories.) Declared here, right before the server starts, so what a sign-in and the MCP
-# registration write to the same file is already in it and kept. `claude auth login` may still be storing account
-# details when the wait ends: it merges them into the file it reads, and in the moment where the two writes could
-# cross, the worst outcome is a server that exits for want of an answer, and a restarted container that declares it.
+# registration write to the same file is already in it and kept.
+#
+# `claude auth login` may still be saving account details (oauthAccount) when the wait ends: the stored login ends it.
+# Both sides read, merge and rename under the same lock, so neither loses the other's keys. (Claude Code creates a
+# missing file without the lock, but a sign-in has written it before it shows its link: tests/api/tracer.sh checks.)
+# What is left: as a Claude Code process exits it may save usage counters without the lock. Crossing with this write,
+# that save could drop the answers, or this write the counters, never account details. A server without the answers
+# exits, and the restarted container declares them.
+#
+# jq -s reads every JSON value in the file, so an empty file is none and a second value is seen, not skipped.
 # shellcheck disable=SC2016 # $dir is jq's variable, not the shell's
-answers='.remoteDialogSeen == true and .projects[$dir].hasTrustDialogAccepted == true'
-# shellcheck disable=SC2016
-declare_answers='.remoteDialogSeen = true | .projects[$dir].hasTrustDialogAccepted = true'
-if ! jq -e --arg dir "$workspace" "$answers" "$config" >/dev/null 2>&1; then
+declare_answers='
+    if length == 0 then {}
+    elif length == 1 and (.[0] | type) == "object" then .[0]
+    else error("not one JSON object") end
+    | if .remoteDialogSeen == true and .projects[$dir].hasTrustDialogAccepted == true then empty
+      else .remoteDialogSeen = true | .projects[$dir].hasTrustDialogAccepted = true end'
+lock_config
+# A subshell, so that its exit trap cleans up and releases the lock on success and failure alike.
+(
+    tmp=
+    trap 'rm -f -- "$tmp"; rmdir -- "$config.lock" 2>/dev/null || true' EXIT
     tmp=$(mktemp "$config.XXXXXX")
-    if [ -s "$config" ]; then
-        jq --arg dir "$workspace" "$declare_answers" "$config" >"$tmp" ||
-            { rm -f -- "$tmp"; fail 1 "$config is not a valid JSON object; could not declare Remote Control and trust"; }
-    else
-        jq -n --arg dir "$workspace" "$declare_answers" >"$tmp"
-    fi
-    mv -f -- "$tmp" "$config"
-fi
+    current=$config
+    [ -e "$current" ] || current=/dev/null
+    jq -s --arg dir "$workspace" "$declare_answers" "$current" >"$tmp" ||
+        fail 1 "$config is not a valid JSON object; could not declare Remote Control and trust"
+    # Nothing is printed when both answers are already there.
+    [ ! -s "$tmp" ] || mv -f -- "$tmp" "$config"
+)
 
 # 7. The Remote Control server, in the workspace.
 cd -- "$workspace"
