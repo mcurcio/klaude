@@ -134,9 +134,8 @@ def test_a_second_start_returns_the_same_attempt(harness: Harness) -> None:
     assert len(harness.processes) == 1
 
 
-@pytest.mark.parametrize("step", [None, SetupStep.REMOTE_CONTROL])
-def test_start_while_signed_in_is_refused(harness: Harness, step: SetupStep | None) -> None:
-    harness.probe.step = step
+def test_start_while_signed_in_is_refused(harness: Harness) -> None:
+    harness.probe.step = None
     with pytest.raises(AlreadyLoggedIn):
         harness.service.start()
     assert harness.processes == []
@@ -212,11 +211,11 @@ def test_an_exit_without_a_link_fails_exited(harness: Harness) -> None:
     assert current.exit_status == 1
 
 
-def test_exit_0_with_the_probe_past_login_succeeds(harness: Harness) -> None:
+def test_exit_0_with_the_probe_signed_in_succeeds(harness: Harness) -> None:
     attempt_id, process = harness.awaiting_code()
     harness.service.submit_code(attempt_id, LoginCode.parse(EXPECTED_CODE))
     assert process.codes_written == 1
-    harness.probe.step = SetupStep.REMOTE_CONTROL
+    harness.probe.step = None
     process.exit(0)
     harness.until(attempt_id, LoginState.SUCCEEDED)
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import pytest
 
@@ -17,7 +17,6 @@ from klaude_api import (
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_SIGN_IN,
-    ENV_WORKSPACE_DIR,
 )
 from klaude_api.settings import Settings, SettingsError, SignInSettings
 from klaude_api.web import HostAllowlist
@@ -28,7 +27,6 @@ GOOD = {
     ENV_READY_SCRIPT: "/usr/local/bin/klaude-ready",
     ENV_CLAUDE_HOME: "/home/claude",
     ENV_CLAUDE_CONFIG_DIR: "/home/claude/.claude",
-    ENV_WORKSPACE_DIR: "workspace",
 }
 SIGN_IN = {**GOOD, ENV_SIGN_IN: "true", ENV_CLAUDE_BIN: "/opt/klaude/claude/bin/claude"}
 
@@ -41,7 +39,6 @@ def test_settings_from_env_with_sign_in_off() -> None:
         ready_script=Path("/usr/local/bin/klaude-ready"),
         claude_home=Path("/home/claude"),
         claude_config_dir=Path("/home/claude/.claude"),
-        workspace_dir=PurePosixPath("workspace"),
         sign_in=None,
         allowed_hosts=HostAllowlist(),
     )
@@ -72,11 +69,6 @@ def test_sign_in_true_carries_the_binary() -> None:
     assert settings.sign_in == SignInSettings(claude_bin=Path("/opt/klaude/claude/bin/claude"))
 
 
-@pytest.mark.parametrize("workspace", ["workspace", "a/b", "_x/y-z.1", "Code"])
-def test_a_valid_workspace(workspace: str) -> None:
-    assert Settings.from_env({**GOOD, ENV_WORKSPACE_DIR: workspace}).workspace_dir == PurePosixPath(workspace)
-
-
 @pytest.mark.parametrize(
     ("name", "value"),
     [
@@ -90,16 +82,6 @@ def test_a_valid_workspace(workspace: str) -> None:
         (ENV_READY_SCRIPT, "./ready.sh"),
         (ENV_CLAUDE_HOME, "home/claude"),
         (ENV_CLAUDE_CONFIG_DIR, "home/claude/.claude"),
-        (ENV_WORKSPACE_DIR, ""),
-        (ENV_WORKSPACE_DIR, "../x"),
-        (ENV_WORKSPACE_DIR, "a/../b"),
-        (ENV_WORKSPACE_DIR, "."),
-        (ENV_WORKSPACE_DIR, ".."),
-        (ENV_WORKSPACE_DIR, "/abs"),
-        (ENV_WORKSPACE_DIR, ".hidden"),
-        (ENV_WORKSPACE_DIR, "a//b"),
-        (ENV_WORKSPACE_DIR, "a/"),
-        (ENV_WORKSPACE_DIR, "sp ace"),
         (ENV_SIGN_IN, "yes"),
         (ENV_SIGN_IN, "True"),
         (ENV_SIGN_IN, ""),
@@ -120,9 +102,7 @@ def test_a_bad_setting_names_the_variable_not_the_value(name: str, value: str) -
         assert value not in str(raised.value)
 
 
-@pytest.mark.parametrize(
-    "name", [ENV_PORT, ENV_METRICS_PORT, ENV_READY_SCRIPT, ENV_CLAUDE_HOME, ENV_CLAUDE_CONFIG_DIR, ENV_WORKSPACE_DIR]
-)
+@pytest.mark.parametrize("name", [ENV_PORT, ENV_METRICS_PORT, ENV_READY_SCRIPT, ENV_CLAUDE_HOME, ENV_CLAUDE_CONFIG_DIR])
 def test_a_missing_setting_is_an_error(name: str) -> None:
     environ = {k: v for k, v in GOOD.items() if k != name}
     with pytest.raises(SettingsError, match=name):

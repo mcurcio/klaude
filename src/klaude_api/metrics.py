@@ -30,7 +30,7 @@ def render_setup_metrics(status: SetupStatus | None) -> str:
     klaude_setup_check_success 1 when the check answered, 0 when it failed.
     """
     lines = [
-        f"# HELP {METRIC_SETUP_READY} 1 when the one-time setup is done;"
+        f"# HELP {METRIC_SETUP_READY} 1 when the server is signed in, its only setup step;"
         f" {LABEL_NEXT_STEP} names the step still needed.",
         f"# TYPE {METRIC_SETUP_READY} gauge",
     ]

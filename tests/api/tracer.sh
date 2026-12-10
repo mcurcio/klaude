@@ -60,7 +60,6 @@ cid=$(docker run -d \
   -p "127.0.0.1:${metrics_port}:9090" \
   -e KLAUDE_API_CLAUDE_HOME="$home" \
   -e KLAUDE_API_CLAUDE_CONFIG_DIR="$config" \
-  -e KLAUDE_WORKSPACE_DIR=workspace \
   -e KLAUDE_API_SIGN_IN=true \
   "$image")
 

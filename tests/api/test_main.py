@@ -27,7 +27,6 @@ from klaude_api import (
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_SIGN_IN,
-    ENV_WORKSPACE_DIR,
 )
 from klaude_api.__main__ import InterpreterNotIsolated, main, require_isolated
 from klaude_api.process import PipeLoginProcess
@@ -77,7 +76,6 @@ def environ_for(tmp_path: Path, *, port: int = 8080, metrics_port: int = 9090) -
         ENV_READY_SCRIPT: str(script),
         ENV_CLAUDE_HOME: str(tmp_path),
         ENV_CLAUDE_CONFIG_DIR: str(tmp_path / ".claude"),
-        ENV_WORKSPACE_DIR: "workspace",
     }
 
 

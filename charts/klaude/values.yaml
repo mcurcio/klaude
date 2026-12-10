@@ -37,7 +37,7 @@ server:
   # version's dots as dashes, e.g. "claude-2-1-332". Default: the pod name.
   hostnamePrefix: ""
   # The sessions' working directory, relative to the home (/home/claude): the workspace volume is mounted there, and
-  # it is trusted at start.
+  # the server declares it trusted.
   workspaceDir: workspace
   # Extra environment for the server (Kubernetes EnvVar objects), e.g. keys an MCP server's headers reference.
   # The schema refuses CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and
@@ -96,8 +96,8 @@ api:
   # (any port is accepted).
   allowedHosts: []
   signIn:
-    # The routes that start a sign-in. Whoever opens the link they return approves it with their own claude.ai
-    # account and then controls this server, so enable them only behind your own authentication (an
+    # The routes that start a sign-in. Signing in also turns on Remote Control: whoever approves the link they
+    # return, with their own claude.ai account, then controls this server, so enable them only behind your own authentication (an
     # authenticating proxy in front of the Service, and networkPolicy.apiFrom admitting only that proxy).
     # While disabled, sign in once with: kubectl exec -it <pod> -c server -- claude auth login
     enabled: false

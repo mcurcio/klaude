@@ -5,8 +5,8 @@ Remote Control server in a pod, so you can drive coding sessions on your cluster
 
 - **the server image** (`ghcr.io/mcurcio/klaude-server`): the runtime for `claude remote-control` (git, tini, the
   start and ready scripts, and the install step that fetches Claude Code);
-- **the control API image** (`ghcr.io/mcurcio/klaude-api`): a small sidecar that reports whether the server's
-  one-time setup is done, as a status route and Prometheus metrics, and, when you turn it on
+- **the control API image** (`ghcr.io/mcurcio/klaude-api`): a small sidecar that reports whether the server is
+  signed in, as a status route and Prometheus metrics, and, when you turn it on
   (`api.signIn.enabled`), starts a sign-in and returns its link, with a page around it;
 - **the Helm chart** (`oci://ghcr.io/mcurcio/charts/klaude`): the pod, its two volumes (Claude Code's state, and
   the code it works on), a Service and a NetworkPolicy.
@@ -23,7 +23,7 @@ One version names all three: a release `X.Y.Z` publishes both images at tag `X.Y
 ```
  install (init container)      api (native sidecar)               server
  ------------------------      --------------------               ------
- download Claude Code    --->  serve /healthz, status,      --->  wait until the one-time setup is done,
+ download Claude Code    --->  serve /healthz, status,      --->  wait until you have signed in,
  check its SHA-256             metrics (and the sign-in           then `claude remote-control`
  place it on a read-only       page, when enabled)                in the workspace
  shared volume
@@ -32,12 +32,12 @@ One version names all three: a release `X.Y.Z` publishes both images at tag `X.Y
 1. **install** downloads `claudeCode.version` for the node's architecture, checks it against
    `claudeCode.sha256`, and places it on a volume that both other containers mount read-only.
 2. **api** starts as a native sidecar (Kubernetes 1.29 or later), so it runs for the pod's whole life.
-3. **server** prepares the home (the workspace directory, its trust, git's credential helper), waits until the
-   one-time setup is done, registers the configured MCP servers and runs `claude remote-control`.
+3. **server** prepares the home (the workspace directory, git's credential helper), waits until you have signed in,
+   registers the configured MCP servers, declares Remote Control enabled and the workspace trusted, and runs
+   `claude remote-control`.
 
-The pod is **Ready when the API answers**, signed in or not. Whether the one-time setup is done (signed in, Remote
-Control enabled, the workspace trusted) is its own signal: the API's status route and the `klaude_setup_ready`
-metric. A fresh install is therefore Ready while signed out, and `helm install --wait` succeeds before anyone
+The pod is **Ready when the API answers**, signed in or not. Whether it is signed in, the only setup
+step, is its own signal: the API's status route and the `klaude_setup_ready` metric. A fresh install is therefore Ready while signed out, and `helm install --wait` succeeds before anyone
 signs in. While the server container restarts (it exits on a connection it cannot restore) the pod is briefly not
 Ready; the Service publishes the pod's address anyway (`publishNotReadyAddresses`), so the API stays reachable
 then too.
@@ -78,28 +78,23 @@ to start fresh.
 
 ### First sign-in
 
-The sign-in routes are off by default (see [Enabling the sign-in page](#enabling-the-sign-in-page) to turn them
-on), so sign in once from a shell in the server container:
+Signing in is the only setup step. The sign-in routes are off by default (see
+[Enabling the sign-in page](#enabling-the-sign-in-page) to turn them on), so sign in once from a shell in the server container:
 
 ```bash
 kubectl exec -it deploy/klaude -n klaude -c server -- claude auth login
 ```
 
 Open the link it prints, approve it with your claude.ai account, and paste the code back. The login is stored on
-the config volume and survives restarts.
+the config volume and survives restarts. The server notices it and starts Remote Control by itself: it shows up in
+the Claude apps (the Code tab on mobile, or [claude.ai/code](https://claude.ai/code)). If it does not, the server
+container's log says why, for example that the account's plan has no Remote Control.
 
-### Finishing the setup
-
-Remote Control asks once, interactively, whether to enable it ("Enable Remote Control?"). The server waits until
-that question has been answered, so answer it once by hand:
-
-```bash
-kubectl exec -it deploy/klaude -n klaude -c server -- claude remote-control
-```
-
-Answer yes, then stop it with Ctrl-C. The waiting server notices the change and starts Remote Control on its own;
-the session shows up in the Claude apps. The server declares the workspace's trust when it starts, so there is
-normally nothing more to do. `GET /api/v1/status` names any step still needed (`next_step`).
+**Signing in also turns on Remote Control for this server.** On your own machine Claude Code asks "Enable Remote
+Control?" and whether you trust the directory; klaude's server exists only to run Remote Control in its workspace, so
+it answers both for you and asks nothing after the sign-in. Whichever claude.ai account approves the link controls
+the server from then on: it can run Claude Code there from the Claude apps, with everything the server can reach (its
+code, its git token, its MCP servers). Approve only a link you started yourself.
 
 ## Enabling the sign-in page
 
@@ -142,13 +137,13 @@ describes.
 | Where | What |
 |---|---|
 | `GET /healthz` (API port, default 8080; the Service's port 80) | `{"status":"ok"}`: the pod's readiness. Runs nothing. |
-| `GET /api/v1/status` (API port) | `{"setup": {"ready": bool, "next_step": "login" \| "remote-control" \| "workspace-trust" \| null}}`, plus the current sign-in attempt when the sign-in page is enabled |
+| `GET /api/v1/status` (API port) | `{"setup": {"ready": bool, "next_step": "login" \| null}}`, plus the current sign-in attempt when the sign-in page is enabled |
 | `GET /metrics` (metrics port, default 9090) | Prometheus text; the setup is checked once per scrape |
 
 The metrics:
 
-- `klaude_setup_ready{next_step="..."}`: 1 when the one-time setup is done (`next_step=""`), 0 while a step is
-  still needed (`next_step` names it). Absent when the check failed.
+- `klaude_setup_ready{next_step="..."}`: 1 when signed in (`next_step=""`), 0 when not
+  (`next_step="login"`). Absent when the check failed.
 - `klaude_setup_check_success`: 1 when the scrape's setup check answered, 0 when it failed.
 
 Set `metrics.podMonitor.enabled: true` for a Prometheus Operator PodMonitor, and admit your Prometheus with

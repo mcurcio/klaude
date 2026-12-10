@@ -63,10 +63,9 @@ def main(environ: Mapping[str, str] | None = None, flags: IsolationFlags | None 
     message on stderr and exit 2, before any setting is read.
 
     Then Settings.from_env(os.environ when None); a SettingsError exits 2 with its message.
-    Then builds ReadyScriptProbe(settings.ready_script, claude_home=...,
-    claude_config_dir=..., workspace_dir=...) and, ONLY when settings.sign_in
-    is set, a LoginService spawning PipeLoginProcess.spawn(sign_in.claude_bin,
-    claude_home=..., claude_config_dir=...);
+    Then builds ReadyScriptProbe(settings.ready_script, claude_config_dir=...)
+    and, ONLY when settings.sign_in is set, a LoginService spawning
+    PipeLoginProcess.spawn(sign_in.claude_bin, claude_home=..., claude_config_dir=...);
     with sign-in off no service and no spawn callable exist. Serves the v1
     routes on settings.port and the metrics route on settings.metrics_port,
     both answering only a Host on loopback or in settings.allowed_hosts;
@@ -84,12 +83,7 @@ def main(environ: Mapping[str, str] | None = None, flags: IsolationFlags | None 
         _log(str(exc))
         sys.exit(_BAD_START)
 
-    probe = ReadyScriptProbe(
-        settings.ready_script,
-        claude_home=settings.claude_home,
-        claude_config_dir=settings.claude_config_dir,
-        workspace_dir=settings.workspace_dir,
-    )
+    probe = ReadyScriptProbe(settings.ready_script, claude_config_dir=settings.claude_config_dir)
     service: LoginService | None = None
     if settings.sign_in is not None:
         service = LoginService(

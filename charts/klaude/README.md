@@ -1,7 +1,7 @@
 # klaude Helm chart
 
 Runs Claude Code's Remote Control server on Kubernetes, with a small control API beside it that reports
-whether the one-time setup is done (and, when you enable it, serves a sign-in page).
+whether the server is signed in (and, when you enable it, serves a sign-in page).
 
 ```sh
 helm install klaude oci://ghcr.io/mcurcio/charts/klaude --version <version>
@@ -24,9 +24,9 @@ order:
    `klaude_setup_ready` metric, never readiness. The Service publishes the pod's address even while the pod is
    not Ready (`publishNotReadyAddresses`), so the API stays reachable while the server container restarts. It
    mounts the config volume, the home (never the workspace), read-only unless the sign-in routes are on.
-3. **server** (server image): prepares the home, waits until the one-time setup is done, then runs
-   `claude remote-control` in the workspace. It has no probes: it exits on a connection it cannot restore and
-   the kubelet restarts it. It mounts the Claude Code binary read-only.
+3. **server** (server image): prepares the home, waits until Claude Code is signed in, then runs
+   `claude remote-control` in the workspace, with nothing more to answer. It has no probes: it
+   exits on a connection it cannot restore and the kubelet restarts it. It mounts the Claude Code binary read-only.
 
 All three run as UID/GID 10001 without privilege escalation and with every capability dropped; install and api
 have read-only root filesystems. The pod gets no service-account token.
@@ -79,18 +79,22 @@ Then delete `<full name>-home`: nothing mounts it, and it keeps its storage unti
 
 ## Signing in
 
-The sign-in routes are off by default. Sign in once from a terminal:
+Signing in is the only setup step. The sign-in routes are off by default, so sign in once from a terminal:
 
 ```sh
 kubectl exec -it deploy/<release name> -n <namespace> -c server -- claude auth login
 ```
 
-then finish the setup as the project README describes ("Finishing the setup").
+The server then starts Remote Control by itself and shows up in the Claude apps.
+
+**Signing in also turns on Remote Control for this server.** klaude answers Claude Code's own "Enable Remote
+Control?" and workspace-trust questions for you, so there is no second confirmation: the claude.ai account that
+approves the link can, from the Claude apps, run Claude Code on this server with everything it can reach (its code,
+its git token, its MCP servers' keys).
 
 **Warning.** With `api.signIn.enabled: true` the API starts a sign-in on request and returns its link.
-Whoever opens that link approves it with their own claude.ai account and then controls this server: its
-Remote Control sessions, its git token and its MCP servers' keys. Enable the routes only behind your own
-authentication: an authenticating proxy in front of the Service, with `networkPolicy.apiFrom` admitting only
+Whoever approves that link, with their own claude.ai account, then controls this server. Enable
+the routes only behind your own authentication: an authenticating proxy in front of the Service, with `networkPolicy.apiFrom` admitting only
 that proxy (and its public host name in `api.allowedHosts` when it passes that on as `Host`; so too a ClusterIP, LoadBalancer IP, Ingress or Gateway name that clients use). A NetworkPolicy is only enforced when the cluster's network plugin supports NetworkPolicy.
 
 ## Values
@@ -110,7 +114,7 @@ that proxy (and its public host name in `api.allowedHosts` when it passes that o
 | `server.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
 | `server.sessionNamePrefix` | string | `""` (the release's full name) | The name Remote Control sessions carry (`<prefix>-...`). |
 | `server.hostnamePrefix` | string | `""` (the pod name) | When set, the pod's hostname is `<prefix>-<version, dots as dashes>`, e.g. `claude-2-1-332`. A DNS label. |
-| `server.workspaceDir` | string | `workspace` | The sessions' working directory, relative to the home (`/home/claude`): where the workspace volume is mounted; trusted at start. |
+| `server.workspaceDir` | string | `workspace` | The sessions' working directory, relative to the home (`/home/claude`): where the workspace volume is mounted; the server declares it trusted. |
 | `server.extraEnv` | list of EnvVar | `[]` | Extra environment for the server, e.g. keys an MCP server's headers reference. `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and `DISABLE_GROWTHBOOK` are refused: each disables Remote Control. |
 | `server.tmpSize` | quantity | `8Gi` | The size cap of the server's `/tmp` (an emptyDir). |
 | `server.resources` | ResourceRequirements | requests 250m CPU, 1Gi memory, 4Gi ephemeral storage; limits 2 CPU, 4Gi memory, 10Gi ephemeral storage | The server container's resources. |

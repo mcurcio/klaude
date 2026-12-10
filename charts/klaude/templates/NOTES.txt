@@ -1,8 +1,8 @@
 {{- $fullname := include "klaude.fullname" . -}}
 klaude {{ .Chart.AppVersion }} is installed as {{ $fullname }} in namespace {{ .Release.Namespace }}.
 
-The pod is Ready once the control API serves, signed in or not. Claude Code's Remote Control server starts
-when its one-time setup is done.
+The pod is Ready once the control API serves, signed in or not. Signing in is the only setup step: Claude
+Code's Remote Control server then starts by itself and shows up in the Claude apps.
 {{- if .Values.api.signIn.enabled }}
 
 Sign in through the API's sign-in page:
@@ -10,8 +10,8 @@ Sign in through the API's sign-in page:
   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ $fullname }} 8080:{{ .Values.service.port }}
   then open http://localhost:8080/
 
-WARNING: whoever opens a sign-in link the API returns approves it with their own claude.ai account and then
-controls this server. Keep the API behind your own authentication (an authenticating proxy in front of the
+WARNING: signing in also turns on Remote Control for this server, so whoever approves a sign-in link the API
+returns, with their own claude.ai account, then controls this server. Keep the API behind your own authentication (an authenticating proxy in front of the
 Service, and networkPolicy.apiFrom admitting only that proxy).
 {{- else }}
 
@@ -19,10 +19,11 @@ Sign in once (the sign-in routes are off):
 
   kubectl exec -it deploy/{{ $fullname }} -n {{ .Release.Namespace }} -c server -- claude auth login
 
-then follow "Finishing the setup" in the project README (https://github.com/mcurcio/klaude#finishing-the-setup).
+This also turns on Remote Control for this server: the claude.ai account that approves the link controls it, with
+everything the server can reach.
 {{- end }}
 
-Setup status (the next step, or ready):
+Setup status (signed in or not):
 
   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ $fullname }} 8080:{{ .Values.service.port }}
   curl -s http://localhost:8080/api/v1/status

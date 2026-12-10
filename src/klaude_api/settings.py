@@ -1,16 +1,15 @@
 """The server's settings, read once from the process environment.
 
 The server itself has no HOME: the Claude Code home is a setting given only
-to the children it runs (the ready script and, with sign-in on, the CLI). An
-error names the variable, never its value.
+to the CLI it runs when sign-in is on. An error names the variable, never its
+value.
 """
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from ipaddress import ip_address
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from klaude_api import (
@@ -23,7 +22,6 @@ from klaude_api import (
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_SIGN_IN,
-    ENV_WORKSPACE_DIR,
 )
 from klaude_api.web import HostAllowlist
 
@@ -35,8 +33,6 @@ __all__ = ["Settings", "SettingsError", "SignInSettings"]
 _MAX_PORT: Final = 65535
 _SIGN_IN_ON: Final = "true"
 _SIGN_IN_OFF: Final = "false"
-# One segment of the workspace directory: never empty, never starting with '.', so never '.' or '..'.
-_SEGMENT: Final = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 
 
 class SettingsError(ValueError):
@@ -66,17 +62,6 @@ def _port(environ: Mapping[str, str], name: str) -> int:
     if not 1 <= port <= _MAX_PORT:
         raise SettingsError(f"{name} must be between 1 and {_MAX_PORT}")
     return port
-
-
-def _workspace_dir(environ: Mapping[str, str]) -> PurePosixPath:
-    raw = _required(environ, ENV_WORKSPACE_DIR)
-    # Split by hand: PurePosixPath would fold '//' and a trailing '/' away before they could be refused.
-    if not all(_SEGMENT.fullmatch(segment) for segment in raw.split("/")):
-        raise SettingsError(
-            f"{ENV_WORKSPACE_DIR} must be a relative path whose segments are letters, digits, '.', '_' or '-'"
-            " and do not start with '.'"
-        )
-    return PurePosixPath(raw)
 
 
 def _list(environ: Mapping[str, str], name: str) -> list[str]:
@@ -127,11 +112,10 @@ class Settings:
     port: int  # 1..65535
     metrics_port: int  # 1..65535, != port
     ready_script: Path  # absolute
-    # Absolute; the home the ready script and the CLI run with. The server itself has no HOME.
+    # Absolute; the home the sign-in's CLI runs with. The server itself has no HOME.
     claude_home: Path
     # Absolute; Claude Code's state directory, given to the ready script and the CLI as CLAUDE_CONFIG_DIR.
     claude_config_dir: Path
-    workspace_dir: PurePosixPath  # relative to claude_home
     sign_in: SignInSettings | None  # None: the sign-in routes are not registered
     # The Host names both listeners answer for besides loopback: the pod's IPs and the allowed hosts.
     allowed_hosts: HostAllowlist
@@ -140,8 +124,7 @@ class Settings:
     def from_env(cls, environ: Mapping[str, str]) -> Settings:
         """Raises SettingsError for a missing or empty required variable, a
         port that is not ASCII digits or is out of range, equal ports, a
-        non-absolute path, an invalid workspace directory, a sign-in value
-        other than exactly 'true' or 'false', or sign-in 'true' without an
+        non-absolute path, a sign-in value other than exactly 'true' or 'false', or sign-in 'true' without an
         absolute ENV_CLAUDE_BIN, an ENV_POD_IPS entry that is not an IP
         address, or an ENV_ALLOWED_HOSTS entry that is not a DNS name or an IP
         address (an empty entry in either). ENV_CLAUDE_BIN is read only when
@@ -156,7 +139,6 @@ class Settings:
             ready_script=_absolute_path(environ, ENV_READY_SCRIPT),
             claude_home=_absolute_path(environ, ENV_CLAUDE_HOME),
             claude_config_dir=_absolute_path(environ, ENV_CLAUDE_CONFIG_DIR),
-            workspace_dir=_workspace_dir(environ),
             sign_in=_sign_in(environ),
             allowed_hosts=_allowed_hosts(environ),
         )
