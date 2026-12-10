@@ -87,16 +87,24 @@ def chart_claude_code() -> dict[str, str]:
 
 
 class ReleaseSite:
-    """A stand-in for Claude Code's release site on the test host: serves `files` by URL path, records requests."""
+    """A stand-in for Claude Code's release site on the test host: serves `files` by URL path, records requests.
+
+    `unavailable` counts, per path, the requests still to answer 503 before the file is served.
+    """
 
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
+        self.unavailable: dict[str, int] = {}
         self.requests: list[str] = []
         site = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 site.requests.append(self.path)
+                if site.unavailable.get(self.path, 0) > 0:
+                    site.unavailable[self.path] -= 1
+                    self.send_error(503)
+                    return
                 body = site.files.get(self.path)
                 if body is None:
                     self.send_error(404)

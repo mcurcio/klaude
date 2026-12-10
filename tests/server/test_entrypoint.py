@@ -52,6 +52,25 @@ class Server:
             ["docker", "exec", self.name, "sh", "-c", script], capture_output=True, text=True, timeout=60, check=False
         )
 
+    def server_env(self) -> dict[str, str]:
+        """The environment of the running `claude remote-control` (the stub's `sleep 3600`), as its sessions get it."""
+        find = (
+            'for p in /proc/[0-9]*; do [ "$(tr "\\0" " " < "$p/cmdline" 2>/dev/null)" = "sleep 3600 " ] '
+            '&& cat "$p/environ" && exit 0; done; exit 1'
+        )
+        result = self.sh(find)
+        assert result.returncode == 0, "no remote-control process"
+        return dict(entry.split("=", 1) for entry in result.stdout.split("\0") if entry)
+
+    def sh_as_server(self, script: str) -> subprocess.CompletedProcess[str]:
+        """Runs script with the server's environment, as a session's git would."""
+        command = ["docker", "exec"]
+        for name, value in self.server_env().items():
+            command += ["-e", f"{name}={value}"]
+        return subprocess.run(
+            [*command, self.name, "sh", "-c", script], capture_output=True, text=True, timeout=60, check=False
+        )
+
     def calls(self) -> list[Call]:
         log = self.sh(f"cat {HOME}/calls.log 2>/dev/null || true").stdout
         records = [json.loads(line) for line in log.splitlines()]
@@ -220,24 +239,58 @@ def test_entrypoint_registers_each_mcp_server(start_server: StartServer) -> None
     ] == expected
 
 
+# git asks the helpers for a github.com credential, then reports it accepted (a storing helper saves it then).
+def test_entrypoint_stops_on_an_mcp_server_claude_code_refuses(server_image: str, tmp_path: Path) -> None:
+    refusing = tmp_path / "refusing"
+    write_executable(
+        refusing / "bin" / "claude",
+        '#!/bin/sh\nif [ "$1 $2" = "mcp add-json" ]; then echo "Invalid configuration" >&2; exit 1; fi\n',
+    )
+    for directory in (refusing, refusing / "bin"):
+        directory.chmod(0o755)
+    servers = {"tools": {"type": "http", "url": "https://mcp.example.com/mcp"}}
+    server = Server(
+        server_image,
+        refusing,
+        {**BASE_ENV, "KLAUDE_MCP_SERVERS": json.dumps(servers)},
+        set_up_home({"remoteDialogSeen": True}),
+    )
+    try:
+        exited = wait_until(lambda: None if server.running() else True, timeout=20)
+        assert exited, server.logs()
+        logs = server.logs()
+        assert "Invalid configuration" in logs
+        assert "could not register MCP server tools" in logs
+    finally:
+        server.remove()
+
+
+FILL_AND_APPROVE = (
+    "printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill | tee /tmp/filled | git credential approve"
+)
+
+
 def test_entrypoint_gives_git_the_token_without_storing_it(start_server: StartServer) -> None:
     token = f"test-token-{uuid.uuid4().hex}"
-    server = start_server(env={**BASE_ENV, "GH_TOKEN": token}, setup=set_up_home({"remoteDialogSeen": True}))
+    # A storing helper already in the home's git config (a session, a user or another tool put it there).
+    setup = f"{set_up_home({'remoteDialogSeen': True})}\ngit config --global credential.helper store"
+    server = start_server(env={**BASE_ENV, "GH_TOKEN": token}, setup=setup)
     started(server)
 
-    helpers = server.sh("git config --global --get-regexp credential")
-    filled = server.sh("printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill")
+    used = server.sh_as_server(f"{FILL_AND_APPROVE} && cat /tmp/filled")
 
-    assert "credential.https://github.com.helper" in helpers.stdout
-    assert f"password={token}" in filled.stdout.splitlines()
-    assert token not in server.sh(f"cat {HOME}/.gitconfig").stdout
+    assert used.returncode == 0, used.stderr
+    assert f"password={token}" in used.stdout.splitlines()
+    for path in (f"{HOME}/.gitconfig", f"{HOME}/.git-credentials"):
+        assert token not in server.sh(f"cat {path} 2>/dev/null || true").stdout, path
+    assert server.sh(f"test -e {HOME}/.git-credentials").returncode != 0
 
 
 def test_entrypoint_sets_no_git_helper_without_a_token(start_server: StartServer) -> None:
     server = start_server(setup=set_up_home({"remoteDialogSeen": True}))
     started(server)
 
-    helpers = server.sh("git config --global --get-regexp credential")
+    helpers = server.sh_as_server("git config --get-regexp credential || true")
 
     assert helpers.stdout == ""
 

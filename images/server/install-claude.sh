@@ -22,7 +22,11 @@
 #   mounts the volume runs the binary, whatever its uid.
 #   When KLAUDE_CLAUDE_BIN already holds a file with the expected checksum, it downloads nothing (a restarted
 #   init container is a no-op) and sets that binary and its directory to 0755, as an install would.
-#   It never leaves an unverified file at KLAUDE_CLAUDE_BIN.
+#   It never leaves an unverified file at KLAUDE_CLAUDE_BIN, and removes the temporary files of an earlier run
+#   that was killed mid-download.
+#   The download gives up on a connection not made in 15 s or a transfer below 1 KiB/s for 60 s, and retries a
+#   transient failure (a refused connection, a timeout, HTTP 408, 429 or 5xx) 3 times, so a stalled download
+#   fails the init container (and the kubelet retries it) instead of hanging it.
 #   The checksum is the integrity guarantee, whatever the transport.
 #
 # Exit status (a message naming the variable, the URL or the platform on stderr; never a file's content):
@@ -85,13 +89,16 @@ if [ -f "$bin" ] && [ "$(sha256_of "$bin")" = "$expected" ]; then
 fi
 
 mkdir -p -- "$dir"
+# An earlier run killed mid-download (SIGKILL, OOM) left its temporary file.
+rm -f -- "$dir"/.claude-download.*
 tmp=$(mktemp "$dir/.claude-download.XXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 
 url="$base_url/$version/$platform/claude"
-curl -fsSL -o "$tmp" "$url" || fail 4 "download failed: $url"
+curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 60 --retry 3 --retry-connrefused \
+    -o "$tmp" "$url" || fail 4 "download failed: $url"
 actual=$(sha256_of "$tmp")
 [ "$actual" = "$expected" ] ||
     fail 5 "checksum mismatch for $url: expected $expected ($sha_var), got $actual"

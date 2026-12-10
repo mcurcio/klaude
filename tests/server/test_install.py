@@ -102,6 +102,34 @@ def test_install_refuses_a_checksum_mismatch(server_image: str, release_site: Re
     assert list(installed(tmp_path).parent.iterdir()) == []
 
 
+def test_install_retries_a_transient_failure(server_image: str, release_site: ReleaseSite, tmp_path: Path) -> None:
+    serve_for_every_platform(release_site)
+    for path in release_site.files:
+        release_site.unavailable[path] = 1
+
+    result = install(server_image, release_site, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert installed(tmp_path).read_bytes() == BINARY
+    assert len(release_site.requests) == 2  # the 503, then the file
+
+
+def test_install_removes_an_earlier_runs_partial_download(
+    server_image: str, release_site: ReleaseSite, tmp_path: Path
+) -> None:
+    serve_for_every_platform(release_site)
+    partial = installed(tmp_path).parent / ".claude-download.AbC123"
+    partial.parent.mkdir(parents=True)
+    partial.parent.chmod(0o777)
+    partial.write_bytes(b"half a binary")
+    partial.chmod(0o666)
+
+    result = install(server_image, release_site, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert sorted(path.name for path in installed(tmp_path).parent.iterdir()) == ["claude"]
+
+
 def test_install_reports_a_failed_download(server_image: str, release_site: ReleaseSite, tmp_path: Path) -> None:
     result = install(server_image, release_site, tmp_path)
 

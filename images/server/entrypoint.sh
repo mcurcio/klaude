@@ -14,6 +14,8 @@
 #                                              (default {}); each is registered at user scope on every start
 #   GH_TOKEN                                   optional; when non-empty, git's https://github.com credential
 #                                              helper reads it from the environment (never written to disk)
+#   GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>,      optional; git's own; the entrypoint appends its credential helper
+#   GIT_CONFIG_VALUE_<n>                       entries after any already set
 #   GIT_AUTHOR_*, GIT_COMMITTER_*              optional; git reads them itself
 #   PATH                                       set by the image; holds the installed `claude`
 #
@@ -22,15 +24,18 @@
 #   2. Create $HOME/$KLAUDE_WORKSPACE_DIR and $HOME/.claude.
 #   3. Declare workspace trust: projects["$HOME/$KLAUDE_WORKSPACE_DIR"].hasTrustDialogAccepted = true in
 #      $HOME/.claude.json, only when missing, through a temporary file renamed into place; every other key kept.
-#   4. When GH_TOKEN is non-empty, set the credential helper (global git config) that prints
-#      username=x-access-token and password=$GH_TOKEN for `get`, read at use time.
+#   4. When GH_TOKEN is non-empty, give the server's environment (GIT_CONFIG_COUNT/KEY/VALUE, which outrank every
+#      config file) the credential helper list for https://github.com: an empty entry, which drops any helper a
+#      config file on the home volume names (a storing one would write the token to disk), then the helper that
+#      prints username=x-access-token and password=$GH_TOKEN for `get`, read at use time.
 #   5. Wait for setup: run klaude-ready; exit 1 means wait, any other non-zero status exits the entrypoint with
 #      it. Waiting is on file events (inotifywait on $HOME and $HOME/.claude), never a sleep loop; the watch is
 #      established before each check, so a change between the check and the wait is never missed. It logs one
 #      line when it starts waiting (naming the next step) and one when setup is complete.
 #   6. Register each KLAUDE_MCP_SERVERS entry: `claude mcp remove --scope user <name>` (its failure ignored),
 #      then `claude mcp add-json --scope user <name> <json>`. Values may hold ${VAR} references, which Claude
-#      Code expands from the environment when it connects. Servers not in the object are left alone.
+#      Code expands from the environment when it connects. Servers not in the object are left alone. A failed
+#      add-json exits the entrypoint 1, naming the server: the server never runs without a configured MCP server.
 #   7. cd $HOME/$KLAUDE_WORKSPACE_DIR and exec claude remote-control --name "$CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX".
 #
 # The server exits after a lost connection it cannot restore; the kubelet then restarts the container.
@@ -85,15 +90,22 @@ if ! jq -e --arg dir "$workspace" '.projects[$dir].hasTrustDialogAccepted == tru
     mv -f -- "$tmp" "$config"
 fi
 
-# 4. git's credential helper for https://github.com. It names the variable, never its value, so the token is read
-# at use time and never written to the home volume. Without a token, any helper from an earlier start is removed.
-helper_key=credential.https://github.com.helper
+# 4. git's credential helper for https://github.com, in the environment the server and its sessions inherit, not
+# in a config file: nothing on the home volume can then add to it. The empty entry first resets the helper list
+# for github.com, so a helper from ~/.gitconfig (a `store` one would save the token on approval) is never asked.
+# The helper names the variable, never its value, so the token is read at use time.
 if [ -n "${GH_TOKEN:-}" ]; then
+    helper_key=credential.https://github.com.helper
+    n=${GIT_CONFIG_COUNT:-0}
+    case "$n" in
+        '' | *[!0-9]*) fail 2 "GIT_CONFIG_COUNT must be a number" ;;
+    esac
+    export "GIT_CONFIG_KEY_$n=$helper_key" "GIT_CONFIG_VALUE_$n="
+    n=$((n + 1))
     # shellcheck disable=SC2016
-    git config --global --replace-all "$helper_key" \
-        '!f() { test "$1" = get || return 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
-else
-    git config --global --unset-all "$helper_key" 2>/dev/null || true
+    export "GIT_CONFIG_KEY_$n=$helper_key" \
+        "GIT_CONFIG_VALUE_$n="'!f() { test "$1" = get || return 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+    export GIT_CONFIG_COUNT=$((n + 1))
 fi
 
 # 5. Wait for the one-time setup, on file events. One inotifywait monitor runs for the whole wait and is
@@ -134,7 +146,8 @@ while [ "$i" -lt "$count" ]; do
     name=$(jq -nr --argjson servers "$mcp_servers" --argjson i "$i" '$servers | keys_unsorted[$i]')
     entry=$(jq -nc --argjson servers "$mcp_servers" --arg name "$name" '$servers[$name]')
     claude mcp remove --scope user "$name" >/dev/null 2>&1 || true
-    claude mcp add-json --scope user "$name" "$entry"
+    claude mcp add-json --scope user "$name" "$entry" ||
+        fail 1 "could not register MCP server $name (claude mcp add-json's message is above)"
     i=$((i + 1))
 done
 
