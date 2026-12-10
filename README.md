@@ -1,2 +1,163 @@
 # klaude
-Claude Code on Kubernetes - a Remote Control server image, a control API sidecar with a sign-in page, and a Helm chart to deploy them.
+
+Claude Code on Kubernetes. klaude runs [Claude Code](https://docs.claude.com/en/docs/claude-code/overview)'s
+Remote Control server in a pod, so you can drive coding sessions on your cluster from the Claude apps. It ships:
+
+- **the server image** (`ghcr.io/mcurcio/klaude-server`): the runtime for `claude remote-control` (git, tini, the
+  start and ready scripts, and the install step that fetches Claude Code);
+- **the control API image** (`ghcr.io/mcurcio/klaude-api`): a small sidecar that reports whether the server's
+  one-time setup is done, as a status route and Prometheus metrics, and can serve a sign-in page;
+- **the Helm chart** (`oci://ghcr.io/mcurcio/charts/klaude`): the pod, its home volume, a Service and a
+  NetworkPolicy.
+
+One version names all three: a release `X.Y.Z` publishes both images at tag `X.Y.Z` and the chart at version
+`X.Y.Z`, and the chart's image tags default to it.
+
+> **Unofficial.** klaude is an independent project, not affiliated with or endorsed by Anthropic. Claude Code is
+> Anthropic's software, used under Anthropic's own terms. No klaude image contains it: when the pod starts, it
+> downloads the pinned Claude Code release from Anthropic's release site and checks its SHA-256 before running it.
+
+## How the pod works
+
+```
+ install (init container)      api (native sidecar)               server
+ ------------------------      --------------------               ------
+ download Claude Code    --->  serve /healthz, status,      --->  wait until the one-time setup is done,
+ check its SHA-256             metrics (and the sign-in           then `claude remote-control`
+ place it on a read-only       page, when enabled)                in the workspace
+ shared volume
+```
+
+1. **install** downloads `claudeCode.version` for the node's architecture, checks it against
+   `claudeCode.sha256`, and places it on a volume that both other containers mount read-only.
+2. **api** starts as a native sidecar (Kubernetes 1.29 or later), so it runs for the pod's whole life.
+3. **server** prepares the home (the workspace directory, its trust, git's credential helper), waits until the
+   one-time setup is done, registers the configured MCP servers and runs `claude remote-control`.
+
+The pod is **Ready when the API answers**, signed in or not. Whether the one-time setup is done (signed in, Remote
+Control enabled, the workspace trusted) is its own signal: the API's status route and the `klaude_setup_ready`
+metric. A fresh install is therefore Ready while signed out, and `helm install --wait` succeeds before anyone
+signs in.
+
+## Quickstart
+
+```bash
+helm install klaude oci://ghcr.io/mcurcio/charts/klaude --version <version> -n klaude --create-namespace
+```
+
+Pick `<version>` from the [releases](https://github.com/mcurcio/klaude/releases). The chart creates a 20 GiB
+volume for the server's home (its login, settings and workspace) on your default StorageClass; set
+`persistence.existingClaim` to use your own.
+
+### First sign-in
+
+The sign-in page is off by default, so sign in once from a shell in the server container:
+
+```bash
+kubectl exec -it deploy/klaude -n klaude -c server -- claude auth login
+```
+
+Open the link it prints, approve it with your claude.ai account, and paste the code back. The login is stored on
+the home volume and survives restarts.
+
+### Finishing the setup
+
+Remote Control asks once, interactively, whether to enable it ("Enable Remote Control?"). The server waits until
+that question has been answered, so answer it once by hand:
+
+```bash
+kubectl exec -it deploy/klaude -n klaude -c server -- claude remote-control
+```
+
+Answer yes, then stop it with Ctrl-C. The waiting server notices the change and starts Remote Control on its own;
+the session shows up in the Claude apps. The server declares the workspace's trust when it starts, so there is
+normally nothing more to do. `GET /api/v1/status` names any step still needed (`next_step`).
+
+## Enabling the sign-in page
+
+With `api.signIn.enabled: true`, the API serves a page that starts `claude auth login`, shows its link and takes
+the pasted code. It is **off by default** for a reason: **whoever approves that link with their claude.ai
+account controls the server**, and with it everything the server can reach (its git token, its MCP servers, its
+checkouts). Enable it only behind your own authentication:
+
+- put an authenticating proxy (for example oauth2-proxy, or an ingress or gateway that signs users in with your
+  OIDC identity provider) in front of the klaude Service, and
+- set `networkPolicy.apiFrom` so that only that proxy reaches the API port.
+
+The chart renders no Ingress or route: how the page is exposed is your installation's choice. A NetworkPolicy is
+only as good as your network plugin's support for it.
+
+## Status and metrics
+
+| Where | What |
+|---|---|
+| `GET /healthz` (API port, default 8080; the Service's port 80) | `{"status":"ok"}`: the pod's readiness. Runs nothing. |
+| `GET /api/v1/status` (API port) | `{"setup": {"ready": bool, "next_step": "login" \| "remote-control" \| "workspace-trust" \| null}}`, plus the current sign-in attempt when the sign-in page is enabled |
+| `GET /metrics` (metrics port, default 9090) | Prometheus text; the setup is checked once per scrape |
+
+The metrics:
+
+- `klaude_setup_ready{next_step="..."}`: 1 when the one-time setup is done (`next_step=""`), 0 while a step is
+  still needed (`next_step` names it). Absent when the check failed.
+- `klaude_setup_check_success`: 1 when the scrape's setup check answered, 0 when it failed.
+
+Set `metrics.podMonitor.enabled: true` for a Prometheus Operator PodMonitor, and admit your Prometheus with
+`networkPolicy.metricsFrom`. The chart ships no alert rules; an alert on "not set up" could read, for example:
+
+```
+max_over_time(klaude_setup_ready[15m]) == 0 or max_over_time(klaude_setup_check_success[15m]) == 0
+```
+
+The full HTTP reference is [docs/api.md](docs/api.md).
+
+## Upgrading Claude Code
+
+Each klaude release defaults to the Claude Code version it was tested with. To run another one, set the version
+and both checksums, which Anthropic publishes in the release's `manifest.json`:
+
+```bash
+v=<claude code version>
+curl -fsSL "https://downloads.claude.ai/claude-code-releases/$v/manifest.json" \
+  | jq -r '.platforms["linux-x64"].checksum, .platforms["linux-arm64"].checksum'
+```
+
+```yaml
+claudeCode:
+  version: "<claude code version>"
+  sha256:
+    amd64: <the linux-x64 checksum>
+    arm64: <the linux-arm64 checksum>
+```
+
+The pod restarts with the new version on the next `helm upgrade`. Claude Code's own auto-updater is turned off:
+the pinned, checked binary is the only one that runs.
+
+## Security model
+
+- **The trust boundary is the API.** The sessions can write the home volume, so the API trusts nothing on it: it
+  runs from a read-only root filesystem, with an isolated Python interpreter, and reads the home only as data. A
+  sign-in link is shown only when it points at Anthropic's own sign-in hosts.
+- **In-pod callers reach the API unauthenticated.** Containers in a pod share one network namespace, and a
+  NetworkPolicy does not apply inside the pod: the server's sessions can call the API on localhost. Today's
+  routes give them little (a sign-in cannot start while signed in), but weigh it before you add routes.
+- **The sign-in page is the sensitive part.** See [Enabling the sign-in page](#enabling-the-sign-in-page).
+- Both containers run as UID/GID 10001 with no capabilities and no privilege escalation; the pod mounts no
+  service-account token.
+- Claude Code is downloaded at start and checked against `claudeCode.sha256`; on a mismatch the install step
+  fails and the pod does not start.
+
+Report a vulnerability as [SECURITY.md](SECURITY.md) says.
+
+## Configuration
+
+Every chart value, with its default, is in [charts/klaude/README.md](charts/klaude/README.md); the chart's
+`values.schema.json` refuses unknown keys.
+
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Licence
+
+klaude is released under the [MIT licence](LICENSE). Claude Code is not part of klaude and is covered by
+Anthropic's own terms.
