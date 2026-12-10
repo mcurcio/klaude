@@ -21,5 +21,34 @@
 # A missing or unparsable file counts as its step not done (exit 1), never as an error.
 set -eu
 
-echo "klaude-ready: not implemented" >&2
-exit 2
+invalid() {
+    echo "klaude-ready: $1" >&2
+    exit 2
+}
+
+case ${HOME:-} in
+    /*) ;;
+    *) invalid "HOME must be set to an absolute path" ;;
+esac
+# One or more '/'-separated segments, none starting with '.', so no '..' and no leading '/'. jq's \A and \z
+# anchor the whole value (a newline cannot slip a second line past them).
+jq -ne --arg dir "${KLAUDE_WORKSPACE_DIR:-}" \
+    '$dir | test("\\A[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*\\z")' >/dev/null ||
+    invalid "KLAUDE_WORKSPACE_DIR must be a relative path of [A-Za-z0-9._-] segments, none starting with '.'"
+
+credentials="$HOME/.claude/.credentials.json"
+config="$HOME/.claude.json"
+
+# Each check is one jq test on one file; a missing or unparsable file fails it like a false answer.
+not_done() {
+    echo "$1"
+    exit 1
+}
+
+jq -e '.claudeAiOauth.refreshToken | type == "string" and length > 0' "$credentials" >/dev/null 2>&1 ||
+    not_done login
+jq -e '.remoteDialogSeen == true' "$config" >/dev/null 2>&1 ||
+    not_done remote-control
+jq -e --arg dir "$HOME/$KLAUDE_WORKSPACE_DIR" '.projects[$dir].hasTrustDialogAccepted == true' \
+    "$config" >/dev/null 2>&1 ||
+    not_done workspace-trust

@@ -36,5 +36,108 @@
 # The server exits after a lost connection it cannot restore; the kubelet then restarts the container.
 set -eu
 
-echo "klaude-entrypoint: not implemented" >&2
-exit 2
+log() {
+    echo "klaude-entrypoint: $*"
+}
+
+fail() {
+    status=$1
+    shift
+    echo "klaude-entrypoint: $*" >&2
+    exit "$status"
+}
+
+# Run klaude-ready; sets next_step (its output) and returns its status.
+check_setup() {
+    if next_step=$(klaude-ready); then
+        return 0
+    else
+        return $?
+    fi
+}
+
+# 1. Validate. klaude-ready holds the workspace path rule (exit 2, naming the variable, when it is invalid).
+[ -n "${CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX:-}" ] ||
+    fail 2 "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX must be set"
+status=0
+check_setup || status=$?
+[ "$status" -ne 2 ] || fail 2 "invalid environment (see klaude-ready's message above)"
+mcp_servers=${KLAUDE_MCP_SERVERS:-}
+[ -n "$mcp_servers" ] || mcp_servers='{}'
+jq -ne --argjson servers "$mcp_servers" '$servers | type == "object"' >/dev/null 2>&1 ||
+    fail 2 "KLAUDE_MCP_SERVERS must be a JSON object"
+
+# 2. The workspace and Claude Code's settings directory.
+workspace="$HOME/$KLAUDE_WORKSPACE_DIR"
+config="$HOME/.claude.json"
+mkdir -p -- "$workspace" "$HOME/.claude"
+
+# 3. Workspace trust, declared: the entry Claude Code itself writes when someone accepts its trust prompt for the
+# directory (trust is inherited by subdirectories). Written only when missing, atomically, keeping every other key.
+if ! jq -e --arg dir "$workspace" '.projects[$dir].hasTrustDialogAccepted == true' "$config" >/dev/null 2>&1; then
+    tmp=$(mktemp "$config.XXXXXX")
+    if [ -s "$config" ]; then
+        jq --arg dir "$workspace" '.projects[$dir].hasTrustDialogAccepted = true' "$config" >"$tmp" ||
+            { rm -f -- "$tmp"; fail 1 "$config is not valid JSON; trust for $workspace not declared"; }
+    else
+        jq -n --arg dir "$workspace" '.projects[$dir].hasTrustDialogAccepted = true' >"$tmp"
+    fi
+    mv -f -- "$tmp" "$config"
+fi
+
+# 4. git's credential helper for https://github.com. It names the variable, never its value, so the token is read
+# at use time and never written to the home volume. Without a token, any helper from an earlier start is removed.
+helper_key=credential.https://github.com.helper
+if [ -n "${GH_TOKEN:-}" ]; then
+    # shellcheck disable=SC2016
+    git config --global --replace-all "$helper_key" \
+        '!f() { test "$1" = get || return 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+else
+    git config --global --unset-all "$helper_key" 2>/dev/null || true
+fi
+
+# 5. Wait for the one-time setup, on file events. One inotifywait monitor runs for the whole wait and is
+# established before each check after the first, so a change made while a check runs still queues an event.
+# Every event triggers one more check, which is cheap and reads files only.
+if [ "$status" -ne 0 ]; then
+    [ "$status" -eq 1 ] || exit "$status"
+    events_dir=$(mktemp -d)
+    mkfifo "$events_dir/events"
+    inotifywait -m -e close_write,moved_to,create,delete --format '%e %w%f' "$HOME" "$HOME/.claude" \
+        >"$events_dir/events" 2>&1 &
+    watcher=$!
+    exec 3<"$events_dir/events"
+    rm -rf -- "$events_dir"
+    while IFS= read -r line <&3; do
+        [ "$line" != "Watches established." ] || break
+    done
+    [ "${line:-}" = "Watches established." ] || fail 1 "could not watch $HOME for setup changes"
+
+    log "waiting for setup (next step: $next_step)"
+    while :; do
+        status=0
+        check_setup || status=$?
+        [ "$status" -ne 0 ] || break
+        [ "$status" -eq 1 ] || exit "$status"
+        IFS= read -r line <&3 || fail 1 "the watch on $HOME for setup changes ended"
+    done
+    kill "$watcher" 2>/dev/null || true
+    exec 3<&-
+fi
+log "setup complete"
+
+# 6. MCP servers, registered at user scope on every start. Each entry is passed as JSON, its ${VAR} references
+# literal, for Claude Code to expand from the environment when it connects.
+count=$(jq -n --argjson servers "$mcp_servers" '$servers | length')
+i=0
+while [ "$i" -lt "$count" ]; do
+    name=$(jq -nr --argjson servers "$mcp_servers" --argjson i "$i" '$servers | keys_unsorted[$i]')
+    entry=$(jq -nc --argjson servers "$mcp_servers" --arg name "$name" '$servers[$name]')
+    claude mcp remove --scope user "$name" >/dev/null 2>&1 || true
+    claude mcp add-json --scope user "$name" "$entry"
+    i=$((i + 1))
+done
+
+# 7. The Remote Control server, in the workspace.
+cd -- "$workspace"
+exec claude remote-control --name "$CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"
