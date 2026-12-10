@@ -5,6 +5,7 @@
 #
 # Installs the chart with tests/chart/kind/values.yaml and checks, while the server is signed out:
 #   - the pod becomes Ready (readiness is the API serving, not the sign-in);
+#   - the Service's EndpointSlice holds the pod with its port resolved to api.port (the API is a native sidecar);
 #   - `claude --version` in the server starts with the chart's Claude Code version, and the binary is read-only;
 #   - the API's status says the next step is login and carries no sign-in attempt; the sign-in route is off (404);
 #   - the metrics say klaude_setup_ready{next_step="login"} 0 and klaude_setup_check_success 1;
@@ -93,12 +94,27 @@ helm install "$release" "$chart" \
 values=$(helm get values "$release" --namespace "$namespace" --all --output json)
 version=$(jq -r '.claudeCode.version' <<<"$values")
 api_port=$(jq -r '.service.port' <<<"$values")
+api_target_port=$(jq -r '.api.port' <<<"$values")
 metrics_port=$(jq -r '.metrics.port' <<<"$values")
 claim=$(jq -r '.persistence.existingClaim // ""' <<<"$values")
 [[ -n "$claim" ]] || claim="$release-home"
 
 kubectl -n "$namespace" wait pod -l "app.kubernetes.io/instance=$release" --for=condition=Ready --timeout=60s
 echo "ok: pod Ready while signed out"
+
+# The endpoints, not a port-forward (which bypasses them): the Service must resolve to the API's port on the pod.
+# The endpoint controller follows readiness within moments: allow it 30 s.
+# shellcheck disable=SC2016 # $p is jq's variable, not the shell's
+endpoint_ports='[.items[] | select((.endpoints // []) | length > 0) | .ports // [] | .[]
+  | select(.name == "http" and .port == $p)] | length'
+for _ in $(seq 30); do
+  slices=$(kubectl -n "$namespace" get endpointslices -l "kubernetes.io/service-name=$release" -o json)
+  [[ $(jq --argjson p "$api_target_port" "$endpoint_ports" <<<"$slices") -ge 1 ]] && break
+  sleep 1
+done
+[[ $(jq --argjson p "$api_target_port" "$endpoint_ports" <<<"$slices") -ge 1 ]] \
+  || fail "the Service has no endpoint on port http=$api_target_port: $slices"
+echo "ok: the Service's endpoints carry the API port $api_target_port"
 
 installed=$(kubectl -n "$namespace" exec "deploy/$release" -c server -- claude --version)
 [[ "$installed" == "$version"* ]] || fail "claude --version is '$installed', expected $version"

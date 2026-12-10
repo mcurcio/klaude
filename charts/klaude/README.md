@@ -21,14 +21,16 @@ order:
    right to redistribute it, so every pod start downloads it.
 2. **api** (native sidecar, API image): health, setup status and metrics. The pod is Ready when the API
    serves, signed in or not: whether the server is signed in is the API's status (`/api/v1/status`) and the
-   `klaude_setup_ready` metric, never readiness. It mounts the home read-only unless the sign-in routes are on.
+   `klaude_setup_ready` metric, never readiness. The Service publishes the pod's address even while the pod is
+   not Ready (`publishNotReadyAddresses`), so the API stays reachable while the server container restarts. It mounts the home read-only unless the sign-in routes are on.
 3. **server** (server image): prepares the home, waits until the one-time setup is done, then runs
    `claude remote-control` in the workspace. It has no probes: it exits on a connection it cannot restore and
    the kubelet restarts it. It mounts the Claude Code binary read-only.
 
 All three run as UID/GID 10001 without privilege escalation and with every capability dropped; install and api
 have read-only root filesystems. The pod gets no service-account token. The home is a PVC, kept when the
-release is uninstalled.
+release is uninstalled; a new release of the same name reuses it only through
+`persistence.existingClaim=<release>-home`.
 
 ## Signing in
 

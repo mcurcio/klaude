@@ -1,6 +1,20 @@
 {{- $fullname := include "klaude.fullname" . }}
 {{- $hostname := include "klaude.hostname" . }}
 {{- $signIn := .Values.api.signIn.enabled }}
+{{- /* The API refuses to start with one port for both listeners: refuse the values instead of a pod never Ready. */}}
+{{- if eq (int .Values.api.port) (int .Values.metrics.port) }}
+{{- fail "api.port and metrics.port must differ: the API serves its routes and its metrics on separate ports" }}
+{{- end }}
+{{- /* The server env the chart sets: server.extraEnv comes last, so a duplicate would silently win over it. */}}
+{{- $chartEnv := list "KLAUDE_WORKSPACE_DIR" "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX" "KLAUDE_MCP_SERVERS" }}
+{{- if .Values.git.authorName }}{{ $chartEnv = concat $chartEnv (list "GIT_AUTHOR_NAME" "GIT_COMMITTER_NAME") }}{{ end }}
+{{- if .Values.git.authorEmail }}{{ $chartEnv = concat $chartEnv (list "GIT_AUTHOR_EMAIL" "GIT_COMMITTER_EMAIL") }}{{ end }}
+{{- if .Values.git.tokenSecret.name }}{{ $chartEnv = concat $chartEnv (list "GH_TOKEN" "GITHUB_TOKEN") }}{{ end }}
+{{- range .Values.server.extraEnv }}
+{{- if has .name $chartEnv }}
+{{- fail (printf "server.extraEnv must not set %s: the chart sets it (use the matching chart value)" .name) }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

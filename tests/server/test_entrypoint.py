@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.server.conftest import CLAUDE_DIR, HOME, run
+from tests.server.conftest import CLAUDE_DIR, HOME, run, write_executable
 
 pytestmark = pytest.mark.docker
 
@@ -153,6 +153,49 @@ def test_entrypoint_declares_trust_and_keeps_other_settings(start_server: StartS
         "projects": {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}},
     }
     assert server.sh(f"test -d {HOME}/{WORKSPACE}").returncode == 0
+
+
+def test_entrypoint_leaves_an_already_trusted_config_untouched(start_server: StartServer) -> None:
+    config = {"remoteDialogSeen": True, "projects": {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}}}
+    identity = f"stat -c '%i %Y' {HOME}/.claude.json"
+    server = start_server(setup=f"{set_up_home(config)}\n{identity} >{HOME}/before")
+
+    started(server)
+
+    assert server.sh(f"cat {HOME}/.claude.json").stdout == json.dumps(config)
+    assert server.sh(identity).stdout == server.sh(f"cat {HOME}/before").stdout
+
+
+# A klaude-ready stand-in on the stub directory (first on the image's PATH): `login` until $HOME/fail exists,
+# then the status that file holds.
+STUB_READY = """#!/bin/sh
+if [ -e "$HOME/fail" ]; then
+    exit "$(cat "$HOME/fail")"
+fi
+echo login
+exit 1
+"""
+
+
+def test_entrypoint_exits_with_a_ready_failure_at_start(server_image: str, stub_claude_dir: Path) -> None:
+    write_executable(stub_claude_dir / "bin" / "klaude-ready", "#!/bin/sh\nexit 3\n")
+
+    result = run(server_image, "klaude-entrypoint", env=BASE_ENV, volumes={stub_claude_dir: f"{CLAUDE_DIR}:ro"})
+
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "waiting for setup" not in result.stdout
+
+
+def test_entrypoint_exits_with_a_ready_failure_while_waiting(start_server: StartServer, stub_claude_dir: Path) -> None:
+    write_executable(stub_claude_dir / "bin" / "klaude-ready", STUB_READY)
+    server = start_server()
+    assert wait_until(lambda: True if WAITING_FOR_LOGIN in server.logs() else None, timeout=20), server.logs()
+
+    assert server.sh(f"echo 4 >{HOME}/fail.tmp && mv {HOME}/fail.tmp {HOME}/fail").returncode == 0
+
+    waited = subprocess.run(["docker", "wait", server.name], capture_output=True, text=True, timeout=20, check=True)
+    assert waited.stdout.strip() == "4", server.logs()
+    assert server.remote_control_call() is None
 
 
 def test_entrypoint_registers_each_mcp_server(start_server: StartServer) -> None:

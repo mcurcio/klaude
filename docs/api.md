@@ -84,6 +84,7 @@ own sign-in in front of the API.
 
 | Status | Code | When |
 |---|---|---|
+| 403 | `bad_host` | The request came from the pod's loopback (kubectl port-forward, an in-pod caller) and its `Host` is not `localhost` or a loopback address: a DNS-rebinding page sends its own name |
 | 404 | `not_found` | No route has this path |
 | 405 | `method_not_allowed` | The path exists for other methods (listed in `Allow`) |
 | 500 | `internal_error` | An unexpected failure; the log names its type |

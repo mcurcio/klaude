@@ -37,7 +37,9 @@ One version names all three: a release `X.Y.Z` publishes both images at tag `X.Y
 The pod is **Ready when the API answers**, signed in or not. Whether the one-time setup is done (signed in, Remote
 Control enabled, the workspace trusted) is its own signal: the API's status route and the `klaude_setup_ready`
 metric. A fresh install is therefore Ready while signed out, and `helm install --wait` succeeds before anyone
-signs in.
+signs in. While the server container restarts (it exits on a connection it cannot restore) the pod is briefly not
+Ready; the Service publishes the pod's address anyway (`publishNotReadyAddresses`), so the API stays reachable
+then too.
 
 ## Quickstart
 
@@ -48,6 +50,10 @@ helm install klaude oci://ghcr.io/mcurcio/charts/klaude --version <version> -n k
 Pick `<version>` from the [releases](https://github.com/mcurcio/klaude/releases). The chart creates a 20 GiB
 volume for the server's home (its login, settings and workspace) on your default StorageClass; set
 `persistence.existingClaim` to use your own.
+
+The home volume is kept when you `helm uninstall` (it holds the login). A new release of the same name cannot
+adopt it: reinstall with `--set persistence.existingClaim=<release>-home` (`klaude-home` above), or delete the
+claim first to start fresh.
 
 ### First sign-in
 
@@ -140,6 +146,11 @@ the pinned, checked binary is the only one that runs.
 - **In-pod callers reach the API unauthenticated.** Containers in a pod share one network namespace, and a
   NetworkPolicy does not apply inside the pod: the server's sessions can call the API on localhost. Today's
   routes give them little (a sign-in cannot start while signed in), but weigh it before you add routes.
+- **A port-forward is not a way in for other sites.** A request that reaches the API on the pod's loopback, as
+  `kubectl port-forward` does, must name `localhost` or a loopback address as its `Host`; anything else gets 403
+  `bad_host`. That stops a web page whose own name was re-pointed at 127.0.0.1 (DNS rebinding) from driving the
+  API through your port-forward. Requests from other addresses (the Service, your proxy) are not judged by
+  their `Host`, so the proxy in front of the sign-in page must do its own authentication.
 - **The sign-in page is the sensitive part.** See [Enabling the sign-in page](#enabling-the-sign-in-page).
 - Both containers run as UID/GID 10001 with no capabilities and no privilege escalation; the pod mounts no
   service-account token.

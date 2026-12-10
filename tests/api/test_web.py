@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+import http.client
 import socket
+import threading
 from contextlib import closing
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
 
-from klaude_api.web import SECURITY_HEADERS, Request, Response, Route, Router, guard_unsafe, serve
+from klaude_api.web import (
+    SECURITY_HEADERS,
+    Request,
+    Response,
+    Route,
+    Router,
+    guard_loopback_host,
+    guard_unsafe,
+    make_server,
+    serve,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -175,6 +187,61 @@ def test_a_get_is_never_guarded() -> None:
         request("GET", "/things/a", {"sec-fetch-site": "cross-site", "content-type": "text/plain"})
     )
     assert response.status is HTTPStatus.OK
+
+
+# --- the loopback Host guard (DNS rebinding through a port-forward) ---------------
+
+
+@pytest.mark.parametrize(
+    "host", ["localhost", "localhost:8080", "LocalHost:8080", "127.0.0.1:8080", "127.0.0.2", "[::1]:8080"]
+)
+@pytest.mark.parametrize("peer", ["127.0.0.1", "::1", "::ffff:127.0.0.1"])
+def test_a_loopback_peer_naming_a_loopback_host_is_allowed(peer: str, host: str) -> None:
+    assert guard_loopback_host(peer, host) is None
+
+
+@pytest.mark.parametrize(
+    "host", ["rebind.attacker.example:8080", "rebind.attacker.example", "10.0.0.5:8080", "localhost.:8080", "", None]
+)
+def test_a_loopback_peer_naming_another_host_is_bad_host(host: str | None) -> None:
+    response = guard_loopback_host("127.0.0.1", host)
+    assert response is not None
+    assert (response.status, response.body) == (HTTPStatus.FORBIDDEN, b'{"error":"bad_host"}')
+
+
+def test_another_peer_is_not_judged_by_its_host() -> None:
+    assert guard_loopback_host("10.1.2.3", "klaude.example.test") is None
+
+
+@pytest.mark.parametrize(("method", "path"), [("GET", "/things/a"), ("POST", "/things/a/do")])
+def test_a_rebinding_shaped_request_through_the_loopback_is_refused(method: str, path: str) -> None:
+    """Origin == Host == the attacker's rebound name, on a GET and on a guarded POST."""
+    lines: list[str] = []
+    server = make_server(ROUTER, host="127.0.0.1", port=0, log=lines.append)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+
+        def call(host: str) -> int:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                headers = {
+                    "Host": host,
+                    "Origin": f"http://{host}",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Content-Type": "application/json",
+                }
+                conn.request(method, path, body=b"{}" if method == "POST" else None, headers=headers)
+                return conn.getresponse().status
+            finally:
+                conn.close()
+
+        assert call(f"rebind.attacker.example:{port}") == HTTPStatus.FORBIDDEN
+        assert call(f"localhost:{port}") == HTTPStatus.OK
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 # --- serve -----------------------------------------------------------------------

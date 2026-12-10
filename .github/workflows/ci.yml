@@ -109,11 +109,23 @@ jobs:
 
   # The Helm chart: tests/chart (helm template assertions), `helm lint` and kubeconform for every ci/ values file,
   # chart-testing's lint, and, when the chart, the images or the install changed, an install on kind with both
-  # images built from this commit (tests/chart/kind/install.sh).
+  # images built from this commit (tests/chart/kind/install.sh). Two legs: kind's default node image, and the chart's
+  # kubeVersion floor (1.29, the first with native sidecars), where Kubernetes' own behaviour around a native sidecar
+  # differs (a named Service targetPort, for one, resolves against init-container ports only from 1.33).
   chart:
-    name: Helm chart
+    name: Helm chart${{ matrix.floor && ' (Kubernetes 1.29 floor)' || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - floor: false
+          # The newest kind release that publishes a 1.29 node image, with that image by digest.
+          - floor: true
+            kind_version: v0.27.0
+            node_image: kindest/node:v1.29.14@sha256:8703bd94ee24e51b778d5556ae310c6c0fa67d761fae6379c8e0bb480e6fea29
+            kubectl_version: v1.29.14
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -187,12 +199,14 @@ jobs:
           load: true
           tags: klaude-api:kind
           cache-from: type=gha,scope=api
-      # kind's default node image (kind v0.33.0 here) is newer than the chart's kubeVersion floor, 1.29 (native
-      # sidecars).
+      # Empty inputs (the default leg) keep the action's defaults: kind v0.33.0 and its default node image.
       - if: steps.changed.outputs.install == 'true'
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           cluster_name: chart
+          version: ${{ matrix.kind_version }}
+          node_image: ${{ matrix.node_image }}
+          kubectl_version: ${{ matrix.kubectl_version }}
       - name: Install the chart on kind
         if: steps.changed.outputs.install == 'true'
         run: |
@@ -354,7 +368,9 @@ jobs:
           tags: ${{ steps.meta-server.outputs.tags }}
           build-args: VERSION=${{ env.VERSION || github.sha }}
           provenance: mode=max
-          cache-from: type=gha,scope=server
+          # No build cache: the test jobs write the GitHub Actions cache while running downloaded code, so a release
+          # never reuses a layer they could have touched.
+          no-cache: true
       - name: API image tags
         id: meta-api
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -375,7 +391,9 @@ jobs:
           tags: ${{ steps.meta-api.outputs.tags }}
           build-args: VERSION=${{ env.VERSION || github.sha }}
           provenance: mode=max
-          cache-from: type=gha,scope=api
+          # No build cache: the test jobs write the GitHub Actions cache while running downloaded code, so a release
+          # never reuses a layer they could have touched.
+          no-cache: true
 
   # The Helm chart, on a release only: packaged from the tagged commit with the release's version as both the chart
   # version and the appVersion (Chart.yaml keeps the 0.0.0 placeholders; nothing is committed back), and pushed as an

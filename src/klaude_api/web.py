@@ -4,11 +4,15 @@ The router gives every route 404/405, the cross-site guard on every method
 outside SAFE_METHODS, the body limit, the security headers and one log line
 per request. It does not authenticate: the guard is CSRF defence only, and
 who can reach the server is decided outside it (a network policy, the
-installer's authenticating proxy). It never logs a path's query or a body.
+installer's authenticating proxy). A request from the pod's loopback (kubectl
+port-forward, an in-pod caller) must also name a loopback Host, which stops a
+DNS-rebinding page from reaching the API through a port-forward. It never logs
+a path's query or a body.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import sys
@@ -29,6 +33,7 @@ __all__ = [
     "Response",
     "Route",
     "Router",
+    "guard_loopback_host",
     "guard_unsafe",
     "make_server",
     "serve",
@@ -203,6 +208,35 @@ def guard_unsafe(request: Request) -> Response | None:
     return None
 
 
+def _is_loopback(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+def guard_loopback_host(peer: str, host: str | None) -> Response | None:
+    """DNS-rebinding defence for the pod's loopback. None allows.
+
+    A request from a loopback peer (kubectl port-forward connects there, as do
+    in-pod callers) must carry a Host of localhost or a loopback address, any
+    port: a page whose own name was rebound to 127.0.0.1 sends its own name.
+    403 bad_host otherwise. A request from any other peer is not judged here.
+    """
+    if not _is_loopback(peer):
+        return None
+    try:
+        name = urlsplit(f"//{host}").hostname if host else None
+    except ValueError:
+        name = None
+    if name is not None and (name == "localhost" or _is_loopback(name)):
+        return None
+    return Response.error(HTTPStatus.FORBIDDEN, "bad_host")
+
+
 def _handler_class(router: Router, log: Callable[[str], None]) -> type[BaseHTTPRequestHandler]:
     class _Handler(BaseHTTPRequestHandler):
         timeout = _SOCKET_TIMEOUT_S
@@ -214,6 +248,11 @@ def _handler_class(router: Router, log: Callable[[str], None]) -> type[BaseHTTPR
 
         def _handle(self) -> None:
             method = self.command
+            refused = guard_loopback_host(self.client_address[0], self.headers.get("Host"))
+            if refused is not None:
+                self.close_connection = True
+                self._send(method, _secured(refused), "-")
+                return
             body = self._read_body(method)
             if isinstance(body, Response):
                 self._send(method, _secured(body), "-")

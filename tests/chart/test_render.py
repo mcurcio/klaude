@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 
-from tests.chart.conftest import CHART, by_kind, render
+from tests.chart.conftest import CHART, by_kind, render, render_error
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -173,8 +173,49 @@ def test_volumes() -> None:
 def test_service_targets_the_api() -> None:
     (service,) = by_kind(render(), "Service")
     assert service["spec"]["type"] == "ClusterIP"
-    assert service["spec"]["ports"] == [{"name": "http", "port": 80, "targetPort": "http", "protocol": "TCP"}]
+    assert service["spec"]["ports"] == [{"name": "http", "port": 80, "targetPort": 8080, "protocol": "TCP"}]
     assert service["spec"]["selector"] == {"app.kubernetes.io/name": "klaude", "app.kubernetes.io/instance": "t"}
+
+
+def test_service_target_port_is_the_api_port_number() -> None:
+    """A number: before 1.33 a named targetPort never resolves against a native sidecar's ports."""
+    (service,) = by_kind(render({"api": {"port": 8181}}), "Service")
+    (port,) = service["spec"]["ports"]
+    assert type(port["targetPort"]) is int
+    assert port["targetPort"] == 8181
+    api = _container(_pod(render({"api": {"port": 8181}})), "api")
+    assert {"name": "http", "containerPort": 8181, "protocol": "TCP"} in api["ports"]
+
+
+def test_service_publishes_the_pod_while_not_ready() -> None:
+    """The API stays reachable while the server container restarts (pod readiness needs every container)."""
+    (service,) = by_kind(render(), "Service")
+    assert service["spec"]["publishNotReadyAddresses"] is True
+
+
+def test_one_port_for_api_and_metrics_is_refused() -> None:
+    assert "api.port and metrics.port must differ" in render_error({"metrics": {"port": 8080}})
+
+
+@pytest.mark.parametrize(
+    ("values", "name"),
+    [
+        ({}, "KLAUDE_WORKSPACE_DIR"),
+        ({}, "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"),
+        ({}, "KLAUDE_MCP_SERVERS"),
+        ({"git": {"authorName": "alice"}}, "GIT_COMMITTER_NAME"),
+        ({"git": {"authorEmail": "alice@example.com"}}, "GIT_AUTHOR_EMAIL"),
+        ({"git": {"tokenSecret": {"name": "gh", "key": "pat"}}}, "GH_TOKEN"),
+    ],
+)
+def test_extra_env_cannot_override_what_the_chart_sets(values: dict[str, object], name: str) -> None:
+    error = render_error({**values, "server": {"extraEnv": [{"name": name, "value": "x"}]}})
+    assert f"server.extraEnv must not set {name}" in error
+
+
+def test_extra_env_may_set_a_git_name_the_chart_leaves_unset() -> None:
+    server = _container(_pod(render({"server": {"extraEnv": [{"name": "GH_TOKEN", "value": "x"}]}})), "server")
+    assert server["env"][-1] == {"name": "GH_TOKEN", "value": "x"}
 
 
 # -- A5: persistence -------------------------------------------------------------------
