@@ -159,6 +159,8 @@ ends, never on a timer. So:
   clone runs. Without `repositories` neither metric exists. A record that is not readable gives no sample.
 - `klaude_repository_ready` stays 0 after you have fixed the cause, until the next session starts in that repository. An
   outage shows only once a session has run into it.
+- `klaude_kept_sessions` keeps its old count after you push or delete kept work by hand, until a session in that
+  repository starts or ends. `klaude-checkout kept <repository>` shows what is kept now.
 - The sessions run as the same user as klaude and can write these records. Do not base a security decision on them.
 
 The chart ships no alert rules. Two examples:

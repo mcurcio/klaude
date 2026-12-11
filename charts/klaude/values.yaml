@@ -5,8 +5,9 @@
 nameOverride: ""
 fullnameOverride: ""
 
-# The server's name: the machine name Remote Control shows (the pod's hostname). A template: {version} (Claude Code's), {release} and {namespace} are filled in, dots as dashes,
-# for example "klaude-{version}". The result must be a DNS label: lower case, at most 63 characters.
+# The server's name: the machine name Remote Control shows (the pod's hostname). A template: {version} (Claude Code's),
+# {release} and {namespace} are filled in, dots as dashes, for example "klaude-{version}". The result must be a DNS
+# label: lower case, at most 63 characters.
 name: klaude
 
 # The pod's RuntimeClass, for example a VM-isolated runtime's. Empty: the cluster's default.

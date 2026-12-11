@@ -70,7 +70,7 @@ def test_refuses_a_number_of_sessions_out_of_range(sessions: object) -> None:
 
 @pytest.mark.parametrize("sessions", [1, 32])
 def test_accepts_up_to_claude_codes_capacity(sessions: int) -> None:
-    """32 is the most sessions a Remote Control server takes (`--capacity`), and the server opens none of its own."""
+    """32 is Claude Code's default `--capacity`, kept as the chart's cap; the server opens no session of its own."""
     render({"server": {"sessionsPerRepository": sessions}})
 
 

@@ -106,6 +106,24 @@ def test_no_session_is_open_until_someone_starts_one(cli: RealCli) -> None:
     assert cli.sh("ls -A ~/workspace/fresh") == f"session_{session}\n"
 
 
+def test_without_repositories_no_session_is_open_until_someone_starts_one(
+    server_image: str, api_image: str, chart_default_claude: Path, certificates: Path
+) -> None:
+    """The one server in ~/workspace, as with the repositories' servers."""
+    cli = RealCli(server_image, api_image, chart_default_claude, certificates, {})
+    try:
+        workspace = f"{HOME}/workspace"
+        (environment,) = cli.until(lambda: [e for e, d in cli.call("environments").items() if d == workspace])
+
+        session = str(cli.call("start", directory=workspace))
+        # Served: it runs a command, in ~/workspace itself (no folder of its own without a repository).
+        assert f"{workspace}\\n" in cli.ask(session, "pwd")
+
+        assert {s for s, v in cli.call("sessions").items() if v["environment"] == environment} == {session}
+    finally:
+        cli.remove()
+
+
 def test_setup_comes_before_the_first_message_and_a_failure_blocks_it(cli: RealCli) -> None:
     session = cli.start_session("installer")
     cli.call("say", session=session, text="RUN[echo blocked-message]RUN")

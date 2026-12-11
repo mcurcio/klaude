@@ -343,14 +343,22 @@ server:
 
 ## After a restart
 
-An upgrade, a lost node or a lost connection restarts the server, and every open session ends there: as a server stops,
-Claude Code archives its sessions, because no server opens a session by itself
+An upgrade, a lost node or a lost connection restarts the server. When the server is stopped in order (Kubernetes sends
+it SIGTERM, as on an upgrade, a drain or a deleted pod), every open session ends there: as a server stops, Claude Code
+archives its sessions, because no server opens a session by itself
 ([`--no-create-session-in-dir`](https://code.claude.com/docs/en/remote-control#resume-sessions-after-stopping-the-server)).
-A command that was running is lost, and so are Docker's containers and images when the pod was replaced.
+When the server gets no chance to stop (a lost node, a container killed outright), nothing archives the sessions, and
+they may be served again when it starts; that case has not been tested. A command that was running is lost, and so are
+Docker's containers and images when the pod was replaced.
 
 Their work stays on the workspace volume as [kept work](#sessions-and-repositories): a folder with uncommitted files is
 kept, and a branch with commits stays in the shared clone. To pick it up, start a new session and ask it to carry on from
 what `klaude-checkout kept <repository>` lists: the kept folder, or the session's branch, `klaude/session_<id>`.
+
+After an upgrade from 0.4.1 or earlier, the old servers were not started with `--no-create-session-in-dir`, so their
+sessions are probably not archived as they stop: the session each entry had opened by itself, and any session open at the
+upgrade, may stay in the apps with no server behind them. Archive them in the app. This has not been tested with a real
+account.
 
 ## Enabling the sign-in page
 

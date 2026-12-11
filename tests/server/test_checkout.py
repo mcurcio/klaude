@@ -449,6 +449,20 @@ def test_a_message_outside_every_sessions_folder_goes_on_untouched(repository: R
     assert (result.status, result.out, result.err) == (0, "", "")
 
 
+def test_a_message_in_a_sessions_folder_that_is_no_worktree_goes_on_without_setup(pod: Pod) -> None:
+    """Its folder was replaced by hand: nothing to run the setup in, and nothing to claim."""
+    repository = Repository(pod, "touch ~/setup-ran-$REPO")
+    # A number no other test uses: the claims are the pod's, not the repository's.
+    folder = repository.session(4242)
+    repository.sh(f"rm -r {folder} && mkdir {folder} && rm -f /run/klaude/claims/session_4242")
+
+    result = repository.hook("prompt", cwd=folder)
+
+    assert (result.status, result.out, result.err) == (0, "", "")
+    assert not repository.exists(f"{HOME}/setup-ran-{repository.name}")
+    assert not repository.exists("/run/klaude/claims/session_4242")
+
+
 # -- create ------------------------------------------------------------------------------------------------------------
 
 
