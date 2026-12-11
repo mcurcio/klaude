@@ -154,8 +154,12 @@ class Repository:
 
     def impatient(self, limit: str) -> dict[str, str]:
         """The environment for a klaude-checkout that has 2 seconds for this limit of its own."""
-        copy = f"{HOME}/impatient-{limit}"
-        self.sh(f"sed 's/^{limit}=[0-9]*$/{limit}=2/' /usr/local/bin/klaude-checkout >{copy} && chmod +x {copy}")
+        return self.altered(f"s/^{limit}=[0-9]*$/{limit}=2/")
+
+    def altered(self, change: str) -> dict[str, str]:
+        """The environment for a klaude-checkout with this sed command applied to it."""
+        copy = f"{HOME}/altered-{uuid.uuid4().hex}"
+        self.sh(f"sed '{change}' /usr/local/bin/klaude-checkout >{copy} && chmod +x {copy}")
         assert self.run(f"cmp -s {copy} /usr/local/bin/klaude-checkout").returncode == 1
         return {"CHECKOUT": copy}
 
@@ -294,6 +298,26 @@ def test_a_read_only_ignored_folder_does_not_keep_a_clean_session(repository: Re
     repository.session(2)
 
     assert not repository.exists(f"{repository.server}/session_1")
+
+
+def test_a_read_only_session_folder_is_reclaimed(repository: Repository) -> None:
+    folder = repository.session(1)
+    repository.sh(f"chmod a-w {folder}")
+
+    repository.session(2)
+
+    assert not repository.exists(f"{repository.server}/session_1")
+
+
+def test_a_folder_whose_files_git_cannot_list_is_kept(repository: Repository) -> None:
+    folder = repository.session(1)
+    repository.sh(f"cd {folder} && {UNCOMMITTED['in a file marked skip-worktree']}")
+    broken = repository.altered("s/ls-files -v/ls-files --no-such-option/")
+
+    result = repository.hook("create", env=broken, cwd=repository.server, name="bridge-session_2")
+
+    assert "session 1 kept: git could not list its files" in result.err
+    assert repository.sh(f"cat {folder}/README") == "one\nmore\n"
 
 
 def test_a_sparse_checkout_does_not_keep_a_clean_session(repository: Repository) -> None:
@@ -577,6 +601,25 @@ def test_the_reason_names_the_lock_file_a_killed_git_left(repository: Repository
     assert "refs/klaude-head.lock': File exists" in repository.refused(1)
 
 
+@pytest.mark.parametrize("ref", ["refs/remotes/origin/main", "refs/remotes/origin/HEAD", "refs/tags/v1"])
+def test_a_lock_file_on_a_ref_klaude_does_not_need_refuses_no_session(repository: Repository, ref: str) -> None:
+    repository.sh("cd ~/elsewhere/$REPO && echo two >two && git add . && git commit -qm two && git tag v1")
+    repository.sh("git -C ~/elsewhere/$REPO push -q origin HEAD:main v1")
+    repository.sh(f"touch $CLONE/{ref}.lock")
+
+    result = repository.hook("create", cwd=repository.server, name="bridge-session_1")
+
+    assert result.out == f"{repository.server}/session_1/{repository.name}\n", result.err
+    assert repository.exists(f"{result.out.strip()}/two")
+    assert f"{repository.name}: could not update origin/main: " in result.err
+    assert repository.status() == {"ready": True, "kept": 0}
+    # They follow once the lock file is gone.
+    repository.sh(f"rm $CLONE/{ref}.lock")
+    repository.session(2)
+    commits = repository.sh("git -C $CLONE rev-parse refs/klaude-head origin/main origin/HEAD v1").split()
+    assert len(set(commits)) == 1
+
+
 def test_a_folder_git_cannot_make_refuses_the_session(repository: Repository) -> None:
     repository.sh("echo in the way >~/workspace/$REPO/session_1")
 
@@ -739,6 +782,15 @@ def test_nothing_is_called_safe_when_git_cannot_read_the_clone(repository: Repos
     assert repository.status() == {"ready": True, "kept": None}
     repository.refused(2)
     assert repository.exists(f"{folder}/new")
+
+
+def test_kept_fails_when_git_cannot_list_the_worktrees(repository: Repository) -> None:
+    broken = repository.altered("s/worktree list --porcelain/worktree list --no-such-option/")
+
+    result = repository.run('"$CHECKOUT" kept $REPO', **broken)
+
+    assert (result.returncode, result.stdout) == (1, "")
+    assert f"could not tell what is kept in {repository.name}: git could not list the worktrees" in result.stderr
 
 
 def test_the_folders_of_a_clone_that_was_deleted_stay_and_are_listed(repository: Repository) -> None:

@@ -152,20 +152,22 @@ find_default_branch() {
     fi
 }
 
-# fetch_default <time limit> [<refspec>...]: the default branch's newest commit, as refs/klaude-head. From the configured
-# URL, not from `origin`: the sessions share that remote and may point it elsewhere, at a fork for one. Its own branch and
-# HEAD follow while it has the same URL.
+# fetch_default <time limit> [<option or refspec>...]: the default branch's newest commit, as refs/klaude-head. From the
+# configured URL, not from `origin`: the sessions share that remote and may point it elsewhere, at a fork for one.
 fetch_default() {
-    local limit=$1 from=refs/heads/$default_branch same=
+    local limit=$1
     shift
-    set -- "$@" "+$from:refs/klaude-head"
-    if [ "$(clone_git "$git_limit" config remote.origin.url)" = "$url" ]; then
-        same=1
-        set -- "$@" "+$from:refs/remotes/origin/$default_branch"
-    fi
-    try clone_git "$limit" fetch --quiet "$url" "$@" || return 1
-    [ -z "$same" ] ||
-        try clone_git "$git_limit" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$default_branch"
+    try clone_git "$limit" fetch --quiet "$url" "$@" "+refs/heads/$default_branch:refs/klaude-head"
+}
+
+# The refs that only the sessions use: origin's default branch and HEAD, and new tags, while origin has the configured URL.
+# klaude needs none of them, so a failure (a lock file that a killed git left, for one) is only logged.
+update_origin() {
+    local error branch=refs/remotes/origin/$default_branch
+    [ "$(clone_git "$git_limit" config remote.origin.url)" = "$url" ] || return 0
+    { try clone_git "$network_limit" fetch --quiet "$url" "+refs/heads/$default_branch:$branch" &&
+        try clone_git "$git_limit" symbolic-ref refs/remotes/origin/HEAD "$branch"; } ||
+        log "could not update origin/$default_branch: $error"
 }
 
 # make_clone <time limit of the fetch>: built beside its place and renamed into it, so a clone that exists is whole.
@@ -179,6 +181,7 @@ make_clone() {
         try clone_git "$git_limit" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' &&
         find_default_branch &&
         fetch_default "$1" '+refs/heads/*:refs/remotes/origin/*' &&
+        try clone_git "$git_limit" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$default_branch" &&
         try mv -T -- "$clone" "$final"
 }
 
@@ -660,8 +663,10 @@ create_for_session() {
     if [ ! -d "$clone" ]; then
         # With the time for finding the default branch, inside the hook's own limit.
         make_clone 480 || refuse "could not clone $repo: $error"
-    elif ! find_default_branch || ! fetch_default "$network_limit"; then
+    elif ! find_default_branch || ! fetch_default "$network_limit" --no-tags; then
         refuse "could not fetch $repo, and does not start from old code: $error"
+    else
+        update_origin
     fi
     keep_reserve
     list_worktrees || refuse "could not read the shared clone of $repo: $error"
