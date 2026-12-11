@@ -57,7 +57,9 @@ server:
   # archived.
   sessionsPerRepository: 4
   # With less than this free on the workspace volume (Mi, Gi or Ti), new sessions in the repositories are refused, and the
-  # refusal names the largest folders. Open sessions go on.
+  # refusal names the largest folders. Open sessions go on. Must be less than persistence.workspace.size. It is the free space
+  # of the file system the volume is on: an emptyDir, a local-path volume and some network volumes show the whole disk's,
+  # and there it does not protect.
   minFreeSpace: 2Gi
   # Extra environment for the server (Kubernetes EnvVar objects), e.g. keys an MCP server's headers reference.
   # The schema refuses CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and
@@ -67,6 +69,8 @@ server:
   # all. Plan about 160 MB for each repository (its server and its standing session), 96 MB for each open session that is
   # idle, and 0.5 to 1 GiB for each that works. The 4Gi below suits one or two repositories. Twelve of them, idle, use
   # about 2 GiB: with 16Gi, that leaves room for some 12 to 14 sessions at work, though sessionsPerRepository allows 48.
+  # Raise the requests with the limits: they are what the scheduler keeps for the pod, and a pod above its memory request is
+  # among the first to go when its node runs short.
   resources:
     requests:
       cpu: 250m
@@ -89,8 +93,8 @@ server:
 # the image's root.) Where the kernel has no user namespaces, such files belong to root; the sidecar's log says so.
 #
 # Images, containers and Docker's volumes are lost when the pod restarts. A port a container publishes opens in the pod's
-# network: sessions reach it on localhost; api.port and metrics.port are taken. When Docker is down, sessions go on without
-# it.
+# network: sessions reach it on localhost; api.port and metrics.port are taken. When Docker is down, or its image cannot be
+# pulled, sessions go on without it, but the pod is not Ready: `helm --wait` and alerts on availability see that.
 docker:
   enabled: false
   acceptPrivileged: false
@@ -102,8 +106,10 @@ docker:
     pullPolicy: IfNotPresent
   # Where Docker keeps images, containers and its volumes.
   storage:
-    # emptyDir: the node's own disk. When it grows over size, the kubelet evicts the whole pod, the sessions included; an
-    #   ephemeral-storage limit of the pod's containers must count it too.
+    # emptyDir: the node's own disk, shared with everything that runs there. The Docker container requests size of it as
+    #   ephemeral-storage, so the pod needs a node with that much to spare; set that request in docker.resources to change
+    #   it. When it grows over size, the kubelet evicts the whole pod, the sessions included; an ephemeral-storage limit of
+    #   the pod's containers must count it too.
     # ephemeral: a volume of its own from storageClass, made and deleted with the pod. When it is full, Docker says "no
     #   space left", and nothing else happens.
     kind: emptyDir
@@ -115,7 +121,7 @@ docker:
     volumeMode: Filesystem
   # For Docker and everything that runs in it, together. Going over the memory limit can restart Docker. Some VM-isolated
   # runtimes resize the VM for each container in start order: there, keep the memory limits from shrinking (install.resources,
-  # 256Mi to format a Block volume, api.resources, then these, then server.resources).
+  # api.resources, then these, then server.resources).
   resources:
     requests:
       cpu: 250m
@@ -186,7 +192,7 @@ api:
       # A sign-in runs the Claude Code CLI inside this container.
       memory: 1Gi
 
-# The install step (the init container that downloads Claude Code).
+# The init containers: the one that downloads Claude Code, and those that prepare the volumes.
 install:
   resources:
     requests:
@@ -233,7 +239,7 @@ persistence:
       - ReadWriteOnce
   # The rest of the home, /home/claude: the code in ~/workspace, dotfiles and tool caches, the sessions' history (Claude
   # Code deletes transcripts older than its cleanupPeriodDays setting, 30 days by default) and the server's /tmp, which is
-  # emptied at each start. In the server only. Two existing ReadWriteOnce claims must be attachable on the same node.
+  # emptied at each start. Those last two are in ~/.klaude, which must not be deleted. In the server only. Two existing ReadWriteOnce claims must be attachable on the same node.
   workspace:
     enabled: true
     existingClaim: ""
@@ -251,16 +257,20 @@ networkPolicy:
   metricsFrom: []
   # What the pod may reach (NetworkPolicyEgressRule objects). Empty: everything. With any rule, only what the rules name,
   # and the server needs Anthropic, the git hosts and its MCP servers. A NetworkPolicy matches addresses, never host
-  # names. Example, DNS and HTTPS to the internet but not to private networks (an MCP server in one of those then needs a
-  # rule of its own):
+  # names. Example, the cluster's DNS, and HTTPS to the internet but not to private networks (an MCP server in one of those
+  # then needs a rule of its own). Adapt it: the labels are those most clusters give their DNS, and `except` must cover your
+  # cluster's own pod, service and node ranges.
   #   egress:
-  #     - ports:
+  #     - to:
+  #         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+  #           podSelector: { matchLabels: { k8s-app: kube-dns } }
+  #       ports:
   #         - { protocol: UDP, port: 53 }
   #         - { protocol: TCP, port: 53 }
   #     - to:
   #         - ipBlock:
   #             cidr: 0.0.0.0/0
-  #             except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+  #             except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10]
   #       ports:
   #         - { protocol: TCP, port: 443 }
   egress: []

@@ -69,7 +69,7 @@ echo "ok: 0.3.0 installed, with a marker on each claim"
 
 upgrade() {
   helm upgrade "$release" "$chart" --namespace "$namespace" --reset-values "${small[@]}" "${image_options[@]}" \
-    --set 'repositories[0].url=https://github.com/example/app.git' "$@"
+    --set server.minFreeSpace=256Mi --set 'repositories[0].url=https://github.com/example/app.git' "$@"
 }
 
 if refused=$(upgrade --set server.workspaceDir=x --dry-run=client 2>&1); then

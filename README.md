@@ -40,7 +40,7 @@ The pod's containers start in this order:
 2. **install** downloads `claudeCode.version` for the node's architecture, checks it against
    `claudeCode.sha256`, and places it on a volume that the others mount read-only.
 3. **api** starts as a native sidecar (Kubernetes 1.29 or later), so it runs for the pod's whole life.
-4. **docker**, only with `docker.enabled`, is a native sidecar too. See [Docker](#docker).
+4. **docker**, only with `docker.enabled`, runs beside the server, which does not need it. See [Docker](#docker).
 5. **server** waits until you have signed in, registers the configured MCP servers, declares Remote Control enabled and
    the workspace trusted, and runs one `claude remote-control` for each repository. The connection goes out from the pod:
    nothing needs to reach it.
@@ -193,21 +193,24 @@ klaude tidies up when the next session in the same repository starts:
 | Left in the folder | What happens |
 |---|---|
 | Nothing, or only commits | The folder is removed. A branch with commits is kept, pushed or not, and comes back with the session |
-| Uncommitted or untracked files, or submodules | The folder is kept, and listed in the standing session "`<name> <repository>`" |
+| Uncommitted or untracked files, also in files marked `skip-worktree` or `assume-unchanged`; an unfinished rebase, merge or bisect; submodules; a lock (`git worktree lock`) | The folder is kept, and listed in the standing session "`<name> <repository>`" |
 | Files git ignores (`.env`, `node_modules`) | Lost with the folder, once nothing above keeps it |
 
-So klaude never deletes a commit, a stash or an uncommitted file, but the only copy of unpushed work is on the workspace
-volume: push what matters. To see the kept work from a terminal:
+So klaude deletes no uncommitted file, no stash, and no commit that a branch or the session was on. Commits you left behind
+yourself, by an amend or a reset, can no longer be looked up in the session's reflog once its folder is gone. The only copy of
+unpushed work is on the workspace volume: push what matters. To see the kept work from a terminal, stashes included:
 
 ```bash
 kubectl exec deploy/klaude -n klaude -c server -- klaude-checkout kept app
 ```
 
-**What a repository's sessions share.** The stash, git's settings and git's hooks belong to the shared clone, so all its
-sessions have the same ones. Only one session at a time can have a given branch checked out.
+**What a repository's sessions share.** The stash, git's settings, remotes and hooks belong to the shared clone, so all its
+sessions have the same ones. Only one session at a time can have a given branch checked out. A session may point `origin`
+elsewhere, at a fork for example, until the next start of the server sets it back: new sessions still start from the URL you
+configured.
 
 **A repository taken off the list** loses its entry, but its folders and its clone stay on the workspace volume. Delete
-`~/workspace/<repository>` and `~/workspace/.repositories/<repository>.git` when you no longer need them.
+`~/workspace/<repository>` and `~/workspace/.repositories/<repository>.git*` when you no longer need them.
 
 **Without repositories,** there is one entry, and its sessions share one folder, `~/workspace`. klaude clones and removes
 nothing there.
@@ -227,7 +230,8 @@ hold placeholders:
 name: "{release}-{version}"      # for example klaude-2-1-332
 ```
 
-The chart refuses `{node}` and `{pod}`: the name is filled in when the chart is rendered, and neither is known then. The
+A node's or a pod's name is not available: the chart refuses `{node}` and `{pod}`, because the name is filled in when the
+chart is rendered, and neither is known then. The
 result must be a DNS label: lower-case letters, digits and dashes, at most 63 characters.
 
 ## Tools
@@ -299,12 +303,17 @@ What to know before you use it:
 - **A full `emptyDir` evicts the pod,** as the table says. Clean up with `docker system prune`, or use `ephemeral`.
 - **Published ports are on `localhost`.** A port a container publishes opens in the pod's own network: the sessions reach
   it there. The ports of `api.port` and `metrics.port` (8080 and 9090) are taken.
-- **`-u 10001` cannot write to a mount.** Root in a container is the sessions' user outside it, so files that a container
-  writes to a session's folder belong to the session. Run containers as root, the usual default, to write there. Where
-  the kernel has no user namespaces, such files belong to root instead, and the `docker` container's log says so.
+- **Who owns what a container writes.** Root in a container is the sessions' user outside it, so what a container writes as
+  root to a session's folder belongs to the session. Any other user in a container is nobody the sessions know: `-u 10001`
+  cannot write to a mount, and what a database image hands to its own user (`chown`) the session can neither change nor
+  delete. Keep such data in a Docker volume. Where the kernel has no user namespaces, files belong to root or to that other
+  user instead, and the `docker` container's log says so.
 - **Pod Security.** A namespace that enforces a Pod Security level needs `privileged`.
 - **Mounts.** `docker run -v` works for folders in the home and in `/tmp`. In a container, `~/.claude` is empty.
-- **When Docker is down,** sessions go on without it, and Kubernetes starts it again.
+- **When Docker is down,** or its image cannot be pulled, sessions go on without it, and Kubernetes tries again. The pod is
+  not Ready meanwhile: `helm --wait` fails, and so does anything that watches the Deployment's availability.
+- **The default storage is the node's.** The pod requests `docker.storage.size` of the node's disk, which other pods use too,
+  and goes only to a node that has it.
 
 ## Limits
 
@@ -327,11 +336,19 @@ The idle figures are measured, the last is an estimate. The default suits one or
 about 2 GiB idle; with 16Gi, that leaves room for some 12 to 14 sessions at work. `server.sessionsPerRepository` limits
 each repository alone: twelve of them allow 48 sessions, more than that memory holds.
 
+Raise the requests too, not only the limits. They are what the scheduler finds a node for; a pod that uses more memory than it
+requests is among the first to be evicted when its node runs short. All sessions share the CPU limit as well. For a dozen
+repositories, for example:
+
 ```yaml
 server:
   sessionsPerRepository: 2
   resources:
+    requests:
+      cpu: "2"
+      memory: 8Gi       # what you expect in use; idle, twelve repositories take 2Gi
     limits:
+      cpu: "8"
       memory: 16Gi
 ```
 
@@ -416,7 +433,7 @@ The metrics:
   (`next_step="login"`). Absent when the check failed.
 - `klaude_setup_check_success`: 1 when the scrape's setup check answered, 0 when it failed.
 - `klaude_repository_ready{repository="..."}`: 0 after a repository's last clone, fetch or free space check failed.
-- `klaude_kept_sessions{repository="..."}`: how much ended sessions left that is on no remote.
+- `klaude_kept_sessions{repository="..."}`: how much ended sessions left that is on no remote. Absent when git cannot tell.
 
 Set `metrics.podMonitor.enabled: true` for a Prometheus Operator PodMonitor, and admit your Prometheus with
 `networkPolicy.metricsFrom`. The chart ships no alert rules; an alert on "not set up" could read, for example:
@@ -444,7 +461,9 @@ sessions' titles or the commands Claude runs.
 | `app: session <id> started`, `returned` | It has its folder: a new one, or its earlier one |
 | `app: session <id> refused: ...` | It gets no folder, for the reason given |
 | `app: setup failed (exit 1) in session <id>` | The setup script failed; the session's next message runs it again |
-| `app: session <id> kept` | It ended with uncommitted work: its folder stays |
+| `app: session <id> kept: ...` | It ended, and its folder stays, for the reason given: `uncommitted changes`, for one |
+| `app: session <id> could not be cleared up: ...` | It left nothing to keep, but its folder is still there, for git's reason. The next session tries again |
+| `app: could not delete all of ~/workspace/.repositories/app.git.trash: ...` | Files that git ignored, of ended sessions, that the sessions' user may not delete: a container made them as another user. They only take space. With Docker on, root in a container may: `docker run --rm -v ~/workspace/.repositories/app.git.trash:/trash <image> sh -c 'rm -rf /trash/*'` |
 | `app: server ended (exit 1); restarting the container` | One server stopped, for example after a long network outage. All of them restart |
 | `klaude-entrypoint: Docker is not answering; sessions start without it` | See the log of the `docker` container |
 
@@ -455,8 +474,12 @@ been tested with a real account. Fix the cause, archive the session and start a 
 |---|---|
 | `could not clone <repository>` | Check the URL, the token and the network. A private repository without a token gives `could not read Username` |
 | `could not fetch <repository>` | The same; it worked before, so first look for an expired token or an outage |
-| `... free on the workspace volume, below the 2Gi a new session needs` | The message names the largest folders. Ask the standing session to free space, grow `persistence.workspace.size`, or lower `server.minFreeSpace` |
+| `... free on the workspace volume, below the 2Gi a new session needs` | The message names the largest folders. Ask the standing session to free space, grow `persistence.workspace.size`, or lower `server.minFreeSpace`. Never delete `~/.klaude`: it holds `/tmp` and every session's history |
 | `could not make the session's folder` | git's reason follows it |
+
+**A folder listed as "not one of git's worktrees"** is something klaude found at a session's place and does not know: what a
+deleted shared clone left, or what a process wrote after its session had ended. klaude never deletes it. Look into it, then
+delete it yourself.
 
 A message that says **the setup script failed** is not one of these: fix the cause and send any message to run the script
 again in the same session.

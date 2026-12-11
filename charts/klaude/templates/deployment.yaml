@@ -3,6 +3,7 @@
 {{- $signIn := .Values.api.signIn.enabled }}
 {{- include "klaude.checkPersistence" . }}
 {{- include "klaude.checkDocker" . }}
+{{- include "klaude.checkFreeSpace" . }}
 {{- $docker := .Values.docker }}
 {{- $dockerBlock := and $docker.enabled (eq $docker.storage.volumeMode "Block") }}
 {{- /* The server image's HOME (the workspace volume), and Claude Code's state directory in it (CLAUDE_CONFIG_DIR, the
@@ -59,7 +60,12 @@ spec:
         {{- end }}
         {{ $key }}: {{ $value | quote }}
         {{- end }}
-      {{- with .Values.podAnnotations }}
+      {{- $annotations := .Values.podAnnotations }}
+      {{- if $docker.enabled }}
+      {{- /* kubectl would take the first container, Docker's. */}}
+      {{- $annotations = merge (dict) $annotations (dict "kubectl.kubernetes.io/default-container" "server") }}
+      {{- end }}
+      {{- with $annotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -119,8 +125,7 @@ spec:
               drop:
                 - ALL
           resources:
-            limits:
-              memory: 64Mi
+            {{- toYaml .Values.install.resources | nindent 12 }}
         # Downloads the pinned Claude Code and checks its checksum (no klaude image carries the binary).
         - name: install
           image: {{ include "klaude.image" (dict "image" .Values.server.image "root" .) }}
@@ -181,8 +186,7 @@ spec:
               drop:
                 - ALL
           resources:
-            limits:
-              memory: 256Mi
+            {{- toYaml .Values.install.resources | nindent 12 }}
         {{- end }}
         # The control API, a native sidecar: the pod is Ready when it serves, signed in or not.
         - name: api
@@ -269,13 +273,14 @@ spec:
                 - ALL
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
+      containers:
         {{- if $docker.enabled }}
-        # Docker for the sessions, a native sidecar. No probes: without Docker klaude is as healthy as with it, and some VM
-        # runtimes cannot run a command in a container.
+        # Docker for the sessions. Beside the server and not a native sidecar, which the server would wait for: an image that
+        # cannot be pulled must not stop klaude. (The pod is not Ready meanwhile.) Before it, for the order of the memory
+        # limits. No probes: some VM runtimes cannot run a command in a container.
         - name: docker
           image: {{ include "klaude.image" (dict "image" $docker.image "root" .) }}
           imagePullPolicy: {{ $docker.image.pullPolicy }}
-          restartPolicy: Always
           command:
             - /bin/sh
             - -c
@@ -305,9 +310,8 @@ spec:
             runAsGroup: 0
             runAsNonRoot: false
           resources:
-            {{- toYaml $docker.resources | nindent 12 }}
+            {{- include "klaude.dockerResources" . | nindent 12 }}
         {{- end }}
-      containers:
         # Claude Code's Remote Control servers. No probes: one exits on a connection it cannot restore, and the
         # kubelet restarts it; whether it is signed in is the API's status and metric, not readiness.
         - name: server

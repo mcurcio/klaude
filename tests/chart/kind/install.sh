@@ -26,7 +26,8 @@
 #     whose path holds /oauth/authorize (only its host and path are printed);
 # and last:
 #   - after `helm uninstall` both PVCs are still there;
-#   - `helm install` of the same release name, with no existingClaim, adopts those same claims.
+#   - `helm install` of the same release name, with no existingClaim, adopts those same claims;
+#   - with a Docker image that cannot be pulled, the server runs all the same.
 # The pod downloads the real Claude Code at start; it is used on this runner only, never republished.
 # On failure it prints the pod's description and its containers' logs.
 # Needs bash 4.1 or later, kubectl, helm, jq, curl and docker (holding the API image).
@@ -228,9 +229,9 @@ docker_answers() {
   done
   fail "Docker does not answer the server"
 }
-# restarts <initContainerStatuses|containerStatuses> <container>
+# restarts <container>
 restarts() {
-  kubectl -n "$namespace" get pod "$pod" -o jsonpath="{.status.$1[?(@.name==\"$2\")].restartCount}"
+  kubectl -n "$namespace" get pod "$pod" -o jsonpath="{.status.containerStatuses[?(@.name==\"$1\")].restartCount}"
 }
 
 docker_answers
@@ -253,18 +254,18 @@ in_container docker '
   echo "dockerd is in $own, its container in $of_it"
   case $of_it in "${own%/init}"/?*) ;; *) exit 1 ;; esac
 ' || fail "a container is outside the sidecar's limits"
-[[ $(restarts initContainerStatuses docker) == 0 ]] || fail "the Docker sidecar restarted"
+[[ $(restarts docker) == 0 ]] || fail "the Docker sidecar restarted"
 # The exec itself may be cut off as the container ends.
 # shellcheck disable=SC2016 # expanded by the container's shell
 in_container docker 'kill -KILL $(pidof dockerd)' || true
 for _ in $(seq 60); do
-  [[ $(restarts initContainerStatuses docker) == 0 ]] || break
+  [[ $(restarts docker) == 0 ]] || break
   sleep 1
 done
-[[ $(restarts initContainerStatuses docker) == 1 ]] || fail "dockerd was not killed"
+[[ $(restarts docker) == 1 ]] || fail "dockerd was not killed"
 docker_answers
 in_container server "$run_a_container" || fail "no container runs after Docker restarted"
-[[ $(restarts containerStatuses server) == 0 ]] || fail "the server restarted with Docker"
+[[ $(restarts server) == 0 ]] || fail "the server restarted with Docker"
 echo "ok: Docker runs containers for the server, within its limits, and comes back without it"
 
 # The sign-in routes on: the chart's wiring (the API's writable home, the shared binary, the switch) in a cluster.
@@ -313,3 +314,18 @@ mounted=$(kubectl -n "$namespace" get deploy "$release" \
   -o jsonpath='{.spec.template.spec.volumes[?(@.persistentVolumeClaim)].persistentVolumeClaim.claimName}')
 [[ "$mounted" == "${claims[*]}" ]] || fail "the reinstalled pod mounts $mounted, not ${claims[*]}"
 echo "ok: a same-name reinstall adopts both kept PVCs"
+
+helm upgrade "$release" "$chart" --namespace "$namespace" --reuse-values \
+  --set docker.image.repository=registry.invalid/docker,docker.image.digest=
+waiting=
+for _ in $(seq 120); do
+  # "<docker's reason for waiting> <when the server started>" of the pod that has the new image.
+  waiting=$(kubectl -n "$namespace" get pod -l "app.kubernetes.io/instance=$release" -o json | jq -r '
+    .items[] | select(any(.spec.containers[]; .image | startswith("registry.invalid/"))) | .status.containerStatuses // []
+    | map({key: .name, value: .state}) | from_entries
+    | "\(.docker.waiting.reason) \(.server.running.startedAt)"')
+  [[ ! "$waiting" =~ ^(ErrImagePull|ImagePullBackOff)\ 2 ]] || break
+  sleep 1
+done
+[[ "$waiting" =~ ^(ErrImagePull|ImagePullBackOff)\ 2 ]] || fail "without Docker's image: docker and the server are: $waiting"
+echo "ok: the server runs without Docker's image"

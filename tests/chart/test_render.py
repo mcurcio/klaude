@@ -193,12 +193,19 @@ def test_containers_in_order() -> None:
 
 def test_memory_limits_never_step_down() -> None:
     for values, expected in (
-        ({}, ["64Mi", "256Mi", "1Gi", "4Gi"]),
-        (_docker(storage=BLOCK), ["64Mi", "256Mi", "256Mi", "1Gi", "4Gi", "4Gi"]),
+        ({}, ["256Mi", "256Mi", "1Gi", "4Gi"]),
+        (_docker(storage=BLOCK), ["256Mi", "256Mi", "256Mi", "1Gi", "4Gi", "4Gi"]),
     ):
         pod = _pod(render(values))
         limits = [c["resources"]["limits"]["memory"] for c in pod["initContainers"] + pod["containers"]]
         assert limits == expected
+
+
+def test_every_container_requests_cpu_and_memory() -> None:
+    """A namespace with a quota on them refuses a pod with a container that does not."""
+    pod = _pod(render(_docker(storage=BLOCK)))
+    for container in pod["initContainers"] + pod["containers"]:
+        assert {"cpu", "memory"} <= container["resources"]["requests"].keys(), container["name"]
 
 
 def test_the_server_claims_none_of_the_nodes_disk() -> None:
@@ -324,7 +331,8 @@ def test_no_docker_by_default() -> None:
 def test_the_docker_sidecar() -> None:
     """tests/server/test_docker.py runs this script with these mounts, in this image."""
     pod = _pod(render(_docker()))
-    assert [c["name"] for c in pod["initContainers"]] == ["volumes", "install", "api", "docker"]
+    # Not an init container: the server would not start without its image.
+    assert [c["name"] for c in pod["containers"]] == ["docker", "server"]
     sidecar = _container(pod, "docker")
     assert _table(sidecar) == list(DOCKER_MOUNTS)
     image = CHART_VALUES["docker"]["image"]
@@ -332,12 +340,39 @@ def test_the_docker_sidecar() -> None:
         "name": "docker",
         "image": f"docker:{image['tag']}@{image['digest']}",
         "imagePullPolicy": "IfNotPresent",
-        "restartPolicy": "Always",
         "command": ["/bin/sh", "-c", (CHART / "files" / "dockerd.sh").read_text()],
         "volumeMounts": sidecar["volumeMounts"],
         "securityContext": {"privileged": True, "runAsUser": 0, "runAsGroup": 0, "runAsNonRoot": False},
-        "resources": {"requests": {"cpu": "250m", "memory": "512Mi"}, "limits": {"memory": "4Gi"}},
+        "resources": {
+            "requests": {"cpu": "250m", "memory": "512Mi", "ephemeral-storage": "20Gi"},
+            "limits": {"memory": "4Gi"},
+        },
     }
+
+
+def test_kubectl_takes_the_server_unless_told_otherwise() -> None:
+    def annotations(values: dict[str, object]) -> object:
+        (deployment,) = by_kind(render(values), "Deployment")
+        return deployment["spec"]["template"]["metadata"].get("annotations")
+
+    key = "kubectl.kubernetes.io/default-container"
+    assert annotations({}) is None
+    assert annotations({**_docker(), "podAnnotations": {"a": "1"}}) == {"a": "1", key: "server"}
+    assert annotations({**_docker(), "podAnnotations": {key: "docker"}}) == {key: "docker"}
+
+
+@pytest.mark.parametrize(
+    ("values", "requested"),
+    [
+        ({"storage": {"size": "5Gi"}}, "5Gi"),
+        ({"resources": {"requests": {"ephemeral-storage": "1Gi"}}}, "1Gi"),
+        ({"resources": {"limits": {"ephemeral-storage": "30Gi"}}}, None),
+        ({"storage": {"kind": "ephemeral"}}, None),
+    ],
+)
+def test_docker_requests_the_node_disk_it_may_fill(values: dict[str, object], requested: str | None) -> None:
+    resources = _container(_pod(render(_docker(**values))), "docker")["resources"]
+    assert resources["requests"].get("ephemeral-storage") == requested
 
 
 def test_the_kubelet_leaves_the_docker_script_as_it_is() -> None:
@@ -373,7 +408,7 @@ def test_docker_keeps_its_data_on_a_volume_of_its_own() -> None:
 
 def test_docker_formats_and_mounts_a_raw_volume() -> None:
     pod = _pod(render(_docker(storage=BLOCK)))
-    assert [c["name"] for c in pod["initContainers"]] == ["volumes", "install", "docker-disk", "api", "docker"]
+    assert [c["name"] for c in pod["initContainers"]] == ["volumes", "install", "docker-disk", "api"]
     (volume,) = [v for v in pod["volumes"] if v["name"] == "docker-data"]
     assert volume["ephemeral"]["volumeClaimTemplate"]["spec"] == {
         "accessModes": ["ReadWriteOnce"],
@@ -397,7 +432,7 @@ def test_docker_formats_and_mounts_a_raw_volume() -> None:
             "readOnlyRootFilesystem": True,
             "capabilities": {"drop": ["ALL"]},
         },
-        "resources": {"limits": {"memory": "256Mi"}},
+        "resources": CHART_VALUES["install"]["resources"],
     }
     sidecar = _container(pod, "docker")
     assert sidecar["volumeDevices"] == device
@@ -544,6 +579,25 @@ def test_the_api_reads_the_repositories_status_and_cannot_write_it() -> None:
 def test_min_free_space() -> None:
     server = _container(_pod(render({"server": {"minFreeSpace": "500Mi"}})), "server")
     assert _env(server)["KLAUDE_MIN_FREE_SPACE"] == "500Mi"
+
+
+REPOSITORY = {"repositories": [{"url": "https://github.com/example/app.git"}]}
+
+
+@pytest.mark.parametrize("size", ["2Gi", "1Gi", "2147M", "0.5Gi", "2047Mi"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_refuses_a_min_free_space_the_workspace_can_never_have(size: str, enabled: bool) -> None:
+    volume = {"persistence": {"workspace": {"size": size, "enabled": enabled}}}
+    error = render_error({**REPOSITORY, **volume})
+    assert f"server.minFreeSpace (2Gi) must be less than persistence.workspace.size ({size})" in error
+    # Without repositories nothing checks the space.
+    render(volume)
+
+
+@pytest.mark.parametrize("workspace", [{"size": "2148M"}, {"size": "1Ti"}, {"size": "1Gi", "existingClaim": "mine"}])
+def test_takes_a_min_free_space_the_workspace_may_have(workspace: dict[str, object]) -> None:
+    """The chart does not know the size of a claim that is not its own."""
+    render({**REPOSITORY, "persistence": {"workspace": workspace}})
 
 
 def test_api_allowed_hosts_are_the_service_names_then_the_installer_hosts() -> None:
@@ -779,13 +833,21 @@ def test_network_policy_disabled() -> None:
 
 # The example in values.yaml's comment.
 EGRESS = [
-    {"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+    {
+        "to": [
+            {
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+            }
+        ],
+        "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+    },
     {
         "to": [
             {
                 "ipBlock": {
                     "cidr": "0.0.0.0/0",
-                    "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"],
+                    "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"],
                 }
             }
         ],
@@ -805,6 +867,8 @@ def test_the_egress_example_in_the_values_is_the_one_tested() -> None:
     text = (CHART / "values.yaml").read_text()
     (example,) = re.findall(r"^  #   egress:\n((?:  #     .*\n)+)", text, re.M)
     assert yaml.safe_load(example.replace("  #", "")) == EGRESS
+    readme = re.findall(r"^networkPolicy:\n  egress:\n(?:    .*\n)+", (CHART / "README.md").read_text(), re.M)
+    assert [yaml.safe_load(block)["networkPolicy"]["egress"] for block in readme] == [EGRESS]
 
 
 def test_refuses_egress_rules_without_the_policy() -> None:

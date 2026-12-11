@@ -102,6 +102,40 @@ Refuses docker values that need a decision, or that would do nothing.
 {{- end -}}
 
 {{/*
+The Docker container's resources. With its data on the node's disk, it requests that much of it, unless docker.resources
+says something about ephemeral-storage itself: else the pod could land on a node without the space, and push it into disk
+pressure.
+*/}}
+{{- define "klaude.dockerResources" -}}
+{{- $resources := deepCopy .Values.docker.resources -}}
+{{- $requests := default dict $resources.requests -}}
+{{- $limits := default dict $resources.limits -}}
+{{- if and (eq .Values.docker.storage.kind "emptyDir") (not (hasKey $requests "ephemeral-storage")) (not (hasKey $limits "ephemeral-storage")) -}}
+{{- $_ := set $resources "requests" (set $requests "ephemeral-storage" .Values.docker.storage.size) -}}
+{{- end -}}
+{{- toYaml $resources -}}
+{{- end -}}
+
+{{/*
+A quantity with a unit (the schema asks for one), as a number of bytes.
+*/}}
+{{- define "klaude.bytes" -}}
+{{- $units := dict "k" 1e3 "M" 1e6 "G" 1e9 "T" 1e12 "P" 1e15 "E" 1e18 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "Pi" 1125899906842624 "Ei" 1152921504606846976 -}}
+{{- $number := regexFind "^[0-9.]+" . -}}
+{{- mulf (float64 $number) (get $units (trimPrefix $number .)) -}}
+{{- end -}}
+
+{{/*
+Refuses a server.minFreeSpace that the workspace volume the chart makes can never have free: every session would be refused.
+*/}}
+{{- define "klaude.checkFreeSpace" -}}
+{{- $workspace := .Values.persistence.workspace -}}
+{{- if and .Values.repositories (not $workspace.existingClaim) (ge (include "klaude.bytes" .Values.server.minFreeSpace | float64) (include "klaude.bytes" $workspace.size | float64)) -}}
+{{- fail (printf "server.minFreeSpace (%s) must be less than persistence.workspace.size (%s): no session could ever start" .Values.server.minFreeSpace $workspace.size) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The server's name: the template .Values.name filled in. Used as the pod's hostname and as KLAUDE_NAME, so it must be a DNS
 label.
 */}}
