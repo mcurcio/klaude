@@ -35,7 +35,8 @@
 #                                              docker.enabled), step 5 waits for Docker
 #
 # Directories: /tmp and /run/klaude are writable and this container's alone (the chart's workspace volume and a memory
-# volume). klaude-checkout's header lists what is in /run/klaude.
+# volume). klaude-checkout's header lists what is in /run/klaude. /run/klaude-setup, which the image creates, is where the
+# chart mounts a memory volume that the API writes and this container only watches (step 4).
 #
 # Steps, in order:
 #   1. Validate the variables (exit 2 naming the variable).
@@ -46,9 +47,14 @@
 #      config file in the home names (a storing one would write the token to disk), then the helper that
 #      prints username=x-access-token and password=$GH_TOKEN for `get`, read at use time.
 #   4. Wait for the sign-in: run klaude-ready; exit 1 means wait, any other non-zero status exits the entrypoint with
-#      it. Waiting is on file events (inotifywait on $CLAUDE_CONFIG_DIR), never a sleep loop; the watch is
-#      established before each check, so a change between the check and the wait is never missed. It logs one
-#      line when it starts waiting (naming the next step) and one when setup is complete.
+#      it. Waiting is on file events, never a sleep loop: one watch, with one directory for each writer of the sign-in.
+#      $CLAUDE_CONFIG_DIR, for a sign-in run in this container (`claude auth login`). /run/klaude-setup, where the API
+#      renames a file when its sign-in ends: under VM runtimes such as Kata Containers each container's mount of a shared
+#      persistent volume is its own share, and a write by another container raises no event here; a memory volume is one
+#      tmpfs in the pod, whose events do reach this container (under runc and Kata). Every event is one more check;
+#      klaude-ready alone judges.
+#      The watch is established before each check, so a change between the check and the wait is never missed. It logs
+#      one line when it starts waiting (naming the next step) and one when setup is complete.
 #   5. With DOCKER_HOST on the chart's socket, wait until Docker answers, on file events in the socket's directory. When
 #      none comes for 60 seconds, say so and go on: Docker being down must not end Claude Code's sessions.
 #   6. Register each KLAUDE_MCP_SERVERS entry: `claude mcp remove --scope user <name>` (its failure ignored),
@@ -80,6 +86,7 @@ session_path=$PATH
 PATH=${PATH//":${HOME:-}/.local/bin:"/:}
 run_dir=/run/klaude
 docker_dir=/run/klaude-docker
+setup_dir=/run/klaude-setup
 share_dir=/usr/local/share/klaude
 stop_limit=20
 
@@ -109,14 +116,14 @@ check_setup() {
     fi
 }
 
-# watch <directory> <inotifywait option>...: one inotifywait monitor, its events to be read from descriptor 3. The watch is
-# established when this returns, so a change made after that, also while the caller checks something, queues an event.
+# watch <inotifywait option or path>...: one inotifywait monitor over every path given, its events to be read from
+# descriptor 3. The watch is established when this returns, so a change made after that, also while the caller checks
+# something, queues an event.
 watch() {
-    local directory=$1 events_dir line
-    shift
+    local events_dir line
     events_dir=$(mktemp -d)
     mkfifo "$events_dir/events"
-    inotifywait -m "$@" --format '%e %w%f' "$directory" >"$events_dir/events" 2>&1 &
+    inotifywait -m --format '%e %w%f' "$@" >"$events_dir/events" 2>&1 &
     watcher=$!
     exec 3<"$events_dir/events"
     rm -rf -- "$events_dir"
@@ -134,7 +141,7 @@ unwatch() {
 # wait_for_docker [<seconds without an event after which it gives up>]
 wait_for_docker() {
     local limit=${1:-60} version
-    if watch "$docker_dir" -t "$limit" -e create,attrib,moved_to; then
+    if watch -t "$limit" -e create,attrib,moved_to "$docker_dir"; then
         # One check now and one per event: dockerd makes its socket, then sets its owner and mode. A dockerd that has only
         # made the socket answers once it has started.
         while :; do
@@ -244,12 +251,12 @@ if [ -n "${GH_TOKEN:-}" ]; then
     export GIT_CONFIG_COUNT=$((n + 1))
 fi
 
-# 4. Wait for the sign-in, on file events. Every event triggers one more check, which is cheap and reads one file, in
-# CLAUDE_CONFIG_DIR.
+# 4. Wait for the sign-in, on file events in both directories (one for each writer). Every event triggers one more
+# check, which is cheap and reads one file, in CLAUDE_CONFIG_DIR.
 if [ "$status" -ne 0 ]; then
     [ "$status" -eq 1 ] || exit "$status"
-    watch "$CLAUDE_CONFIG_DIR" -e close_write,moved_to,create,delete ||
-        fail 1 "could not watch $CLAUDE_CONFIG_DIR for setup changes"
+    watch -e close_write,moved_to,create,delete "$CLAUDE_CONFIG_DIR" "$setup_dir" ||
+        fail 1 "could not watch $CLAUDE_CONFIG_DIR and $setup_dir for setup changes"
 
     log "waiting for setup (next step: $next_step)"
     while :; do
@@ -257,7 +264,7 @@ if [ "$status" -ne 0 ]; then
         check_setup || status=$?
         [ "$status" -ne 0 ] || break
         [ "$status" -eq 1 ] || exit "$status"
-        IFS= read -r _ <&3 || fail 1 "the watch on $CLAUDE_CONFIG_DIR for setup changes ended"
+        IFS= read -r _ <&3 || fail 1 "the watch for setup changes ended"
     done
     unwatch
 fi

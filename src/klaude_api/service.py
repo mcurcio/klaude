@@ -3,8 +3,11 @@
 It applies events to the attempt through :func:`klaude_api.login.transition`
 (the only rules), from requests (start, code) and from one supervisor thread
 per attempt (link seen, process exit, a deadline), and wakes waiters on every
-change. It never logs the code, the link or the CLI's output: a log line holds
-the attempt id and its state change.
+change. Every end of an attempt, success or not, and every start refused
+because the login is there, is also signalled to the server container, which
+then checks its sign-in again. It never logs the code,
+the link or the CLI's output: a log line holds the attempt id and its state
+change.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from typing import TYPE_CHECKING, Final
 
 from klaude_api.login import (
     ACTIVE_STATES,
+    TERMINAL_STATES,
     Aborted,
     CodeSubmitted,
     DeadlinePassed,
@@ -37,6 +41,8 @@ from klaude_api.terminal import find_login_url
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from klaude_api.setup_signal import SetupSignal
 
 __all__ = ["AlreadyLoggedIn", "LoginService", "NotAwaitingCode", "UnknownAttempt"]
 
@@ -79,6 +85,7 @@ class LoginService:
         *,
         spawn: LoginProcessFactory,
         probe: SetupProbe,
+        signal: SetupSignal,
         timeouts: Timeouts = _DEFAULT_TIMEOUTS,
         clock: Callable[[], float] = time.monotonic,
         new_id: Callable[[], str] = _new_id,
@@ -86,6 +93,7 @@ class LoginService:
     ) -> None:
         self._spawn = spawn
         self._probe = probe
+        self._signal = signal
         self._timeouts = timeouts
         self._clock = clock
         self._new_id = new_id
@@ -106,7 +114,8 @@ class LoginService:
         - An active attempt is returned unchanged, with created False.
         - Otherwise the previous attempt's process is waited for (up to
           _REAP_S), and probe.check() must report next_step == LOGIN, or
-          AlreadyLoggedIn is raised (SetupCheckError propagates).
+          the server is signalled and AlreadyLoggedIn is raised (SetupCheckError
+          propagates).
         - Applies Started and spawns the process; a SpawnError, or a previous
           process still running, becomes Aborted(SPAWN_ERROR, None). Then starts one supervisor thread.
         """
@@ -119,6 +128,9 @@ class LoginService:
             # is gone, so two CLIs never write the same home.
             previous_gone = previous is None or previous.wait(_REAP_S) is not None
             if self._probe.check().next_step is not SetupStep.LOGIN:
+                # The server may still wait, having missed the signal of the attempt that wrote the login (the API
+                # restarted before that attempt ended): signal again, for its own check to judge.
+                self._signal.changed()
                 raise AlreadyLoggedIn("the login step is done")
             with self._changed:
                 attempt_id = self._new_id()
@@ -192,6 +204,9 @@ class LoginService:
         if after.state is not before.state:
             reason = f" {after.reason.value}" if after.reason is not None else ""
             self._log(f"login {after.attempt_id} {before.state.value}->{after.state.value}{reason}")
+            if after.state in TERMINAL_STATES:
+                # The CLI may have written or removed the login whatever the end: the server's own check judges it.
+                self._signal.changed()
         self._changed.notify_all()
         return after
 

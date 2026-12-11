@@ -93,7 +93,14 @@ There are two lasting volumes, so that code and caches that fill theirs cannot b
 | **workspace** | The rest of the home: `~/workspace` (session folders), `~/workspace/.repositories` (shared clones), installed tools and caches. Also `/tmp`, and the folders of `~/.claude` that grow, such as `projects` with the sessions' history; both are kept in `~/.klaude` |
 
 `/run/klaude` is a small volume in memory, for what only matters while the pod lives. The API reads the repositories' status
-there, which the diagram leaves out. The chart's README has
+there, which the diagram leaves out. `/run/klaude-setup` is another, which the API writes and `server` only watches: when a
+sign-in by the API ends, or the API refuses one because the login is there (and once when the API starts), it renames a file
+there, and `klaude-entrypoint`, waiting for the sign-in, checks it again. The reason: under VM runtimes such as Kata
+Containers each container's mount of a shared persistent volume is a share of its own, and a file event from another
+container's write does not reach it. A memory `emptyDir` is one tmpfs in the pod's sandbox, where events do cross under runc
+and Kata (the tests show it under runc; other sandboxes, gVisor for one, are not covered). The check that follows the signal
+still reads the login through the server's own share: under Kata that relies on virtio-fs cache expiry, which the default
+`auto` mode gives and `always` may not. The chart's README has
 [the two lasting volumes in detail](../charts/klaude/README.md#the-volumes): what is on them, their sizes and their claims.
 
 ## A session's life
@@ -200,5 +207,5 @@ the API protects itself.
 | Which hook calls what, and for how long | [`claude-settings.json`](../images/server/claude-settings.json) | [`test_tracer.py`](../tests/server/test_tracer.py), with the real Claude Code |
 | The servers' lines in the log | [`log-filter.awk`](../images/server/log-filter.awk) | [`test_log_filter.py`](../tests/server/test_log_filter.py) |
 | Docker | [`dockerd.sh`](../charts/klaude/files/dockerd.sh) | [`test_docker.py`](../tests/server/test_docker.py) |
-| The API: its routes, the sign-in and the metrics | [`routes.py`](../src/klaude_api/routes.py), [`login.py`](../src/klaude_api/login.py), [`metrics.py`](../src/klaude_api/metrics.py) | [`tests/api/`](../tests/api) |
+| The API: its routes, the sign-in, its signal to the server and the metrics | [`routes.py`](../src/klaude_api/routes.py), [`login.py`](../src/klaude_api/login.py), [`setup_signal.py`](../src/klaude_api/setup_signal.py), [`metrics.py`](../src/klaude_api/metrics.py) | [`tests/api/`](../tests/api) |
 | Both images, the sessions' tools and their shell (nvm, `.nvmrc`) | [`Dockerfile`](../Dockerfile), [`bash-env.sh`](../images/server/bash-env.sh) | [`smoke.sh`](../tests/server/smoke.sh) and [`test_tools.py`](../tests/server/test_tools.py) |

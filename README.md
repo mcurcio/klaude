@@ -362,6 +362,13 @@ which opens in a new tab, and paste the code it shows back into klaude's page, w
 browser blocks the tab, use the link on the page. The code always has to be pasted: that is how `claude auth login`
 finishes here.
 
+When a sign-in through the page ends, or the page refuses one because the server is already signed in, the API tells the
+server through a small volume in memory, `/run/klaude-setup`, and the server checks its sign-in again. Under VM runtimes
+such as Kata Containers each container has its own share of the config volume, so a file event there does not reach the
+server's container; a volume in memory is one file system in the pod, where events cross under runc and Kata. So under such
+a runtime, sign in through the page or in the `server` container, never with `claude auth login` run in the `api`
+container: that writes the login with no signal, and the server goes on waiting.
+
 The page is **off by default** for a reason: **whoever approves that link with their claude.ai account controls the
 server**, and with it everything the server can reach (its git token, its MCP servers, its checkouts). Enable it only
 behind your own authentication:
