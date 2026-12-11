@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.server.conftest import HOME, REPO_ROOT
+from tests.server.conftest import CONFIG_DIR, HOME, REPO_ROOT
 from tests.server.real_cli import MIN_FREE_SPACE, NAME, TOKEN, RealCli, docker, make_certificates
 
 # network: the CLI itself is downloaded.
@@ -43,7 +43,7 @@ def certificates(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.fixture(scope="module")
 def cli(server_image: str, api_image: str, chart_default_claude: Path, certificates: Path) -> Iterator[RealCli]:
     """One pod for the module, with a repository for each test."""
-    repositories = {"app": "", "crew": "", "standing": "", "installer": SETUP, "away": ""}
+    repositories = {"app": "", "crew": "", "standing": "", "installer": SETUP, "away": "", "hookless": SETUP}
     cli = RealCli(server_image, api_image, chart_default_claude, certificates, repositories)
     try:
         cli.served()
@@ -123,6 +123,21 @@ def test_setup_comes_before_the_first_message_and_a_failure_blocks_it(cli: RealC
         assert '"content": "ran\\n' in cli.ask(session, "cat node_modules")
 
 
+def test_a_repository_cannot_turn_the_hooks_off(cli: RealCli) -> None:
+    """Without them its sessions would run no setup, and never count as over."""
+    cli.sh("touch ~/installed")
+    cli.sh(
+        "cd ~/elsewhere/hookless && mkdir .claude && echo '{\"disableAllHooks\": true}' >.claude/settings.json"
+        " && git add . && git commit -qm settings && git push -q origin HEAD:main"
+    )
+    session = cli.start_session("hookless")
+
+    assert '"content": "ran\\n' in cli.ask(session, "cat node_modules")
+
+    pid = cli.sh(f"cut -d ' ' -f 1 /run/klaude/claims/session_{session}").strip()
+    assert cli.sh(f"readlink /proc/{pid}/cwd") == f"{cli.folder('hookless', session)}\n"
+
+
 def test_a_session_without_its_code_says_why_and_the_next_one_works(cli: RealCli) -> None:
     cli.sh("mv ~/origins/away.git ~/origins/gone")
     assert cli.refusal("away").startswith("klaude: could not fetch away, and does not start from old code: fatal: ")
@@ -148,7 +163,7 @@ def test_the_log_holds_events_and_nothing_anyone_wrote(cli: RealCli) -> None:
     for private in (said, "A secret title", f"{NAME} app", TOKEN, "Capacity", "\x1b", "RUN["):
         assert private not in cli.log()
     assert all(
-        line.partition(": ")[0] in {"klaude-entrypoint", "app", "crew", "standing", "installer", "away"}
+        line.partition(": ")[0] in {"klaude-entrypoint", "app", "crew", "standing", "installer", "away", "hookless"}
         for line in lines
     )
 
@@ -162,6 +177,9 @@ def test_sessions_survive_a_restart_of_the_container(
         # One with nothing in it, which Claude Code removes as it stops unless told otherwise, and one with a commit.
         idle, working = cli.start_session("app"), cli.start_session("app")
         cli.ask(working, "git switch -qc feature && git commit -q --allow-empty -m mine")
+
+        # A session can write here. With the hooks off no server could start: they make the folders.
+        cli.sh(f"cd {CONFIG_DIR} && jq '.disableAllHooks = true' settings.json >/tmp/s && cp /tmp/s settings.json")
 
         docker("restart", "-t", "20", cli.server)
 

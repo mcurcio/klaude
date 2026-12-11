@@ -351,6 +351,18 @@ def test_tmp_is_emptied_at_the_start(start_server: StartServer) -> None:
     assert server.sh("ls -A /tmp").stdout == ""
 
 
+def test_a_tmp_that_is_gone_is_named(server_image: str, stub_claude_dir: Path) -> None:
+    """The kubelet makes a mount's missing folder again, as root's."""
+    extra = ("--mount", "type=tmpfs,dst=/tmp,tmpfs-mode=0755", *RUN_VOLUME)
+
+    result = run(
+        server_image, "klaude-entrypoint", env=BASE_ENV, volumes={stub_claude_dir: f"{CLAUDE_DIR}:ro"}, extra=extra
+    )
+
+    assert result.returncode == 1
+    assert "Its folder on the workspace volume, ~/.klaude, may have been deleted" in result.stderr
+
+
 # A klaude-ready stand-in on the stub directory (first on the image's PATH): `login` until $CLAUDE_CONFIG_DIR/fail
 # exists (the directory the entrypoint watches), then the status that file holds.
 STUB_READY = """#!/bin/sh
@@ -514,6 +526,21 @@ def test_a_failed_clone_is_logged_and_stops_no_server(start_server: StartServer)
     assert "gone: klaude: could not clone the repository: " in server.logs()
 
 
+def test_the_locks_a_killed_git_left_are_gone_after_a_restart(start_server: StartServer) -> None:
+    server = start_server(env=repositories("app"), setup=ORIGINS)
+    served(server, "app")
+    clone = f"{HOME}/{WORKSPACE}/.repositories/app.git"
+    left = " ".join(f"{clone}/{file}.lock" for file in ("config", "HEAD", "packed-refs", "refs/remotes/origin/main"))
+    assert server.sh(f"touch {left} && rm {HOME}/calls.log").returncode == 0
+
+    subprocess.run(["docker", "restart", "-t", "15", server.name], capture_output=True, timeout=60, check=True)
+
+    served(server, "app")
+    assert "could not" not in server.logs()
+    assert server.sh(f"find {clone} -name '*.lock'").stdout == ""
+    assert server.sh(f"git -C {clone} config remote.origin.url").stdout == f"file://{HOME}/origins/app.git\n"
+
+
 # A stand-in for git, first on the scripts' PATH: how many fetch at once goes to ~/at-once, and "slow" never ends.
 COUNTING_GIT = f"""#!/bin/bash
 [[ " $* " == *" fetch "* ]] || exec /usr/bin/git "$@"
@@ -578,6 +605,20 @@ def test_sigterm_stops_every_server_at_once(start_server: StartServer, pod_volum
     assert "server ended" not in server.logs()
     left = run(pod_volumes.image, "ls", "/run/klaude", env={}, volumes={}, extra=pod_volumes.server_options())
     assert "stopping" in left.stdout.split()
+
+
+def test_a_server_that_does_not_stop_is_killed(start_server: StartServer, stub_claude_dir: Path) -> None:
+    stubborn = "#!/bin/bash\ntrap '' TERM\necho running >&2\nwhile :; do sleep 1; done\n"
+    write_executable(stub_claude_dir / "bin" / "claude", stubborn)
+    # With 2 seconds for the entrypoint's 20.
+    copy = f"{HOME}/impatient"
+    impatient = f"sed 's/^stop_limit=20$/stop_limit=2/' /usr/local/bin/klaude-entrypoint >{copy}\n"
+    server = start_server(setup=f"{SIGN_IN}\n{impatient}grep -qx stop_limit=2 {copy}\nexec bash {copy}")
+    assert wait_until(lambda: True if "klaude: running" in server.logs() else None, timeout=20), server.logs()
+
+    subprocess.run(["docker", "stop", "-t", "15", server.name], capture_output=True, timeout=60, check=True)
+
+    assert server.exit_status() == 0
 
 
 @pytest.mark.parametrize(("signal", "status"), [("KILL", 137), ("TERM", 143)])

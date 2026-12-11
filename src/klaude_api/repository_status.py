@@ -38,7 +38,7 @@ class RepositoryStatus:
 
     name: str  # [A-Za-z0-9_-][A-Za-z0-9._-]{0,62}, so safe as a label value
     ready: bool
-    kept: int  # >= 0
+    kept: int | None  # >= 0; None: klaude-checkout could not tell
 
 
 class RepositoryStatusSource(Protocol):
@@ -56,7 +56,8 @@ class DirectoryRepositoryStatusSource:
         self._directory = directory
 
     def read(self) -> tuple[RepositoryStatus, ...]:
-        """One status for each file that holds {"ready": <bool>, "kept": <number from 0>}; () without the directory."""
+        """One status for each file that holds {"ready": <bool>, "kept": <number from 0, or null>}; () without the
+        directory."""
         try:
             directory = os.open(self._directory, _OPEN_DIRECTORY)
         except OSError:
@@ -77,6 +78,8 @@ def _read_status(directory: int, name: str) -> RepositoryStatus | None:
     # RecursionError: deeply nested JSON. ValueError covers bad JSON and bad UTF-8.
     with suppress(OSError, ValueError, RecursionError):
         match json.loads(_read_regular_file(directory, f"{name}.json")):
+            case {"ready": bool(ready), "kept": None}:
+                return RepositoryStatus(name, ready, None)
             case {"ready": bool(ready), "kept": int(kept)} if not isinstance(kept, bool) and 0 <= kept <= _MAX_KEPT:
                 return RepositoryStatus(name, ready, kept)
     return None

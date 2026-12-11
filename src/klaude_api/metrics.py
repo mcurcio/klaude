@@ -60,7 +60,7 @@ def render_repository_metrics(statuses: Sequence[RepositoryStatus]) -> str:
     """The text exposition for the repositories' recorded statuses; "" when there are none.
 
     klaude_repository_ready{repository="<name>"} 1 or 0, and
-    klaude_kept_sessions{repository="<name>"} the number of items of kept work.
+    klaude_kept_sessions{repository="<name>"} the number of items of kept work, with no sample when that is not known.
     """
     if not statuses:
         return ""
@@ -73,7 +73,7 @@ def render_repository_metrics(statuses: Sequence[RepositoryStatus]) -> str:
         f"# HELP {METRIC_KEPT_SESSIONS} Ended sessions' work that is on no remote: folders with uncommitted changes,"
         " and branches or commits not pushed.",
         f"# TYPE {METRIC_KEPT_SESSIONS} gauge",
-        *(f'{METRIC_KEPT_SESSIONS}{{{LABEL_REPOSITORY}="{s.name}"}} {s.kept}' for s in statuses),
+        *(f'{METRIC_KEPT_SESSIONS}{{{LABEL_REPOSITORY}="{s.name}"}} {s.kept}' for s in statuses if s.kept is not None),
     ]
     return "".join(f"{line}\n" for line in lines)
 

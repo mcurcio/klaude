@@ -102,6 +102,12 @@ def test_repositories() -> None:
     assert render_repository_metrics([]) == ""
 
 
+def test_kept_work_that_is_not_known_has_no_sample() -> None:
+    text = render_repository_metrics([RepositoryStatus("app", False, None)])
+    assert 'klaude_repository_ready{repository="app"} 0\n' in text
+    assert "klaude_kept_sessions{" not in text
+
+
 def test_each_scrape_reads_the_repositories_afresh(tmp_path: Path) -> None:
     router = Router(metrics_routes(CountingProbe(None), DirectoryRepositoryStatusSource(tmp_path)))
     assert scrape(router)[2] == render_setup_metrics(None)

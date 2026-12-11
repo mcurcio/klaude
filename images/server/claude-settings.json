@@ -1,4 +1,5 @@
 {
+  "disableAllHooks": false,
   "hooks": {
     "WorktreeCreate": [
       { "hooks": [{ "type": "command", "command": "/usr/local/bin/klaude-checkout create", "timeout": 600 }] }

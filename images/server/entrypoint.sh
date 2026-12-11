@@ -62,7 +62,8 @@
 #      file; every other key kept. A missing, empty or blank file counts as {}; one that holds anything but a single
 #      JSON object exits the entrypoint 1, naming it, and is left as it is.
 #   8. Run the servers, all at once:
-#        each repository     `klaude-checkout prepare`, then, whether or not that failed, in $HOME/workspace/<repository>:
+#        each repository     delete the lock files that a killed git left in its shared clone: no git runs yet. Then
+#                            `klaude-checkout prepare`, then, whether or not that failed, in $HOME/workspace/<repository>:
 #                            claude remote-control --name "$KLAUDE_NAME <repository>" --spawn worktree
 #                              --capacity <sessions + 1> --settings <claude-settings.json: klaude-checkout's hooks>
 #        no repositories     in $HOME/workspace: claude remote-control --name "$KLAUDE_NAME"
@@ -71,7 +72,8 @@
 #      A server's stdout is its terminal interface: log-filter.awk keeps the log's lines of it. Its stderr is copied. Each
 #      line starts with the repository's name ("klaude" without repositories).
 #   9. The first server to exit (it does so after a lost connection it cannot restore) ends the container, for the kubelet
-#      to restart: stop the others, then exit with its status, or 1 if that is 0. On SIGTERM: stop them all, exit 0.
+#      to restart: stop the others, then exit with its status, or 1 if that is 0. On SIGTERM: stop them all, exit 0. One that has not
+#      stopped 20 seconds later is killed.
 set -euo pipefail
 
 session_path=$PATH
@@ -79,6 +81,7 @@ PATH=${PATH//":${HOME:-}/.local/bin:"/:}
 run_dir=/run/klaude
 docker_dir=/run/klaude-docker
 share_dir=/usr/local/share/klaude
+stop_limit=20
 
 log() {
     echo "klaude-entrypoint: $*"
@@ -204,6 +207,8 @@ jq -ne --argjson servers "$mcp_servers" '$servers | type == "object"' >/dev/null
 
 # 2. A clean /tmp, as a container's own would be; what cannot be deleted is no reason not to start. Then the workspace and
 # Claude Code's state directory (klaude-ready has checked CLAUDE_CONFIG_DIR is absolute).
+[ -w /tmp ] || fail 1 "/tmp is not writable. Its folder on the workspace volume, ~/.klaude, may have been deleted: delete \
+the pod, and the new one makes it again"
 find /tmp -mindepth 1 -type d ! -perm -u+rwx -exec chmod u+rwx {} \; 2>/dev/null || true
 find /tmp -mindepth 1 -delete || log "could not empty /tmp"
 workspace="$HOME/workspace"
@@ -322,7 +327,11 @@ filters=()
 
 prepare_repository() {
     # Its message is in the log. The server starts all the same: the next session tries again.
-    if [ -d "$workspace/.repositories/$1.git" ]; then
+    local clone=$workspace/.repositories/$1.git
+    if [ -d "$clone" ]; then
+        # git never takes over the lock of a process that was killed: each would block every new session for good.
+        find "$clone" -path "$clone/objects/??" -prune -o -type f -name '*.lock' -exec rm -f -- {} + ||
+            log "could not delete the lock files in $clone"
         klaude-checkout prepare "$1" || true
     else
         read -r _ <&5
@@ -392,7 +401,7 @@ if [ -z "$terminated" ]; then
 else
     status=0
 fi
-wait_at_most 20 "${!label_of[@]}"
+wait_at_most "$stop_limit" "${!label_of[@]}"
 # What the servers said last. A process they left behind can hold the pipes open.
 wait_at_most 2 "${filters[@]}"
 exec 4>&-

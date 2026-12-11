@@ -149,7 +149,8 @@ klaude_kept_sessions{repository="handbook"} 0
 - `klaude_repository_ready{repository}`: one series for each repository. 1 when the last thing klaude did for it
   succeeded: the clone, a fetch, the free space check, or making a session's folder. 0 when it failed.
 - `klaude_kept_sessions{repository}`: one series for each repository. The number of items of kept work: folders of ended
-  sessions that are not removed, and branches and commits that are on no remote. One session can leave several.
+  sessions that are not removed, branches and commits that are on no remote, and stashes. One session can leave several.
+  Absent while git cannot read the repository's shared clone: nobody can then say what is kept.
 
 The two repository metrics are the **last recorded state**. The server records it when it starts and when a session starts or
 ends, never on a timer, and counts the kept work also at each message in the standing session. So:

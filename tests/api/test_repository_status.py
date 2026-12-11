@@ -18,11 +18,13 @@ GOOD = '{"ready": true, "kept": 2}\n'
 def test_reads_each_repository_sorted_by_name(tmp_path: Path) -> None:
     (tmp_path / "docs.json").write_text('{"ready": false, "kept": 0}')
     (tmp_path / "app.v2.json").write_text(GOOD)
+    (tmp_path / "broken.json").write_text('{"ready": false, "kept": null}')
     longest = "a" * 63
     (tmp_path / f"{longest}.json").write_text(GOOD)
     assert DirectoryRepositoryStatusSource(tmp_path).read() == (
         RepositoryStatus(longest, True, 2),
         RepositoryStatus("app.v2", True, 2),
+        RepositoryStatus("broken", False, None),
         RepositoryStatus("docs", False, 0),
     )
 

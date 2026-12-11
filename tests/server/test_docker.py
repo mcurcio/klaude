@@ -131,6 +131,17 @@ def test_a_container_works_in_the_sessions_folder(pod: Pod) -> None:
     assert pod.sh("stat -c %u:%g made made/file && rm -r made") == "10001:10001\n10001:10001\n"
 
 
+def test_only_docker_deletes_what_a_container_made_as_another_user(pod: Pod) -> None:
+    """As a database image does with its data folder; README.md says how to delete it."""
+    pod.sh(f'docker run --rm -v "$PWD:/w" {IMAGE} /bin/sh -c "mkdir /w/data; chown 999 /w/data; chmod 700 /w/data"')
+    assert pod.sh("stat -c %u data") == "100998\n"
+    assert pod.run("chmod u+w data").returncode != 0
+
+    pod.sh(f"docker run --rm -v \"$PWD:/trash\" {IMAGE} sh -c 'rm -rf /trash/*'")
+
+    assert pod.sh("ls") == ""
+
+
 def test_build_and_compose(pod: Pod) -> None:
     pod.sh(f"echo context >copied && printf 'FROM {IMAGE}\\nCOPY copied /\\nRUN cat /copied >/built\\n' >Dockerfile")
     pod.sh("""cat >compose.yaml <<'END'
