@@ -362,6 +362,10 @@ which opens in a new tab, and paste the code it shows back into klaude's page, w
 browser blocks the tab, use the link on the page. The code always has to be pasted: that is how `claude auth login`
 finishes here.
 
+When a sign-in ends, the API tells the server through a small volume in memory, `/run/klaude-setup`, and the server checks
+its sign-in again. A file event on the config volume may never reach the server's container (under VM runtimes such as Kata
+Containers each container has its own share of the volume); one on a volume in memory always does.
+
 The page is **off by default** for a reason: **whoever approves that link with their claude.ai account controls the
 server**, and with it everything the server can reach (its git token, its MCP servers, its checkouts). Enable it only
 behind your own authentication:

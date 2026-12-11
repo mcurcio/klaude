@@ -21,6 +21,7 @@ from klaude_api.repository_status import DirectoryRepositoryStatusSource
 from klaude_api.routes import v1_routes
 from klaude_api.service import LoginService
 from klaude_api.settings import Settings, SettingsError
+from klaude_api.setup_signal import DirectorySetupSignal
 from klaude_api.setup_status import ReadyScriptProbe
 from klaude_api.web import Router, serve
 
@@ -66,7 +67,8 @@ def main(environ: Mapping[str, str] | None = None, flags: IsolationFlags | None 
     Then Settings.from_env(os.environ when None); a SettingsError exits 2 with its message.
     Then builds ReadyScriptProbe(settings.ready_script, claude_config_dir=...)
     and, ONLY when settings.sign_in is set, a LoginService spawning
-    PipeLoginProcess.spawn(sign_in.claude_bin, email=..., claude_home=..., claude_config_dir=...);
+    PipeLoginProcess.spawn(sign_in.claude_bin, email=..., claude_home=..., claude_config_dir=...)
+    that signals each attempt's end through DirectorySetupSignal(settings.setup_signal_dir);
     with sign-in off no service and no spawn callable exist. Serves the v1
     routes on settings.port and the metrics route on settings.metrics_port
     (with the repositories' metrics only when settings.repository_status_dir is set),
@@ -102,6 +104,7 @@ def main(environ: Mapping[str, str] | None = None, flags: IsolationFlags | None 
                 claude_config_dir=settings.claude_config_dir,
             ),
             probe=probe,
+            signal=DirectorySetupSignal(settings.setup_signal_dir, log=_log),
             log=_log,
         )
 

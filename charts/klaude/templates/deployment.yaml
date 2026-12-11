@@ -233,6 +233,8 @@ spec:
             - name: KLAUDE_API_REPOSITORY_STATUS_DIR
               value: /run/klaude/status
             {{- end }}
+            - name: KLAUDE_API_SETUP_SIGNAL_DIR
+              value: /run/klaude-setup
           volumeMounts:
             # Claude Code's state, never the code or the sessions' history. Read-only unless the sign-in routes are on:
             # a sign-in writes the login there.
@@ -242,6 +244,10 @@ spec:
               readOnly: {{ not $signIn }}
             - name: api-tmp
               mountPath: /tmp
+            # Where a sign-in's end is signalled to the server: written only by a sign-in.
+            - name: setup-signal
+              mountPath: /run/klaude-setup
+              readOnly: {{ not $signIn }}
             {{- if .Values.repositories }}
             # Where the server records each repository's status.
             - name: run
@@ -377,6 +383,10 @@ spec:
               subPath: .klaude/tmp
             - name: run
               mountPath: /run/klaude
+            # Watched while waiting for the sign-in: the API signals there.
+            - name: setup-signal
+              mountPath: /run/klaude-setup
+              readOnly: true
             - name: claude
               mountPath: /opt/klaude/claude
               readOnly: true
@@ -415,6 +425,12 @@ spec:
         - name: api-tmp
           emptyDir:
             sizeLimit: 64Mi
+        # The API tells the server a sign-in ended by renaming a file here. In memory: a file event on a persistent volume
+        # reaches only the container that wrote it under some runtimes (VM runtimes such as Kata), one in memory every one.
+        - name: setup-signal
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
         {{- if $docker.enabled }}
         # Docker's socket.
         - name: docker-run

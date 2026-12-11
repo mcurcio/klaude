@@ -18,6 +18,7 @@ from tests.server.conftest import (
     DOCKER_MOUNTS,
     REPO_ROOT,
     SERVER_MOUNTS,
+    SETUP_SIGNAL_DIR,
 )
 
 if TYPE_CHECKING:
@@ -239,7 +240,8 @@ def test_volumes() -> None:
     assert volumes["claude"]["emptyDir"] == {"sizeLimit": "1Gi"}
     assert volumes["run"]["emptyDir"] == {"medium": "Memory", "sizeLimit": "64Mi"}
     assert volumes["api-tmp"]["emptyDir"] == {"sizeLimit": "64Mi"}
-    assert len(volumes) == 5
+    assert volumes["setup-signal"]["emptyDir"] == {"medium": "Memory", "sizeLimit": "1Mi"}
+    assert len(volumes) == 6
     install = _mounts(_container(pod, "install"))
     assert install == {"claude": {"name": "claude", "mountPath": "/opt/klaude/claude"}}
 
@@ -250,6 +252,27 @@ def test_the_server_mounts_what_the_image_is_tested_on() -> None:
     mounts = _container(_pod(render()), "server")["volumeMounts"]
     assert mounts[-1] == {"name": "claude", "mountPath": "/opt/klaude/claude", "readOnly": True}
     assert [(m["name"], m.get("subPath", ""), m["mountPath"]) for m in mounts[:-1]] == list(SERVER_MOUNTS)
+
+
+@pytest.mark.parametrize("sign_in", [False, True])
+def test_the_api_signals_the_server_through_a_memory_volume(sign_in: bool) -> None:
+    """A file event on the config volume may not cross containers (VM runtimes); one in memory does. The API writes the
+    signal only when its sign-in is on; the server only watches it."""
+    pod = _pod(render({"api": {"signIn": {"enabled": sign_in}}}))
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    assert volumes["setup-signal"]["emptyDir"]["medium"] == "Memory"
+    api = _container(pod, "api")
+    assert _env(api)["KLAUDE_API_SETUP_SIGNAL_DIR"] == SETUP_SIGNAL_DIR
+    assert _mounts(api)["setup-signal"] == {
+        "name": "setup-signal",
+        "mountPath": SETUP_SIGNAL_DIR,
+        "readOnly": not sign_in,
+    }
+    assert _mounts(_container(pod, "server"))["setup-signal"] == {
+        "name": "setup-signal",
+        "mountPath": SETUP_SIGNAL_DIR,
+        "readOnly": True,
+    }
 
 
 def test_the_volumes_container_sees_both_volumes_whole() -> None:
@@ -567,6 +590,7 @@ def test_api_env() -> None:
         "KLAUDE_API_SIGN_IN": "false",
         "KLAUDE_API_POD_IPS": {"fieldRef": {"fieldPath": "status.podIPs"}},
         "KLAUDE_API_ALLOWED_HOSTS": "t-klaude,t-klaude.default.svc,t-klaude.default.svc.cluster.local",
+        "KLAUDE_API_SETUP_SIGNAL_DIR": "/run/klaude-setup",
     }
 
 

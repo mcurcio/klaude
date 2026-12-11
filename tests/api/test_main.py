@@ -29,12 +29,14 @@ from klaude_api import (
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_REPOSITORY_STATUS_DIR,
+    ENV_SETUP_SIGNAL_DIR,
     ENV_SIGN_IN,
     ENV_SIGN_IN_EMAIL,
 )
 from klaude_api.__main__ import InterpreterNotIsolated, main, require_isolated
 from klaude_api.process import PipeLoginProcess
 from klaude_api.service import LoginService
+from klaude_api.setup_signal import SIGNAL_FILE
 from klaude_api.web import Request, Router
 from tests.api.fake_claude import CHILD_RECORD, login_url, write_wrapper
 from tests.api.listeners import listening_on_all_interfaces
@@ -199,12 +201,15 @@ def test_the_email_reaches_the_link_and_nothing_else(tmp_path: Path) -> None:
     a metric, the page or an error's detail."""
     email = "someone@example.com"
     port, metrics_port = free_port(), free_port()
+    signal_dir = tmp_path / "setup-signal"
+    signal_dir.mkdir()
     environ = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         **environ_for(tmp_path, port=port, metrics_port=metrics_port),
         ENV_SIGN_IN: "true",
         ENV_SIGN_IN_EMAIL: email,
         ENV_CLAUDE_BIN: str(write_wrapper(tmp_path)),
+        ENV_SETUP_SIGNAL_DIR: str(signal_dir),
     }
     log = tmp_path / "log"
     with log.open("w") as stderr:
@@ -232,6 +237,8 @@ def test_the_email_reaches_the_link_and_nothing_else(tmp_path: Path) -> None:
         while view["state"] != "failed":
             view = json.loads(get(port, f"/api/v1/login/{attempt}?after={view['state']}")[1])
         assert "invalid_grant" in view["detail"]
+        # A failed sign-in is signalled to the server too: the CLI may have changed the login before it failed.
+        assert [path.name for path in signal_dir.iterdir()] == [SIGNAL_FILE]
         seen += [json.dumps(view), get(port, "/api/v1/status")[1], get(metrics_port, "/metrics")[1]]
         seen += [get(port, path)[1] for path in ("/", "/app.js")]
     finally:

@@ -85,12 +85,29 @@ class FakeProbe:
         return SetupStatus(self.step)
 
 
+class RecordingSignal:
+    """Records each signal with the attempt's state at that moment."""
+
+    def __init__(self) -> None:
+        self.service: LoginService | None = None
+        self.seen: list[LoginState] = []
+
+    def changed(self) -> None:
+        assert self.service is not None
+        # Called after the change (under the service's reentrant lock): the attempt is already in its new state.
+        self.seen.append(self.service.current().state)
+
+
 class Harness:
     def __init__(self, timeouts: Timeouts = FAST) -> None:
         self.probe = FakeProbe()
         self.processes: list[FakeProcess] = []
         self.lines: list[str] = []
-        self.service = LoginService(spawn=self._spawn, probe=self.probe, timeouts=timeouts, log=self.lines.append)
+        self.signal = RecordingSignal()
+        self.service = LoginService(
+            spawn=self._spawn, probe=self.probe, signal=self.signal, timeouts=timeouts, log=self.lines.append
+        )
+        self.signal.service = self.service
 
     def _spawn(self) -> LoginProcess:
         process = FakeProcess()
@@ -145,11 +162,14 @@ def test_a_spawn_error_fails_the_attempt() -> None:
     def broken() -> LoginProcess:
         raise SpawnError("the CLI did not start (FileNotFoundError)")
 
-    service = LoginService(spawn=broken, probe=FakeProbe(), timeouts=FAST, log=lambda _: None)
+    signal = RecordingSignal()
+    service = LoginService(spawn=broken, probe=FakeProbe(), signal=signal, timeouts=FAST, log=lambda _: None)
+    signal.service = service
     attempt, created = service.start()
     assert created
     assert attempt.state is LoginState.FAILED
     assert attempt.reason is FailureReason.SPAWN_ERROR
+    assert signal.seen == [LoginState.FAILED]
 
 
 def test_no_code_before_the_deadline_expires_and_kills() -> None:
@@ -292,3 +312,35 @@ def test_log_lines_hold_no_link_code_or_output(harness: Harness) -> None:
         assert EXPECTED_CODE not in line
         assert "secret-ish" not in line
         assert line.startswith(f"login {attempt_id} ")
+
+
+# --- the signal to the server: once at every end, never before ------------------------------
+
+
+def test_a_success_signals_the_server_once(harness: Harness) -> None:
+    attempt_id, process = harness.awaiting_code()
+    harness.service.submit_code(attempt_id, LoginCode.parse(EXPECTED_CODE))
+    assert harness.signal.seen == []
+    harness.probe.step = None
+    process.exit(0)
+    harness.until(attempt_id, LoginState.SUCCEEDED)
+    assert harness.signal.seen == [LoginState.SUCCEEDED]
+
+
+def test_a_failure_signals_the_server_once(harness: Harness) -> None:
+    """The CLI may have written the login before it failed: the server judges it."""
+    attempt_id, process = harness.awaiting_code()
+    harness.service.submit_code(attempt_id, LoginCode.parse(EXPECTED_CODE))
+    process.exit(1)
+    harness.until(attempt_id, LoginState.FAILED)
+    process.exit(1)
+    assert harness.signal.seen == [LoginState.FAILED]
+
+
+def test_an_expiry_and_a_shutdown_signal_the_server() -> None:
+    h = Harness(Timeouts(start_s=WAIT_S, code_s=0.2, submit_s=WAIT_S))
+    attempt_id, _ = h.awaiting_code()
+    h.until(attempt_id, LoginState.EXPIRED)
+    h.awaiting_code()
+    h.service.shutdown()
+    assert h.signal.seen == [LoginState.EXPIRED, LoginState.FAILED]

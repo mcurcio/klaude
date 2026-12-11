@@ -66,12 +66,14 @@ volumes show the whole disk's: the check then protects nothing, and your `size` 
 `persistence.workspace.enabled: false` it is worse: the kubelet evicts the pod when the volume grows over its `size`, and the
 code on it is lost.
 
-The pod also uses `emptyDir` volumes. Those on the node's disk are Claude Code's binary (at most 1Gi), the API's `/tmp`
-(64Mi), and Docker's data when `docker.storage.kind` is `emptyDir` (`docker.storage.size`). If you set `ephemeral-storage`
-limits, or your cluster sets them for you, they must count these: the kubelet evicts a pod that uses more than its
-containers' limits together. Docker's `emptyDir` is the large one, and other pods of the node live off the same disk. So the
-`docker` container requests `docker.storage.size` as `ephemeral-storage`, and the pod only goes to a node that has it. Your own
-`ephemeral-storage` in `docker.resources` replaces that.
+The pod also uses `emptyDir` volumes. Those in memory are small: the server's `/run/klaude` (64Mi), `/run/klaude-setup`
+(1Mi), where the API tells the server that a sign-in ended, and with Docker its socket (1Mi). Those on the node's disk are
+Claude Code's binary (at most 1Gi), the API's `/tmp` (64Mi), and Docker's data when `docker.storage.kind` is `emptyDir`
+(`docker.storage.size`). If you set `ephemeral-storage` limits, or your cluster sets them for you, they must count these:
+the kubelet evicts a pod that uses more than its containers' limits together. Docker's `emptyDir` is the large one, and
+other pods of the node live off the same disk. So the `docker` container requests `docker.storage.size` as
+`ephemeral-storage`, and the pod only goes to a node that has it. Your own `ephemeral-storage` in `docker.resources`
+replaces that.
 
 Both volumes attach to the one pod, so on ReadWriteOnce storage they must be attachable on the same node: the
 chart's own claims bind together on a `WaitForFirstConsumer` StorageClass, but two `existingClaim`s already bound

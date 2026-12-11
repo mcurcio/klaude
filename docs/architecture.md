@@ -93,7 +93,11 @@ There are two lasting volumes, so that code and caches that fill theirs cannot b
 | **workspace** | The rest of the home: `~/workspace` (session folders), `~/workspace/.repositories` (shared clones), installed tools and caches. Also `/tmp`, and the folders of `~/.claude` that grow, such as `projects` with the sessions' history; both are kept in `~/.klaude` |
 
 `/run/klaude` is a small volume in memory, for what only matters while the pod lives. The API reads the repositories' status
-there, which the diagram leaves out. The chart's README has
+there, which the diagram leaves out. `/run/klaude-setup` is another, which the API writes and `server` only watches: when a
+sign-in by the API ends, it renames a file there, and `klaude-entrypoint`, waiting for the sign-in, checks it again. The rule
+behind it: **a file watch on a shared persistent volume sees only the writes of its own container** (under VM runtimes such
+as Kata Containers each container's mount is a share of its own); **a file event crosses containers only through a volume in
+memory**. The chart's README has
 [the two lasting volumes in detail](../charts/klaude/README.md#the-volumes): what is on them, their sizes and their claims.
 
 ## A session's life
@@ -200,5 +204,5 @@ the API protects itself.
 | Which hook calls what, and for how long | [`claude-settings.json`](../images/server/claude-settings.json) | [`test_tracer.py`](../tests/server/test_tracer.py), with the real Claude Code |
 | The servers' lines in the log | [`log-filter.awk`](../images/server/log-filter.awk) | [`test_log_filter.py`](../tests/server/test_log_filter.py) |
 | Docker | [`dockerd.sh`](../charts/klaude/files/dockerd.sh) | [`test_docker.py`](../tests/server/test_docker.py) |
-| The API: its routes, the sign-in and the metrics | [`routes.py`](../src/klaude_api/routes.py), [`login.py`](../src/klaude_api/login.py), [`metrics.py`](../src/klaude_api/metrics.py) | [`tests/api/`](../tests/api) |
+| The API: its routes, the sign-in, its signal to the server and the metrics | [`routes.py`](../src/klaude_api/routes.py), [`login.py`](../src/klaude_api/login.py), [`setup_signal.py`](../src/klaude_api/setup_signal.py), [`metrics.py`](../src/klaude_api/metrics.py) | [`tests/api/`](../tests/api) |
 | Both images, the sessions' tools and their shell (nvm, `.nvmrc`) | [`Dockerfile`](../Dockerfile), [`bash-env.sh`](../images/server/bash-env.sh) | [`smoke.sh`](../tests/server/smoke.sh) and [`test_tools.py`](../tests/server/test_tools.py) |

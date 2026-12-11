@@ -3,8 +3,10 @@
 It applies events to the attempt through :func:`klaude_api.login.transition`
 (the only rules), from requests (start, code) and from one supervisor thread
 per attempt (link seen, process exit, a deadline), and wakes waiters on every
-change. It never logs the code, the link or the CLI's output: a log line holds
-the attempt id and its state change.
+change. Every end of an attempt, success or not, is also signalled to the
+server container, which then checks its sign-in again. It never logs the code,
+the link or the CLI's output: a log line holds the attempt id and its state
+change.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from typing import TYPE_CHECKING, Final
 
 from klaude_api.login import (
     ACTIVE_STATES,
+    TERMINAL_STATES,
     Aborted,
     CodeSubmitted,
     DeadlinePassed,
@@ -37,6 +40,8 @@ from klaude_api.terminal import find_login_url
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from klaude_api.setup_signal import SetupSignal
 
 __all__ = ["AlreadyLoggedIn", "LoginService", "NotAwaitingCode", "UnknownAttempt"]
 
@@ -79,6 +84,7 @@ class LoginService:
         *,
         spawn: LoginProcessFactory,
         probe: SetupProbe,
+        signal: SetupSignal,
         timeouts: Timeouts = _DEFAULT_TIMEOUTS,
         clock: Callable[[], float] = time.monotonic,
         new_id: Callable[[], str] = _new_id,
@@ -86,6 +92,7 @@ class LoginService:
     ) -> None:
         self._spawn = spawn
         self._probe = probe
+        self._signal = signal
         self._timeouts = timeouts
         self._clock = clock
         self._new_id = new_id
@@ -192,6 +199,9 @@ class LoginService:
         if after.state is not before.state:
             reason = f" {after.reason.value}" if after.reason is not None else ""
             self._log(f"login {after.attempt_id} {before.state.value}->{after.state.value}{reason}")
+            if after.state in TERMINAL_STATES:
+                # The CLI may have written or removed the login whatever the end: the server's own check judges it.
+                self._signal.changed()
         self._changed.notify_all()
         return after
 

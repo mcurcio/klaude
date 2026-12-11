@@ -26,6 +26,7 @@ __all__ = [
     "ENV_PORT",
     "ENV_READY_SCRIPT",
     "ENV_REPOSITORY_STATUS_DIR",
+    "ENV_SETUP_SIGNAL_DIR",
     "ENV_SIGN_IN",
     "ENV_SIGN_IN_EMAIL",
     "LABEL_NEXT_STEP",
@@ -75,6 +76,10 @@ ENV_POD_IPS: Final = "KLAUDE_API_POD_IPS"
 # Absolute path of the directory where the server's klaude-checkout records each repository's status, as
 # <repository>.json. The chart sets it when repositories are listed. Absent or empty: no repository metrics.
 ENV_REPOSITORY_STATUS_DIR: Final = "KLAUDE_API_REPOSITORY_STATUS_DIR"
+# Absolute path of a directory on a memory volume that the server's entrypoint watches: the API renames a file into it
+# when a sign-in ends, as an event there reaches the server under every container runtime. The chart sets it. Absent
+# or empty: no signal (logged once).
+ENV_SETUP_SIGNAL_DIR: Final = "KLAUDE_API_SETUP_SIGNAL_DIR"
 
 # -- Claude Code's own environment, given to the children ------------------------------
 

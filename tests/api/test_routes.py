@@ -18,6 +18,7 @@ import pytest
 from klaude_api.process import LoginProcess, PipeLoginProcess
 from klaude_api.routes import v1_routes
 from klaude_api.service import LoginService
+from klaude_api.setup_signal import SIGNAL_FILE, DirectorySetupSignal
 from klaude_api.setup_status import ReadyScriptProbe, SetupCheckError, SetupStatus
 from klaude_api.web import SECURITY_HEADERS, HostAllowlist, Request, Router, make_server
 from tests.api.fake_claude import (
@@ -44,6 +45,7 @@ class Server:
     port: int
     lines: list[str]
     home: Path
+    signal_dir: Path
 
     @property
     def host(self) -> str:
@@ -91,13 +93,16 @@ def _serve(tmp_path: Path, *, sign_in: bool) -> Iterator[Server]:
     def spawn() -> LoginProcess:
         return PipeLoginProcess.spawn(wrapper, claude_home=home, claude_config_dir=config)
 
-    service = LoginService(spawn=spawn, probe=probe, log=lines.append) if sign_in else None
+    signal_dir = tmp_path / "setup-signal"
+    signal_dir.mkdir()
+    signal = DirectorySetupSignal(signal_dir, log=lines.append)
+    service = LoginService(spawn=spawn, probe=probe, signal=signal, log=lines.append) if sign_in else None
     router = Router(v1_routes(probe, service))
     httpd = make_server(router, host="127.0.0.1", port=0, allowed_hosts=HostAllowlist(), log=lines.append)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
-        yield Server(httpd.server_address[1], lines, home)
+        yield Server(httpd.server_address[1], lines, home, signal_dir)
     finally:
         if service is not None:
             service.shutdown()
@@ -171,7 +176,8 @@ def test_sign_in_off_answers_404_on_every_sign_in_path(signed_off_server: Server
 def test_a_failing_setup_check_is_500(sign_in: bool) -> None:
     probe = FakeProbe()
     probe.fail = True
-    service = LoginService(spawn=_no_spawn, probe=probe, log=lambda _: None) if sign_in else None
+    signal = DirectorySetupSignal(None, log=lambda _: None)
+    service = LoginService(spawn=_no_spawn, probe=probe, signal=signal, log=lambda _: None) if sign_in else None
     response, _ = Router(v1_routes(probe, service)).dispatch(Request("GET", "/api/v1/status", {}, {}, b""))
     assert (response.status, response.body) == (500, b'{"error":"setup_check_failed"}')
 
@@ -255,6 +261,22 @@ def test_a_sign_in_end_to_end(server: Server) -> None:
             assert secret not in line, line
         assert "{" not in line
         assert "?" not in line
+
+
+def test_a_sign_in_signals_the_server_when_it_ends(server: Server) -> None:
+    """Through the one file the server container's watch sees moved into place; nothing before the end."""
+    status, view = server.post_json("/api/v1/login", {})
+    attempt = view["attempt"]
+    while view["state"] == "starting":
+        status, view = server.get_json(f"/api/v1/login/{attempt}?after=starting")
+    assert (status, view["state"]) == (200, "awaiting_code")
+    assert list(server.signal_dir.iterdir()) == []
+    server.post_json(f"/api/v1/login/{attempt}/code", {"code": EXPECTED_CODE})
+
+    status, view = server.get_json(f"/api/v1/login/{attempt}?after=submitting")
+
+    assert (status, view["state"]) == (200, "succeeded")
+    assert [path.name for path in server.signal_dir.iterdir()] == [SIGNAL_FILE]
 
 
 def test_guarded_requests_are_refused(server: Server) -> None:

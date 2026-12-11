@@ -23,6 +23,7 @@ from klaude_api import (
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_REPOSITORY_STATUS_DIR,
+    ENV_SETUP_SIGNAL_DIR,
     ENV_SIGN_IN,
     ENV_SIGN_IN_EMAIL,
 )
@@ -59,6 +60,11 @@ def _absolute_path(environ: Mapping[str, str], name: str) -> Path:
     if not path.is_absolute():
         raise SettingsError(f"{name} must be an absolute path")
     return path
+
+
+def _optional_path(environ: Mapping[str, str], name: str) -> Path | None:
+    """An absolute path, or None when the variable is absent or empty."""
+    return _absolute_path(environ, name) if environ.get(name) else None
 
 
 def _port(environ: Mapping[str, str], name: str) -> int:
@@ -140,12 +146,16 @@ class Settings:
     allowed_hosts: HostAllowlist
     # Absolute; where the server records each repository's status. None: no repository metrics.
     repository_status_dir: Path | None
+    # Absolute; where the API tells the server a sign-in ended (a memory volume). None: no signal.
+    setup_signal_dir: Path | None
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> Settings:
         """Raises SettingsError for a missing or empty required variable, a
         port that is not ASCII digits or is out of range, equal ports, a
-        non-absolute path, a sign-in value other than exactly 'true' or 'false', or sign-in 'true' without an
+        non-absolute path (ENV_REPOSITORY_STATUS_DIR and ENV_SETUP_SIGNAL_DIR
+        may also be absent or empty), a sign-in value other than exactly
+        'true' or 'false', or sign-in 'true' without an
         absolute ENV_CLAUDE_BIN, an ENV_POD_IPS entry that is not an IP
         address, or an ENV_ALLOWED_HOSTS entry that is not a DNS name or an IP
         address (an empty entry in either), or an ENV_SIGN_IN_EMAIL that is
@@ -163,7 +173,6 @@ class Settings:
             claude_config_dir=_absolute_path(environ, ENV_CLAUDE_CONFIG_DIR),
             sign_in=_sign_in(environ),
             allowed_hosts=_allowed_hosts(environ),
-            repository_status_dir=(
-                _absolute_path(environ, ENV_REPOSITORY_STATUS_DIR) if environ.get(ENV_REPOSITORY_STATUS_DIR) else None
-            ),
+            repository_status_dir=_optional_path(environ, ENV_REPOSITORY_STATUS_DIR),
+            setup_signal_dir=_optional_path(environ, ENV_SETUP_SIGNAL_DIR),
         )

@@ -17,6 +17,8 @@ from tests.server.conftest import (
     CONFIG_DIR,
     HOME,
     RUN_VOLUME,
+    SETUP_SIGNAL_DIR,
+    SETUP_VOLUME,
     WRITES,
     PodVolumes,
     run,
@@ -42,6 +44,11 @@ ANSWERED = {"remoteDialogSeen": True, "projects": TRUSTED}
 type Call = tuple[str, list[str]]
 
 
+def mounts_at(option: str, directory: str) -> bool:
+    """Whether a `docker run` option (--tmpfs's or --mount's value) mounts something at directory."""
+    return option == directory or option.startswith(f"{directory}:") or f"dst={directory}," in f"{option},"
+
+
 class Server:
     """A detached server container running the entrypoint, after an optional shell setup of its home."""
 
@@ -50,8 +57,10 @@ class Server:
     ) -> None:
         self.name = f"klaude-server-test-{uuid.uuid4().hex[:12]}"
         command = ["docker", "run", "-d", "--name", self.name, "-v", f"{claude_dir}:{CLAUDE_DIR}:ro", *extra]
-        if not any("/run/klaude" in option for option in extra):
-            command += RUN_VOLUME
+        # The memory volumes, unless extra mounts one there.
+        for directory, volume in (("/run/klaude", RUN_VOLUME), (SETUP_SIGNAL_DIR, SETUP_VOLUME)):
+            if not any(mounts_at(option, directory) for option in extra):
+                command += volume
         for name, value in env.items():
             command += ["-e", f"{name}={value}"]
         command += [image, "sh", "-c", f"set -e\n{setup}\nexec klaude-entrypoint"]
@@ -157,7 +166,9 @@ def waiting(server: Server) -> None:
 
 
 def test_signing_in_is_the_only_step(start_server: StartServer) -> None:
-    """A fresh home waits, on file events; the sign-in alone starts Remote Control, its two questions answered."""
+    """A fresh home waits, on file events; the sign-in alone starts Remote Control, its two questions answered. The
+    sign-in is written from inside the server container, as `claude auth login` run there writes it: the event in
+    CLAUDE_CONFIG_DIR ends the wait."""
     server = start_server()
     waiting(server)
 
@@ -174,6 +185,77 @@ def test_signing_in_is_the_only_step(start_server: StartServer) -> None:
     assert server.logs().count("waiting for setup") == 1
     assert SETUP_COMPLETE in server.logs()
     assert server.read_json(CONFIG) == ANSWERED
+
+
+class SignalVolume:
+    """The setup-signal memory volume, shared by two containers as in the pod: the server's mount read-only, and the
+    API's writable one in a container of its own. A file event crosses between them only because the volume is in
+    memory, which is what the chart relies on."""
+
+    def __init__(self, image: str) -> None:
+        self.image = image
+        self.name = f"klaude-test-setup-signal-{uuid.uuid4().hex[:12]}"
+        options = ("--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", "o=uid=10001,gid=10001,size=1m")
+        subprocess.run(["docker", "volume", "create", *options, self.name], capture_output=True, check=True, timeout=60)
+
+    def server_options(self) -> tuple[str, ...]:
+        return ("--mount", f"type=volume,src={self.name},dst={SETUP_SIGNAL_DIR},volume-nocopy,readonly")
+
+    def signal(self) -> None:
+        """What the API does when a sign-in ends: a new file renamed into place, from its own container."""
+        script = f'tmp=$(mktemp {SETUP_SIGNAL_DIR}/.changed.XXXXXX) && mv "$tmp" {SETUP_SIGNAL_DIR}/changed'
+        mount = ("--mount", f"type=volume,src={self.name},dst={SETUP_SIGNAL_DIR},volume-nocopy")
+        result = run(self.image, "sh", "-c", script, env={}, volumes={}, extra=mount)
+        assert result.returncode == 0, result.stderr
+
+    def remove(self) -> None:
+        users = ["docker", "ps", "-aq", "--filter", f"volume={self.name}"]
+        containers = subprocess.run(users, capture_output=True, text=True, check=False).stdout.split()
+        if containers:
+            subprocess.run(["docker", "rm", "-f", *containers], capture_output=True, check=False)
+        subprocess.run(["docker", "volume", "rm", "-f", self.name], capture_output=True, check=False)
+
+
+@pytest.fixture
+def signal_volume(server_image: str) -> Iterator[SignalVolume]:
+    volume = SignalVolume(server_image)
+    yield volume
+    volume.remove()
+
+
+# The login is written where the server's watch cannot see it: in a directory it does not watch, read through a link in
+# CLAUDE_CONFIG_DIR. As under a VM runtime, where the API's write to the shared config volume raises no event in the
+# server's container, the login is there and no watched directory has an event.
+UNSEEN = f"{HOME}/unseen"
+UNSEEN_LINK = f"mkdir -p {UNSEEN} && ln -s {UNSEEN}/credentials.json {CONFIG_DIR}/.credentials.json"
+UNSEEN_SIGN_IN = write_file(f"{UNSEEN}/credentials.json", CREDENTIALS)
+
+
+def test_a_sign_in_by_the_api_ends_the_wait_through_its_signal(
+    start_server: StartServer, signal_volume: SignalVolume
+) -> None:
+    """Only the signal ends the wait for a login that raised no event, and only once klaude-ready passes."""
+    server = start_server(setup=f"mkdir -p {CONFIG_DIR} && {UNSEEN_LINK}", extra=signal_volume.server_options())
+    waiting(server)
+
+    # A signal while still signed out: one more check, and the wait goes on.
+    signal_volume.signal()
+    time.sleep(2)
+    assert server.remote_control_call() is None
+    assert server.running(), server.logs()
+    assert server.logs().count("waiting for setup") == 1
+
+    # The login arrives with no event in any watched directory: nothing wakes the server.
+    signed_in = server.sh(UNSEEN_SIGN_IN)
+    assert signed_in.returncode == 0, signed_in.stderr
+    time.sleep(2)
+    assert server.remote_control_call() is None, "the login was seen without an event: the test proves nothing"
+
+    signal_volume.signal()
+
+    call = wait_until(server.remote_control_call, timeout=5)
+    assert call == (f"{HOME}/{WORKSPACE}", REMOTE_CONTROL), server.logs()
+    assert SETUP_COMPLETE in server.logs()
 
 
 def test_a_home_already_signed_in_starts_without_waiting(start_server: StartServer) -> None:

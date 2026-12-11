@@ -17,6 +17,7 @@ from klaude_api import (
     ENV_PORT,
     ENV_READY_SCRIPT,
     ENV_REPOSITORY_STATUS_DIR,
+    ENV_SETUP_SIGNAL_DIR,
     ENV_SIGN_IN,
     ENV_SIGN_IN_EMAIL,
 )
@@ -44,6 +45,7 @@ def test_settings_from_env_with_sign_in_off() -> None:
         sign_in=None,
         allowed_hosts=HostAllowlist(),
         repository_status_dir=None,
+        setup_signal_dir=None,
     )
 
 
@@ -51,6 +53,12 @@ def test_the_repository_status_directory_is_optional() -> None:
     assert Settings.from_env({**GOOD, ENV_REPOSITORY_STATUS_DIR: ""}).repository_status_dir is None
     settings = Settings.from_env({**GOOD, ENV_REPOSITORY_STATUS_DIR: "/run/klaude/status"})
     assert settings.repository_status_dir == Path("/run/klaude/status")
+
+
+def test_the_setup_signal_directory_is_optional() -> None:
+    assert Settings.from_env({**GOOD, ENV_SETUP_SIGNAL_DIR: ""}).setup_signal_dir is None
+    settings = Settings.from_env({**GOOD, ENV_SETUP_SIGNAL_DIR: "/run/klaude-setup"})
+    assert settings.setup_signal_dir == Path("/run/klaude-setup")
 
 
 def test_allowed_hosts_are_the_pod_ips_and_the_listed_hosts() -> None:
@@ -92,6 +100,7 @@ def test_sign_in_true_carries_the_binary() -> None:
         (ENV_CLAUDE_HOME, "home/claude"),
         (ENV_CLAUDE_CONFIG_DIR, "home/claude/.claude"),
         (ENV_REPOSITORY_STATUS_DIR, "run/klaude/status"),
+        (ENV_SETUP_SIGNAL_DIR, "run/klaude-setup"),
         (ENV_SIGN_IN, "yes"),
         (ENV_SIGN_IN, "True"),
         (ENV_SIGN_IN, ""),

@@ -21,8 +21,10 @@ CLAUDE_DIR = "/opt/klaude/claude"
 CLAUDE_BIN = f"{CLAUDE_DIR}/bin/claude"
 # The image's PATH after its first entry (the installed Claude Code), for tests that put a stub directory first.
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Where the API signals the end of a sign-in, a memory volume the server only watches.
+SETUP_SIGNAL_DIR = "/run/klaude-setup"
 # What the server container mounts of the chart's volumes: volume, sub-path, path (tests/chart/test_render.py holds the
-# chart to it). `run` is a memory volume there.
+# chart to it, and that setup-signal is read-only). `run` and `setup-signal` are memory volumes there.
 SERVER_MOUNTS = (
     ("workspace", "", HOME),
     ("config", ".claude", CONFIG_DIR),
@@ -32,6 +34,7 @@ SERVER_MOUNTS = (
     ),
     ("workspace", ".klaude/tmp", "/tmp"),  # noqa: S108 - the container's own
     ("run", "", "/run/klaude"),
+    ("setup-signal", "", SETUP_SIGNAL_DIR),
 )
 # The same for the Docker sidecar, its data on a volume with a file system (docker.storage.volumeMode Filesystem).
 DOCKER_DATA_MOUNT = ("docker-data", "", "/var/lib/docker")
@@ -45,8 +48,9 @@ DOCKER_HOST = "unix:///run/klaude-docker/docker.sock"
 # The docker-disk container's command, and where it and the sidecar have the raw volume.
 DOCKER_DEVICE = "/dev/klaude-docker"
 DOCKER_DISK_COMMAND = ("mke2fs", "-q", "-F", "-t", "ext4", "-m", "0", "-E", "nodiscard", DOCKER_DEVICE)
-# Where a test needs no other volume: the memory volume alone.
+# Where a test needs no other volume: the memory volumes alone (read-only, as the server has the signal's).
 RUN_VOLUME = ("--tmpfs", "/run/klaude:uid=10001,gid=10001")
+SETUP_VOLUME = ("--tmpfs", f"{SETUP_SIGNAL_DIR}:ro")
 # Lets a container reach a server on the test host (Docker Desktop and Linux alike).
 HOST_GATEWAY = ("--add-host", "host.docker.internal:host-gateway")
 
@@ -119,7 +123,9 @@ class PodVolumes:
     def __init__(self, image: str, more: Sequence[str] = (), workspace_size: str = "") -> None:
         self.image = image
         unique = uuid.uuid4().hex[:12]
-        self.names = {volume: f"klaude-test-{volume}-{unique}" for volume in ("config", "workspace", "run", *more)}
+        self.names = {
+            volume: f"klaude-test-{volume}-{unique}" for volume in ("config", "workspace", "run", "setup-signal", *more)
+        }
         if workspace_size:
             small = ("--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", f"o=size={workspace_size}")
             create = ["docker", "volume", "create", *small, self.names["workspace"]]
