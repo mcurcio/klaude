@@ -365,6 +365,7 @@ def test_kubectl_takes_the_server_unless_told_otherwise() -> None:
     ("values", "requested"),
     [
         ({"storage": {"size": "5Gi"}}, "5Gi"),
+        ({"resources": None}, "20Gi"),
         ({"resources": {"requests": {"ephemeral-storage": "1Gi"}}}, "1Gi"),
         ({"resources": {"limits": {"ephemeral-storage": "30Gi"}}}, None),
         ({"storage": {"kind": "ephemeral"}}, None),

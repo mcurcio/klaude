@@ -107,7 +107,7 @@ says something about ephemeral-storage itself: else the pod could land on a node
 pressure.
 */}}
 {{- define "klaude.dockerResources" -}}
-{{- $resources := deepCopy .Values.docker.resources -}}
+{{- $resources := deepCopy (default dict .Values.docker.resources) -}}
 {{- $requests := default dict $resources.requests -}}
 {{- $limits := default dict $resources.limits -}}
 {{- if and (eq .Values.docker.storage.kind "emptyDir") (not (hasKey $requests "ephemeral-storage")) (not (hasKey $limits "ephemeral-storage")) -}}
