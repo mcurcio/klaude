@@ -94,6 +94,12 @@ fail() {
     exit "$status"
 }
 
+# copy_lines <prefix>: stdin to the log, each line in one write (see show() in log-filter.awk), also one without an end. `cat`
+# and `sed -u` write in pieces that can end inside a line, where another writer's line would land.
+copy_lines() {
+    exec mawk -W interactive -v prefix="$1" '{ printf "%s", prefix $0 "\n" }'
+}
+
 # Run klaude-ready; sets next_step (its output) and returns its status.
 check_setup() {
     if next_step=$(klaude-ready); then
@@ -316,7 +322,7 @@ mkdir -p -- "$run_dir/locks" "$run_dir/claims" "$run_dir/status"
 rm -f -- "$run_dir/log" "$run_dir/clone-turns"
 mkfifo -- "$run_dir/log" "$run_dir/clone-turns"
 exec 4<>"$run_dir/log"
-cat -- "$run_dir/log" 4>&- &
+copy_lines "" <"$run_dir/log" 4>&- &
 copier=$!
 # One line for each clone that may run; taken by reading it, given back by writing it.
 exec 5<>"$run_dir/clone-turns"
@@ -349,7 +355,7 @@ start_server() {
     mkfifo -- "$out" "$err"
     mawk -W interactive -v name="$label" -f "$share_dir/log-filter.awk" <"$out" 4>&- &
     filters+=("$!")
-    sed -u "s/^/$label: /" <"$err" 4>&- &
+    copy_lines "$label: " <"$err" 4>&- &
     filters+=("$!")
     (
         if [ -n "$repository" ]; then

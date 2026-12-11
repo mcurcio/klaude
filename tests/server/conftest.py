@@ -59,6 +59,18 @@ if [ "${1:-}" = remote-control ]; then
 fi
 """
 
+# `python3 -c WRITES <command>...` runs the command with its stdout and stderr on one pipe and prints what each write to
+# it held, as JSON. In a pipe with O_DIRECT each write is a packet, and a read returns one; a write over 4096 bytes is
+# several, as it is open to other writers in between.
+WRITES = """
+import json, os, subprocess, sys
+reader, writer = os.pipe2(os.O_DIRECT)
+process = subprocess.Popen(sys.argv[1:], stdout=writer, stderr=writer)
+os.close(writer)
+print(json.dumps([write.decode() for write in iter(lambda: os.read(reader, 65536), b"")]))
+sys.exit(process.wait())
+"""
+
 
 @pytest.fixture(scope="session")
 def server_image() -> str:

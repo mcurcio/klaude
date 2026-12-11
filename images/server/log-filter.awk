@@ -29,9 +29,11 @@ function state_of(s) {
     return s
 }
 
+# One string with its line break is one write. mawk writes each argument, conversion and separator on its own, and between two
+# writes another writer's line can land.
 function show(s) {
     if (s ~ /[^ \t]/) {
-        print name ": " s
+        printf "%s", name ": " s "\n"
         fflush()
     }
 }

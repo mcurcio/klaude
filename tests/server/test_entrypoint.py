@@ -17,6 +17,7 @@ from tests.server.conftest import (
     CONFIG_DIR,
     HOME,
     RUN_VOLUME,
+    WRITES,
     PodVolumes,
     run,
     wait_until,
@@ -646,6 +647,29 @@ def test_a_server_that_ends_well_still_restarts_the_container(start_server: Star
     logs = server.logs().splitlines()
     for line in ("on stdout", "on stderr", "server ended (exit 0); restarting the container"):
         assert f"klaude: {line}" in logs
+
+
+def test_every_writer_puts_whole_lines_in_the_log(server_image: str, stub_claude_dir: Path) -> None:
+    """They share it: a write that ends inside a line can have another writer's line after it."""
+    script = """#!/bin/sh
+echo 'on stdout'
+seq -f 'app: session %g started' 2000 >/run/klaude/log
+printf 'on stderr\\nlast words' >&2
+"""
+    write_executable(stub_claude_dir / "bin" / "claude", script)
+    command = f"{SIGN_IN} && exec python3 -c {shlex.quote(WRITES)} klaude-entrypoint"
+
+    result = run(
+        server_image, "sh", "-c", command, env=BASE_ENV, volumes={stub_claude_dir: CLAUDE_DIR}, extra=RUN_VOLUME
+    )
+
+    assert result.returncode == 1, result.stderr
+    writes = json.loads(result.stdout)
+    assert [write for write in writes if not write.endswith("\n")] == []
+    lines = "".join(writes).splitlines()
+    for line in ("on stdout", "on stderr", "last words", "server ended (exit 0); restarting the container"):
+        assert f"klaude: {line}" in lines
+    assert lines.count("app: session 2000 started") == 1
 
 
 def test_the_hooks_lines_reach_the_log(start_server: StartServer) -> None:

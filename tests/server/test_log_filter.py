@@ -1,9 +1,13 @@
 """log-filter.awk, run by the image's own mawk: what of a server's terminal interface reaches the log."""
 
+import json
+import shlex
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from tests.server.conftest import WRITES
 
 pytestmark = pytest.mark.docker
 
@@ -72,3 +76,10 @@ def test_output_that_is_never_redrawn_is_printed(server_image: str) -> None:
         "app: Error: not signed in",
         "app: bye",
     ]
+
+
+def test_each_line_is_one_write(server_image: str) -> None:
+    """Other writers share the log: a line written in pieces can have another's inside it."""
+    [writes] = filtered(server_image, RECORDED, f"python3 -c {shlex.quote(WRITES)} {FILTER}")
+
+    assert json.loads(writes) == [f"{line}\n" for line in filtered(server_image, RECORDED)]
