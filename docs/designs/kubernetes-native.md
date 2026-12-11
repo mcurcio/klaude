@@ -51,18 +51,18 @@ unseparated, gives the pod an API token that every session can read, and needs a
 does not provide.
 
 **What B costs.** An installer must run agent-sandbox's controller and its extensions before turning this on. A claim's
-status says whether its pod is Ready, not whether Claude Code connected: that answer stays in klaude's API (below). And it
-rests on two premises that must be proven first (the next section).
+status says whether its pod is Ready, not whether Claude Code connected: that answer stays in klaude's API (below). And the
+config volume must be shareable between pods (the next section).
 
-### Premises that must hold before anything is built
+### What is proven, and what each slice checks
 
-| Premise | Why it is load-bearing | How slice 0 proves it |
+Many sessions on one sign-in is proven: every release runs many `claude` processes on one `~/.claude`. What is new is that
+those processes run in several pods. Two things follow, and each is an acceptance check of a slice, not a slice of its own:
+
+| What | Why | Checked by |
 |---|---|---|
-| **P1. Several pods can use one claude.ai sign-in at once.** | If each session pod needs its own sign-in, B is unusable. A long-lived token from `claude setup-token` (`CLAUDE_CODE_OAUTH_TOKEN`) is ruled out: Claude Code's [Remote Control troubleshooting](https://code.claude.com/docs/en/remote-control) says such tokens "can't establish Remote Control sessions", and the chart already refuses that variable. A copy of `.credentials.json` per pod is ruled out too: the first refresh leaves the other copies stale. What is left is one sign-in folder on a volume shared (`ReadWriteMany`) by the release's pod and the session pods, so that every process reads and refreshes one file, as the many `claude` processes in today's one container already do | On a real account, by hand: a session pod mounting the release's config volume through a `ReadWriteMany` claim, both serving sessions across a token refresh (hours). Record whether both keep working. If it holds, the chart's config volume gains a shared mode, and the cost is a storage class with `ReadWriteMany` and working file locks |
-| **P2. A warm pod can learn its parameters after it is claimed.** | Parameters passed as a claim's `spec.env` force a cold start and need the template to allow environment injection (below). Annotations from `additionalPodMetadata` reach a running pod, and the downward API shows them as a file | On kind: claim a warm `Sandbox` with an annotation, and watch the file change in the pod |
-
-If P1 fails, B and A both fail for the same reason (a sign-in per pod), and the next design is C or nothing; that decision goes back to the
-maintainer with the evidence.
+| **One sign-in folder, shared by pods.** The session pods mount the release's config volume, so every process reads and refreshes one file, as in one pod today | A long-lived token from `claude setup-token` (`CLAUDE_CODE_OAUTH_TOKEN`) cannot serve: Claude Code's [Remote Control troubleshooting](https://code.claude.com/docs/en/remote-control) says such tokens "can't establish Remote Control sessions", and the chart already refuses that variable. A copy of `.credentials.json` per pod goes stale at the first refresh. So the config volume needs a shared mode: `ReadWriteMany`, or `ReadWriteOnce` with all pods on one node where the runtime shares the node's mount (a VM runtime mounts a block volume once per VM, which corrupts it) | S3, on a real install: a session pod and the release both serve sessions across a token refresh |
+| **A warm pod learns its parameters after it is claimed.** Annotations from `additionalPodMetadata` reach a running pod, and the downward API shows them as a file | Parameters passed as a claim's `spec.env` force a cold start and need the template to allow environment injection (below) | S3's kind test: claim a warm `Sandbox` and see the session start |
 
 ### The contract klaude would own
 
@@ -78,7 +78,7 @@ from a downward-API file; nothing else a claim can set changes what it runs.
 Why annotations and not `spec.env`: a template that allows environment injection lets a claim add any variable, such as
 `LD_PRELOAD`, `GIT_SSH_COMMAND` or `HTTPS_PROXY`, to a process that holds the sign-in and the git token. So the template sets
 `envVarsInjectionPolicy: Disallowed` and `volumeClaimTemplatesPolicy: Disallowed`, and annotations, which are inert data,
-carry the parameters. They also keep warm pools usable, as env does not (premise P2).
+carry the parameters. They also keep warm pools usable, as env does not.
 
 The session pod then:
 
@@ -187,10 +187,9 @@ Each slice is one pull request that ships green on its own. The telemetry track 
 | # | Slice | Ships | Depends on |
 |---|---|---|---|
 | T1 | **Built**, but for its last test. `telemetry.*` values and the resource attributes, schema and README rows; a test against `fake_anthropic.py` with a stub OTLP receiver that sees `claude_code.token.usage` for a scripted request (not built yet) | Usage from today's release | Nothing |
-| S0 | Prove P1 and P2 (by hand for P1, on a real account; on kind for P2). Record the result here | A go or no-go for the session track | Nothing |
-| S1 | Single-session mode in the server image: the annotations file, the checkout and setup, `--spawn session`, exit at the session's end; tests with the fake API | A session pod, run by hand as a plain Pod | S0 |
+| S1 | Single-session mode in the server image: the annotations file, the checkout and setup, `--spawn session`, exit at the session's end; tests with the fake API | A session pod, run by hand as a plain Pod | Nothing |
 | S2 | The session in the API's status route, in the session pod | Whether Claude Code connected, without exec | S1 |
-| S3 | The chart's `SandboxTemplate` and `SandboxWarmPool` behind `sessions.sandbox.enabled`; a kind test that installs agent-sandbox at a pinned release and claims a session | Sessions from manifests | S1, S2 |
+| S3 | The chart's `SandboxTemplate` and `SandboxWarmPool` behind `sessions.sandbox.enabled`, and a shared mode for the config volume; a kind test that installs agent-sandbox at a pinned release and claims a session | Sessions from manifests | S1, S2 |
 
 ## Open questions for the maintainer
 
