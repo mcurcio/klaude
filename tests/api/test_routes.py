@@ -279,6 +279,19 @@ def test_a_sign_in_signals_the_server_when_it_ends(server: Server) -> None:
     assert [path.name for path in server.signal_dir.iterdir()] == [SIGNAL_FILE]
 
 
+def test_a_sign_in_refused_because_signed_in_signals_the_server(server: Server) -> None:
+    """The login is there and no attempt ended here, as after the API restarted before an attempt's end: the server may
+    still be waiting, so a refused sign-in tells it to check again."""
+    config = server.home / ".claude"
+    config.mkdir()
+    (config / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {"refreshToken": "r"}}))
+
+    status, refused = server.post_json("/api/v1/login", {})
+
+    assert (status, refused) == (409, {"error": "already_logged_in"})
+    assert [path.name for path in server.signal_dir.iterdir()] == [SIGNAL_FILE]
+
+
 def test_guarded_requests_are_refused(server: Server) -> None:
     status, _, body = server.call("POST", "/api/v1/login", b"{}", {"Content-Type": "application/json"})
     assert (status, json.loads(body)) == (403, {"error": "bad_origin"})

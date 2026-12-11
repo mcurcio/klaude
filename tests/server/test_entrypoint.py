@@ -52,13 +52,21 @@ def mounts_at(option: str, directory: str) -> bool:
 class Server:
     """A detached server container running the entrypoint, after an optional shell setup of its home."""
 
-    def __init__(
-        self, image: str, claude_dir: Path, env: Mapping[str, str], setup: str, extra: Sequence[str] = ()
+    def __init__(  # noqa: PLR0913 - the container's parts, each a test's to vary
+        self,
+        image: str,
+        claude_dir: Path,
+        env: Mapping[str, str],
+        setup: str,
+        extra: Sequence[str] = (),
+        *,
+        setup_volume: bool = True,
     ) -> None:
         self.name = f"klaude-server-test-{uuid.uuid4().hex[:12]}"
         command = ["docker", "run", "-d", "--name", self.name, "-v", f"{claude_dir}:{CLAUDE_DIR}:ro", *extra]
-        # The memory volumes, unless extra mounts one there.
-        for directory, volume in (("/run/klaude", RUN_VOLUME), (SETUP_SIGNAL_DIR, SETUP_VOLUME)):
+        # The memory volumes, unless extra mounts one there (or, for the signal's, the test runs without it).
+        volumes = (("/run/klaude", RUN_VOLUME), *(((SETUP_SIGNAL_DIR, SETUP_VOLUME),) if setup_volume else ()))
+        for directory, volume in volumes:
             if not any(mounts_at(option, directory) for option in extra):
                 command += volume
         for name, value in env.items():
@@ -131,8 +139,10 @@ type StartServer = Callable[..., Server]
 def start_server(server_image: str, stub_claude_dir: Path) -> Iterator[StartServer]:
     servers: list[Server] = []
 
-    def start(env: Mapping[str, str] = BASE_ENV, setup: str = "", extra: Sequence[str] = ()) -> Server:
-        server = Server(server_image, stub_claude_dir, env, setup, extra)
+    def start(
+        env: Mapping[str, str] = BASE_ENV, setup: str = "", extra: Sequence[str] = (), *, setup_volume: bool = True
+    ) -> Server:
+        server = Server(server_image, stub_claude_dir, env, setup, extra, setup_volume=setup_volume)
         servers.append(server)
         return server
 
@@ -185,6 +195,18 @@ def test_signing_in_is_the_only_step(start_server: StartServer) -> None:
     assert server.logs().count("waiting for setup") == 1
     assert SETUP_COMPLETE in server.logs()
     assert server.read_json(CONFIG) == ANSWERED
+
+
+def test_without_the_signal_volume_a_sign_in_still_ends_the_wait(start_server: StartServer) -> None:
+    """The image run without the chart's setup-signal volume (a plain `docker run`, or manifests of one's own) waits for
+    the sign-in, and a sign-in in its own container ends the wait: the directory it watches is the image's."""
+    server = start_server(setup_volume=False)
+    waiting(server)
+
+    signed_in = server.sh(SIGN_IN)
+    assert signed_in.returncode == 0, signed_in.stderr
+
+    assert started(server) == (f"{HOME}/{WORKSPACE}", REMOTE_CONTROL), server.logs()
 
 
 class SignalVolume:

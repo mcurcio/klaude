@@ -337,6 +337,15 @@ def test_a_failure_signals_the_server_once(harness: Harness) -> None:
     assert harness.signal.seen == [LoginState.FAILED]
 
 
+def test_a_start_refused_because_signed_in_signals_the_server(harness: Harness) -> None:
+    """The login is there with no attempt ending here (the API restarted after the CLI wrote it): a new start is
+    refused, and the server, which may have missed that attempt's signal, is told to check again."""
+    harness.probe.step = None
+    with pytest.raises(AlreadyLoggedIn):
+        harness.service.start()
+    assert harness.signal.seen == [LoginState.IDLE]
+
+
 def test_an_expiry_and_a_shutdown_signal_the_server() -> None:
     h = Harness(Timeouts(start_s=WAIT_S, code_s=0.2, submit_s=WAIT_S))
     attempt_id, _ = h.awaiting_code()

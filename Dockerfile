@@ -120,9 +120,11 @@ for tool in docker docker-compose; do
 done
 EOF
 
+# /run/klaude-setup: the entrypoint watches it while it waits for the sign-in. The chart mounts a memory volume over it;
+# without one (the image run on its own) it stays empty, and a sign-in in this container still ends the wait.
 RUN groupadd --gid "${GID}" claude \
     && useradd --uid "${UID}" --gid "${GID}" --home-dir /home/claude --create-home --shell /bin/bash claude \
-    && mkdir -p "${CLAUDE_DIR}" /usr/local/share/klaude
+    && mkdir -p "${CLAUDE_DIR}" /usr/local/share/klaude /run/klaude-setup
 
 COPY --chmod=0755 images/server/install-claude.sh /usr/local/bin/klaude-install-claude
 COPY --chmod=0755 images/server/entrypoint.sh /usr/local/bin/klaude-entrypoint

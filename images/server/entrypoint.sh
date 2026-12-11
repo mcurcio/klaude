@@ -35,8 +35,8 @@
 #                                              docker.enabled), step 5 waits for Docker
 #
 # Directories: /tmp and /run/klaude are writable and this container's alone (the chart's workspace volume and a memory
-# volume). klaude-checkout's header lists what is in /run/klaude. /run/klaude-setup is a memory volume the API writes and
-# this container only watches (step 4); it must exist while the sign-in is awaited.
+# volume). klaude-checkout's header lists what is in /run/klaude. /run/klaude-setup, which the image creates, is where the
+# chart mounts a memory volume that the API writes and this container only watches (step 4).
 #
 # Steps, in order:
 #   1. Validate the variables (exit 2 naming the variable).
@@ -49,9 +49,10 @@
 #   4. Wait for the sign-in: run klaude-ready; exit 1 means wait, any other non-zero status exits the entrypoint with
 #      it. Waiting is on file events, never a sleep loop: one watch, with one directory for each writer of the sign-in.
 #      $CLAUDE_CONFIG_DIR, for a sign-in run in this container (`claude auth login`). /run/klaude-setup, where the API
-#      renames a file when its sign-in ends: a watch on a shared persistent volume sees only the writes of its own
-#      container (under VM runtimes such as Kata Containers each container's mount is its own share), and a file event
-#      crosses containers only through a volume in memory. Every event is one more check; klaude-ready alone judges.
+#      renames a file when its sign-in ends: under VM runtimes such as Kata Containers each container's mount of a shared
+#      persistent volume is its own share, and a write by another container raises no event here; a memory volume is one
+#      tmpfs in the pod, whose events do reach this container (under runc and Kata). Every event is one more check;
+#      klaude-ready alone judges.
 #      The watch is established before each check, so a change between the check and the wait is never missed. It logs
 #      one line when it starts waiting (naming the next step) and one when setup is complete.
 #   5. With DOCKER_HOST on the chart's socket, wait until Docker answers, on file events in the socket's directory. When

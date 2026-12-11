@@ -196,6 +196,33 @@ def test_sign_in_on_builds_the_service_and_sigterm_shuts_it_down(
     assert "sign-in enabled" in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("restore_sigterm")
+def test_sign_in_on_signals_the_server_once_before_serving(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A restart may have cut short an attempt whose CLI had already written the login: the server is told to check
+    again before the first request is served."""
+    signal_dir = tmp_path / "setup-signal"
+    signal_dir.mkdir()
+    seen_at_serve: list[list[str]] = []
+
+    def fake_serve(_listeners: object, *, allowed_hosts: object, log: object) -> NoReturn:
+        seen_at_serve.append([path.name for path in signal_dir.iterdir()])
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("SIGTERM did not end main()")
+
+    monkeypatch.setattr(entry, "serve", fake_serve)
+    environ = {
+        **environ_for(tmp_path),
+        ENV_SIGN_IN: "true",
+        ENV_CLAUDE_BIN: "/bin/false",
+        ENV_SETUP_SIGNAL_DIR: str(signal_dir),
+    }
+
+    with pytest.raises(SystemExit):
+        main(environ=environ, flags=Flags())
+
+    assert seen_at_serve == [[SIGNAL_FILE]]
+
+
 def test_the_email_reaches_the_link_and_nothing_else(tmp_path: Path) -> None:
     """The real server process: the address is an argument of the CLI and in the link, never in a log line, a status,
     a metric, the page or an error's detail."""

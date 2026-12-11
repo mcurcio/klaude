@@ -94,10 +94,13 @@ There are two lasting volumes, so that code and caches that fill theirs cannot b
 
 `/run/klaude` is a small volume in memory, for what only matters while the pod lives. The API reads the repositories' status
 there, which the diagram leaves out. `/run/klaude-setup` is another, which the API writes and `server` only watches: when a
-sign-in by the API ends, it renames a file there, and `klaude-entrypoint`, waiting for the sign-in, checks it again. The rule
-behind it: **a file watch on a shared persistent volume sees only the writes of its own container** (under VM runtimes such
-as Kata Containers each container's mount is a share of its own); **a file event crosses containers only through a volume in
-memory**. The chart's README has
+sign-in by the API ends, or the API refuses one because the login is there (and once when the API starts), it renames a file
+there, and `klaude-entrypoint`, waiting for the sign-in, checks it again. The reason: under VM runtimes such as Kata
+Containers each container's mount of a shared persistent volume is a share of its own, and a file event from another
+container's write does not reach it. A memory `emptyDir` is one tmpfs in the pod's sandbox, where events do cross under runc
+and Kata (the tests show it under runc; other sandboxes, gVisor for one, are not covered). The check that follows the signal
+still reads the login through the server's own share: under Kata that relies on virtio-fs cache expiry, which the default
+`auto` mode gives and `always` may not. The chart's README has
 [the two lasting volumes in detail](../charts/klaude/README.md#the-volumes): what is on them, their sizes and their claims.
 
 ## A session's life
