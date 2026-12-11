@@ -161,7 +161,8 @@ fetch_default() {
 }
 
 # The refs that only the sessions use: origin's default branch and HEAD, and new tags, while origin has the configured URL.
-# klaude needs none of them, so a failure (a lock file that a killed git left, for one) is only logged.
+# klaude needs none of them, so a failure (a lock file that a killed git left, for one) is only logged. It may take all the
+# time that is left: call it last.
 update_origin() {
     local error branch=refs/remotes/origin/$default_branch
     [ "$(clone_git "$git_limit" config remote.origin.url)" = "$url" ] || return 0
@@ -645,7 +646,7 @@ new session needs${largest:+. Largest: $largest}" "The \"${KLAUDE_NAME:-} $repo\
 # else on a new branch from the newest default branch. Or the session is refused.
 create_for_session() {
     local path=$workspace/$repo/$session/$repo record=refs/klaude/$session/$repo own=klaude/$session verb=returned branch=
-    local git_dir
+    local git_dir cloned=
     claim_session
     lock_repository
     rm -rf -- "$run_dir/refused/$session"
@@ -663,10 +664,9 @@ create_for_session() {
     if [ ! -d "$clone" ]; then
         # With the time for finding the default branch, inside the hook's own limit.
         make_clone 480 || refuse "could not clone $repo: $error"
+        cloned=1
     elif ! find_default_branch || ! fetch_default "$network_limit" --no-tags; then
         refuse "could not fetch $repo, and does not start from old code: $error"
-    else
-        update_origin
     fi
     keep_reserve
     list_worktrees || refuse "could not read the shared clone of $repo: $error"
@@ -699,6 +699,7 @@ create_for_session() {
     add_worktree "$path" "$@" || refuse "could not make the session's folder: $error"
     log "session ${session#session_} $verb"
     record_status true
+    [ -n "$cloned" ] || update_origin
     echo "$path"
 }
 

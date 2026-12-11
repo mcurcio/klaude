@@ -549,6 +549,8 @@ def test_a_missing_clone_is_made_by_the_next_session(repository: Repository) -> 
 
     assert repository.exists(f"{repository.session(1)}/README")
 
+    assert repository.sh("git -C $CLONE symbolic-ref refs/remotes/origin/HEAD") == "refs/remotes/origin/main\n"
+
 
 # -- refused sessions --------------------------------------------------------------------------------------------------
 
@@ -618,6 +620,23 @@ def test_a_lock_file_on_a_ref_klaude_does_not_need_refuses_no_session(repository
     repository.session(2)
     commits = repository.sh("git -C $CLONE rev-parse refs/klaude-head origin/main origin/HEAD v1").split()
     assert len(set(commits)) == 1
+
+
+def test_a_hang_on_a_ref_klaude_does_not_need_refuses_no_session(repository: Repository) -> None:
+    """It uses up the hook's time, here 10 seconds. A folder that takes 2 to make must not be left with less."""
+    repository.sh("cd ~/elsewhere/$REPO && echo two >two && git add . && git commit -qm two && git push -q")
+    slow = "git -C $CLONE config filter.slow.smudge 'sleep 2; cat'"
+    repository.sh(f"{slow} && mkdir -p $CLONE/info && echo 'README filter=slow' >$CLONE/info/attributes")
+    # git waits for this lock file for good.
+    repository.sh("git -C $CLONE config core.filesRefLockTimeout -1 && touch $CLONE/refs/remotes/origin/main.lock")
+    hurried = repository.altered("s/create) deadline=570 /create) deadline=10 /")
+
+    result = repository.hook("create", env=hurried, cwd=repository.server, name="bridge-session_1")
+
+    assert result.out == f"{repository.server}/session_1/{repository.name}\n", result.err
+    assert repository.exists(f"{result.out.strip()}/two")
+    assert f"{repository.name}: could not update origin/main: no answer within the time limit" in result.err
+    assert repository.status() == {"ready": True, "kept": 0}
 
 
 def test_a_folder_git_cannot_make_refuses_the_session(repository: Repository) -> None:
