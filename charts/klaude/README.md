@@ -7,29 +7,35 @@ whether the server is signed in (and, when you enable it, serves a sign-in page)
 helm install klaude oci://ghcr.io/mcurcio/charts/klaude --version <version>
 ```
 
-Every value is optional: the defaults work for a plain `helm install`. `values.schema.json` checks every key
-and refuses unknown ones.
+Every value is optional: the defaults work for a plain `helm install`. You will want at least `repositories`.
+`values.schema.json` checks every key and refuses unknown ones. How sessions, repositories, Docker and memory work is in the
+[project's README](../../README.md#sessions-and-repositories); coming from an earlier chart, read
+[Upgrading to this version](#upgrading-to-this-version) first.
 
 ## The pod
 
 One pod (a Deployment with one replica, recreated on change, since Claude Code's state has one writer) runs, in
 order:
 
-1. **install** (init container, server image): downloads the pinned Claude Code release for the node's
+1. **volumes** (init container, server image): makes the folders that the other containers mount from the two volumes.
+2. **install** (init container, server image): downloads the pinned Claude Code release for the node's
    architecture from `claudeCode.downloadBaseUrl`, checks its SHA-256 against `claudeCode.sha256` and places it
    on a pod-local volume at `/opt/klaude/claude`. No klaude image contains Claude Code: its licence grants no
    right to redistribute it, so every pod start downloads it.
-2. **api** (native sidecar, API image): health, setup status and metrics. The pod is Ready when the API
+3. **docker-disk** (init container, server image), only with `docker.storage.volumeMode: Block`: formats Docker's volume.
+4. **api** (native sidecar, API image): health, setup status and metrics. The pod is Ready when the API
    serves, signed in or not: whether the server is signed in is the API's status (`/api/v1/status`) and the
    `klaude_setup_ready` metric, never readiness. The Service publishes the pod's address even while the pod is
-   not Ready (`publishNotReadyAddresses`), so the API stays reachable while the server container restarts. It
-   mounts the config volume, the home (never the workspace), read-only unless the sign-in routes are on.
-3. **server** (server image): prepares the home, waits until Claude Code is signed in, then runs
-   `claude remote-control` in the workspace, with nothing more to answer. It has no probes: it
-   exits on a connection it cannot restore and the kubelet restarts it. It mounts the Claude Code binary read-only.
+   not Ready (`publishNotReadyAddresses`), so the API stays reachable while the server container restarts. It mounts
+   `~/.claude`, read-only unless the sign-in routes are on, and never the code or the sessions' history.
+5. **docker** (native sidecar, the official `docker:dind` image), only with `docker.enabled`: Docker for the sessions.
+6. **server** (server image): waits until Claude Code is signed in, then runs one `claude remote-control` for each
+   repository, or one in `~/workspace` when none is configured, with nothing more to answer. It has no probes: when one
+   of them exits, on a connection it cannot restore, the container ends and the kubelet restarts it.
 
-All three run as UID/GID 10001 without privilege escalation and with every capability dropped; install and api
-have read-only root filesystems. The pod gets no service-account token.
+All but the two Docker ones run as UID/GID 10001. Every container but `docker` has a read-only root filesystem, every
+capability dropped and no privilege escalation. `docker` is privileged and runs as root; `docker-disk` runs as root without
+capabilities. The pod gets no service-account token.
 
 The released chart's image defaults name the images its release built, by digest
 (`server.image.digest`, `api.image.digest`). Setting another `repository` or `tag` keeps that digest, which then
@@ -41,12 +47,18 @@ The server has two volumes, each configured on its own under `persistence`:
 
 | Volume | Holds | Mounted at | Claim the chart creates |
 |---|---|---|---|
-| `persistence.config` | the home: Claude Code's state in `~/.claude` (the sign-in, settings, `.claude.json`, MCP servers, the sessions' history), and the sessions' dotfiles and tool caches | `/home/claude` in the server and the API | `<full name>-config`, 10Gi |
-| `persistence.workspace` | the sessions' code | `/home/claude/<server.workspaceDir>`, inside the home, in the server only | `<full name>-workspace`, 20Gi |
+| `persistence.config` | Claude Code's state: the sign-in, settings, `.claude.json`, MCP servers, plugins | `/home/claude/.claude`, in the server and the API | `<full name>-config`, 10Gi |
+| `persistence.workspace` | the rest of the home: the code in `~/workspace`, dotfiles, tools and caches; the folders of `~/.claude` that grow (`projects`, with the sessions' history, `file-history`, `uploads`, `child-logs`, `telemetry`); the server's `/tmp`, emptied at each start | `/home/claude`, those folders, and `/tmp`, in the server only; the home and `/tmp` in the Docker sidecar too | `<full name>-workspace`, 20Gi |
 
-The server sets `CLAUDE_CONFIG_DIR=/home/claude/.claude`, so Claude Code keeps `.claude.json` there too rather
-than directly in the home. Claude Code deletes session transcripts older than its `cleanupPeriodDays` setting
-(30 days by default); tool caches (`~/.cache`, `~/.npm` and the like) are what else grows the config volume.
+So code, caches and history that fill their volume cannot break the sign-in. Claude Code deletes session transcripts older
+than its `cleanupPeriodDays` setting (30 days by default). Size the workspace volume for the clones, each open session's
+checkout with what its setup installs, and what is kept of ended ones. New sessions are refused while less than
+`server.minFreeSpace` is free.
+
+The pod also uses `emptyDir` volumes. Those on the node's disk are Claude Code's binary (at most 1Gi), the API's `/tmp`
+(64Mi), and Docker's data when `docker.storage.kind` is `emptyDir` (`docker.storage.size`). If you set `ephemeral-storage`
+limits, or your cluster sets them for you, they must count these: the kubelet evicts a pod that uses more than its
+containers' limits together.
 
 Both volumes attach to the one pod, so on ReadWriteOnce storage they must be attachable on the same node: the
 chart's own claims bind together on a `WaitForFirstConsumer` StorageClass, but two `existingClaim`s already bound
@@ -63,17 +75,40 @@ A volume's `storageClass` and `accessModes` are fixed once the chart has created
 them), and its `size` can only grow, on a StorageClass that allows expansion; a `helm upgrade` that changes them
 otherwise fails. To move a volume, copy it to a new claim and set its `existingClaim`.
 
+### Upgrading to this version
+
+This is for a chart that still had `server.workspaceDir`. The upgrade keeps the two claims and the sign-in.
+
+1. **Push your work**, or at least commit it. Running sessions end.
+2. **Replace the removed values.** The chart refuses them:
+
+   | Removed | Use |
+   |---|---|
+   | `server.sessionNamePrefix` | `name`. The default is now `klaude`, no longer the release's full name |
+   | `server.hostnamePrefix` | `name`, for example `claude-{version}` |
+   | `server.workspaceDir` | Nothing: the code is always in `~/workspace` |
+   | `server.tmpSize` | Nothing: `/tmp` is on the workspace volume. Raise `persistence.workspace.size` if you need to |
+
+   `server.extraEnv` now also refuses names that start with `KLAUDE_`.
+3. **List your `repositories`.** Without any, sessions share `~/workspace`, as before.
+4. **Upgrade, then look at the old files:**
+   - The workspace volume is now mounted as the whole home. What was in the workspace directory appears as `~/<folder>`,
+     where no session works, and takes up space. Delete it once you have what you need, or move it to `~/workspace`. To
+     start empty instead, set `persistence.workspace.existingClaim` to a new claim.
+   - Of the config volume, only `.claude` is mounted. Dotfiles beside it (`~/.gitconfig`, tool caches) and the old session
+     transcripts stay on the volume, but the pod no longer sees them.
+
 ### Upgrading from 0.1
 
 Chart 0.1 had one volume, `persistence.existingClaim`, `size`, `storageClass` and `accessModes`, for a single
 home claim (`<full name>-home`). The chart now refuses those keys, naming the two volumes that replaced them. A
 `helm upgrade` from 0.1 no longer mounts `<full name>-home` (Helm keeps it, as it keeps every claim the chart
 made) and the new pod starts signed out with an empty workspace on two new claims. To keep the old data, before
-the upgrade (or with the pod scaled to zero after it), copy from the old claim:
+the upgrade (or with the pod scaled to zero after it), copy from the old claim, keeping uid 10001 as the owner:
 
-- everything but the workspace directory into the config volume, with `~/.claude.json` moved to
-  `~/.claude/.claude.json` (Claude Code now reads it there);
-- the workspace directory's content into the workspace volume.
+- `.claude` to the config volume, as `.claude`, with the old `.claude.json` from beside it moved into it
+  (Claude Code now reads it there);
+- the workspace directory and the dotfiles you need to the workspace volume, the former as `workspace`.
 
 Then delete `<full name>-home`: nothing mounts it, and it keeps its storage until you do.
 
@@ -103,12 +138,63 @@ On that page, "Sign in" opens Claude's page in a new tab; approve there and past
 convenience, not a restriction: any claude.ai account can still approve. Claude's own page sends any sign-in
 email, never klaude or Claude Code, and the code always has to be pasted.
 
+## Outbound traffic
+
+The pod may reach everything until you set `networkPolicy.egress`. It takes the rules of a Kubernetes NetworkPolicy, which
+match addresses, never host names. This example allows DNS, and HTTPS to the internet but not to private networks:
+
+```yaml
+networkPolicy:
+  egress:
+    - ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+      ports:
+        - { protocol: TCP, port: 443 }
+```
+
+An MCP server, a git host or a proxy on a private address then needs a rule of its own; so does git over SSH (port 22).
+Containers that Docker runs are in the pod's network, under the same rules. Your network plugin must support egress rules:
+without that, they do nothing. klaude's tests check the rendered policy, not a plugin.
+
+To allow single hosts, filter by name in your network plugin or a proxy. These are the hosts, taken from each project's
+documentation or seen in a test. **It is not a complete list**:
+
+| Need | Hosts |
+|---|---|
+| Always | `api.anthropic.com`, `platform.claude.com`, `claude.ai`, `downloads.claude.ai` (or your `claudeCode.downloadBaseUrl`) |
+| claude.ai connectors | `mcp-proxy.anthropic.com` |
+| Artifacts | `*.frame.claudeusercontent.com` |
+| Claude Code's look-ups in its own documentation | `code.claude.com`, `claude.com` |
+| Plugins | `github.com`, `raw.githubusercontent.com`, `registry.npmjs.org`, `storage.googleapis.com` |
+| GitHub, `gh`, git-lfs | `github.com`, `api.github.com`, `uploads.github.com`, `codeload.github.com`, `raw.githubusercontent.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `github-cloud.githubusercontent.com` |
+| `nvm install`; npm packages that compile | `nodejs.org` |
+| `uv python install` | `releases.astral.sh` (seen with uv 0.13.14), `github.com`, `release-assets.githubusercontent.com` |
+| npm packages | `registry.npmjs.org` |
+| Python packages | `pypi.org`, `files.pythonhosted.org` |
+| Go modules | `proxy.golang.org`, `sum.golang.org` |
+| Rust crates | `index.crates.io`, `static.crates.io` |
+| Docker Hub | `registry-1.docker.io`, `auth.docker.io`, `production.cloudfront.docker.com` (on Docker's allowlist, and seen in a test); `production.cloudflare.docker.com`, its other download host, may still be used |
+| GitHub's container registry | `ghcr.io`, `pkg-containers.githubusercontent.com` |
+| Safe to block: Claude Code's telemetry | `http-intake.logs.us5.datadoghq.com`, `browser-intake-us5-datadoghq.com` |
+
+The pages of the sign-in open in your browser, not in the pod. Block the telemetry hosts rather than set
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, which also turns Remote Control off and which the chart refuses.
+
 ## Values
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `nameOverride` | string | `""` | Replaces the chart name in resource names. |
 | `fullnameOverride` | string | `""` | Replaces the whole resource name prefix. |
+| `name` | string | `klaude` | The server's name: the pod's hostname, which is the machine name Remote Control shows, and the start of each standing session's title. A template: `{version}` (Claude Code's), `{release}` and `{namespace}` are filled in, dots as dashes; other placeholders are refused. The result must be a DNS label. |
+| `runtimeClassName` | string | `""` | The pod's RuntimeClass, for example a VM-isolated runtime's. Empty uses the cluster's default. |
+| `repositories` | list | `[]` | The repositories the sessions work on: `[{url, name, setup}]`. `url` is https, without credentials. `name` defaults to the URL's last part without `.git`, and must be a unique folder name. `setup` replaces the default `setup`; `""` means none. |
+| `setup` | string | `""` | A bash script for the repositories without a `setup` of their own. It runs in each new session folder before the first message, for at most 30 minutes. |
 | `clusterDomain` | string | `cluster.local` | The cluster's DNS domain, for the Service's fully qualified name (`<service>.<namespace>.svc.<clusterDomain>`), which the API answers for. |
 | `claudeCode.version` | string | `"2.1.332"` | The Claude Code release (X.Y.Z) the install step downloads; the default is the version this klaude release was tested with. |
 | `claudeCode.sha256.amd64` | string | the default version's | SHA-256 of the linux-x64 binary (from `<downloadBaseUrl>/<version>/manifest.json`). |
@@ -118,12 +204,21 @@ email, never klaude or Claude Code, and the code always has to be pasted.
 | `server.image.tag` | string | `""` (the chart's appVersion) | The image tag. |
 | `server.image.digest` | string | the release's image | `sha256:<64 hex>`; when set the image is pulled by digest. `""` pulls by tag. |
 | `server.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
-| `server.sessionNamePrefix` | string | `""` (the release's full name) | The name Remote Control sessions carry (`<prefix>-...`). |
-| `server.hostnamePrefix` | string | `""` (the pod name) | When set, the pod's hostname is `<prefix>-<version, dots as dashes>`, e.g. `claude-2-1-332`. A DNS label. |
-| `server.workspaceDir` | string | `workspace` | The sessions' working directory, relative to the home (`/home/claude`): where the workspace volume is mounted; the server declares it trusted. |
-| `server.extraEnv` | list of EnvVar | `[]` | Extra environment for the server, e.g. keys an MCP server's headers reference. `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and `DISABLE_GROWTHBOOK` are refused: each disables Remote Control. |
-| `server.tmpSize` | quantity | `8Gi` | The size cap of the server's `/tmp` (an emptyDir). |
-| `server.resources` | ResourceRequirements | requests 250m CPU, 1Gi memory, 4Gi ephemeral storage; limits 2 CPU, 4Gi memory, 10Gi ephemeral storage | The server container's resources. |
+| `server.sessionsPerRepository` | integer | `4` | The sessions open at once in each repository, besides its standing one; 1 to 31. An idle one counts until it is archived. Not used without `repositories`. |
+| `server.minFreeSpace` | quantity | `2Gi` | With less than this free on the workspace volume, new sessions in the repositories are refused. A whole number and `Mi`, `Gi` or `Ti`. |
+| `server.extraEnv` | list of EnvVar | `[]` | Extra environment for the server, e.g. keys an MCP server's headers reference. `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and `DISABLE_GROWTHBOOK` are refused: each disables Remote Control. So are names that start with `KLAUDE_`, and names the chart sets itself. |
+| `server.resources` | ResourceRequirements | requests 250m CPU, 1Gi memory; limits 2 CPU, 4Gi memory | For all servers and sessions together: see [how much memory](../../README.md#limits). |
+| `docker.enabled` | boolean | `false` | Docker for the sessions, in a **privileged** sidecar. Read the [warning](../../README.md#docker) first. |
+| `docker.acceptPrivileged` | boolean | `false` | Must be `true` with `docker.enabled`, whatever the RuntimeClass: you accept that, on a runtime that shares the node's kernel, anyone who can use a session can take over the node. |
+| `docker.image.repository` | string | `docker` | The official Docker image. |
+| `docker.image.tag` | string | `29.10.2-dind` | Keep the version that of the `docker` command in the server image. |
+| `docker.image.digest` | string | that tag's | As `server.image.digest`. |
+| `docker.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
+| `docker.storage.kind` | string | `emptyDir` | Where Docker keeps images, containers and its volumes. `emptyDir`: the node's disk; the kubelet evicts the pod when it grows over `size`. `ephemeral`: a volume of its own, made and deleted with the pod. |
+| `docker.storage.size` | quantity | `20Gi` | The size of either. |
+| `docker.storage.storageClass` | string | `""` | `ephemeral` only. Empty uses the cluster's default. |
+| `docker.storage.volumeMode` | string | `Filesystem` | `ephemeral` only. `Filesystem`, or `Block`: the pod formats the raw volume itself, for runtimes whose shared file system Docker's overlayfs refuses. |
+| `docker.resources` | ResourceRequirements | requests 250m CPU, 512Mi memory; limit 4Gi memory | For Docker and everything that runs in it, together. |
 | `git.authorName` | string | `""` | Commit name (`GIT_AUTHOR_NAME`, `GIT_COMMITTER_NAME`); unset when empty. |
 | `git.authorEmail` | string | `""` | Commit email (`GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_EMAIL`); unset when empty. |
 | `git.tokenSecret.name` | string | `""` | A Secret holding a GitHub token, given to the server as `GH_TOKEN` and `GITHUB_TOKEN`, with a git credential helper for `https://github.com`. Unset when empty. |
@@ -141,25 +236,26 @@ email, never klaude or Claude Code, and the code always has to be pasted.
 | `api.signIn.emailSecret.key` | string | `email` | The key in that Secret. |
 | `api.resources` | ResourceRequirements | requests 50m CPU, 128Mi memory; limit 1Gi memory | The API container's resources (a sign-in runs Claude Code inside it). |
 | `install.resources` | ResourceRequirements | requests 50m CPU, 64Mi memory; limit 256Mi memory | The install step's resources. |
-| `metrics.port` | integer | `9090` | The API's Prometheus metrics, on their own port: `klaude_setup_ready{next_step}` and `klaude_setup_check_success`. |
+| `metrics.port` | integer | `9090` | The API's Prometheus metrics, on their own port ([docs/api.md](../../docs/api.md#metrics-get-metrics-on-the-metrics-port) lists them). |
 | `metrics.podMonitor.enabled` | boolean | `false` | Renders a Prometheus Operator PodMonitor (needs its CRD). With `networkPolicy.enabled`, also admit your Prometheus in `networkPolicy.metricsFrom`, or the scrape is dropped. |
 | `metrics.podMonitor.interval` | string | `""` | The scrape interval; empty uses Prometheus' own. |
 | `metrics.podMonitor.labels` | map | `{}` | Extra labels on the PodMonitor, e.g. for your Prometheus' selector. |
 | `service.type` | string | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`. |
 | `service.port` | integer | `80` | The Service port (to the API). |
-| `persistence.config.enabled` | boolean | `true` | The home, with Claude Code's state, on a PVC; `false`: an `emptyDir`, signed out on every new pod. See [The volumes](#the-volumes). |
+| `persistence.config.enabled` | boolean | `true` | Claude Code's state, with the sign-in, on a PVC; `false`: an `emptyDir`, signed out on every new pod. See [The volumes](#the-volumes). |
 | `persistence.config.existingClaim` | string | `""` | Mount this existing PVC; the chart then creates none. Refused when `enabled` is `false`. |
 | `persistence.config.size` | quantity | `10Gi` | Otherwise the size of the PVC the chart creates (kept on uninstall); can only grow after install. The `emptyDir`'s size cap when not enabled. |
 | `persistence.config.storageClass` | string | `""` | Empty uses the cluster's default StorageClass. Fixed at install. |
 | `persistence.config.accessModes` | list | `[ReadWriteOnce]` | The created PVC's access modes. Fixed at install. |
-| `persistence.workspace.enabled` | boolean | `true` | The sessions' code on a PVC; `false`: an `emptyDir`, empty on every new pod. |
+| `persistence.workspace.enabled` | boolean | `true` | The rest of the home, with the code, on a PVC; `false`: an `emptyDir`, empty on every new pod, unpushed work included. |
 | `persistence.workspace.existingClaim` | string | `""` | As `persistence.config.existingClaim`. |
 | `persistence.workspace.size` | quantity | `20Gi` | As `persistence.config.size`. |
 | `persistence.workspace.storageClass` | string | `""` | As `persistence.config.storageClass`. |
 | `persistence.workspace.accessModes` | list | `[ReadWriteOnce]` | As `persistence.config.accessModes`. |
-| `networkPolicy.enabled` | boolean | `true` | A NetworkPolicy for the pod's ingress (egress is not restricted). |
+| `networkPolicy.enabled` | boolean | `true` | A NetworkPolicy for the pod. |
 | `networkPolicy.apiFrom` | list of NetworkPolicyPeer | `[]` | Peers admitted to the API port, e.g. your authenticating proxy. |
 | `networkPolicy.metricsFrom` | list of NetworkPolicyPeer | `[]` | Peers admitted to the metrics port, e.g. your Prometheus. With both lists empty, nothing reaches the pod. |
+| `networkPolicy.egress` | list of NetworkPolicyEgressRule | `[]` | What the pod may reach: only what these rules name, or everything when empty. Refused while `networkPolicy.enabled` is `false`. See [Outbound traffic](#outbound-traffic). |
 | `deploymentAnnotations` | map | `{}` | Annotations on the Deployment, e.g. a reloader's, so a rotated Secret rolls the pod. |
 | `podAnnotations` | map | `{}` | Annotations on the pod. |
 | `podLabels` | map | `{}` | Extra labels on the pod. The selector labels (`app.kubernetes.io/name`, `app.kubernetes.io/instance`) are refused. |

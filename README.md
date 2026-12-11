@@ -1,15 +1,16 @@
 # klaude
 
 Claude Code on Kubernetes. klaude runs [Claude Code](https://docs.claude.com/en/docs/claude-code/overview)'s
-Remote Control server in a pod, so you can drive coding sessions on your cluster from the Claude apps. It ships:
+Remote Control server in a pod, so you can drive coding sessions on your cluster from the Claude apps. You list your
+repositories; each gets an entry in the apps, and each session you start there works in a folder of its own. It ships:
 
-- **the server image** (`ghcr.io/mcurcio/klaude-server`): the runtime for `claude remote-control` (git, tini, the
-  start and ready scripts, and the install step that fetches Claude Code);
+- **the server image** (`ghcr.io/mcurcio/klaude-server`): the runtime for `claude remote-control`, common
+  [development tools](#tools), and the install step that fetches Claude Code;
 - **the control API image** (`ghcr.io/mcurcio/klaude-api`): a small sidecar that reports whether the server is
   signed in, as a status route and Prometheus metrics, and, when you turn it on
   (`api.signIn.enabled`), starts a sign-in and returns its link, with a page around it;
-- **the Helm chart** (`oci://ghcr.io/mcurcio/charts/klaude`): the pod, its two volumes (Claude Code's state, and
-  the code it works on), a Service and a NetworkPolicy.
+- **the Helm chart** (`oci://ghcr.io/mcurcio/charts/klaude`): the pod, its two volumes (the sign-in, and the home with
+  the code), a Service and a NetworkPolicy.
 
 One version names all three: a release `X.Y.Z` publishes both images at tag `X.Y.Z` and the chart at version
 `X.Y.Z`, and the chart's image tags default to it.
@@ -21,20 +22,28 @@ One version names all three: a release `X.Y.Z` publishes both images at tag `X.Y
 ## How the pod works
 
 ```
- install (init container)      api (native sidecar)               server
- ------------------------      --------------------               ------
- download Claude Code    --->  serve /healthz, status,      --->  wait until you have signed in,
- check its SHA-256             metrics (and the sign-in           then `claude remote-control`
- place it on a read-only       page, when enabled)                in the workspace
- shared volume
+ Claude apps                  the pod
+ -----------                  -------
+                              server
+ entry "app"        <------>    ~/workspace/app/<session>/app             a folder and a branch for each session
+ entry "handbook"   <------>    ~/workspace/handbook/<session>/handbook
+                              api       status, metrics, the optional sign-in page
+                              docker    optional: Docker for the sessions
+
+ config volume                ~/.claude: the sign-in and Claude Code's settings
+ workspace volume             the rest of the home, ~: the code, tools you install, the sessions' history
 ```
 
-1. **install** downloads `claudeCode.version` for the node's architecture, checks it against
-   `claudeCode.sha256`, and places it on a volume that both other containers mount read-only.
-2. **api** starts as a native sidecar (Kubernetes 1.29 or later), so it runs for the pod's whole life.
-3. **server** prepares the home (the workspace directory, git's credential helper), waits until you have signed in,
-   registers the configured MCP servers, declares Remote Control enabled and the workspace trusted, and runs
-   `claude remote-control`.
+The pod's containers start in this order:
+
+1. **volumes** makes the folders that the others mount from the two volumes.
+2. **install** downloads `claudeCode.version` for the node's architecture, checks it against
+   `claudeCode.sha256`, and places it on a volume that the others mount read-only.
+3. **api** starts as a native sidecar (Kubernetes 1.29 or later), so it runs for the pod's whole life.
+4. **docker**, only with `docker.enabled`, is a native sidecar too. See [Docker](#docker).
+5. **server** waits until you have signed in, registers the configured MCP servers, declares Remote Control enabled and
+   the workspace trusted, and runs one `claude remote-control` for each repository. The connection goes out from the pod:
+   nothing needs to reach it.
 
 The pod is **Ready when the API answers**, signed in or not. Whether it is signed in, the only setup
 step, is its own signal: the API's status route and the `klaude_setup_ready` metric. A fresh install is therefore Ready while signed out, and `helm install --wait` succeeds before anyone
@@ -49,26 +58,62 @@ then too.
 - A default StorageClass, or existing claims for `persistence.config.existingClaim` and
   `persistence.workspace.existingClaim`.
 - linux/amd64 or linux/arm64 nodes.
-- Outbound HTTPS from the pod to `downloads.claude.ai` (the install step) and to Anthropic's services.
+- Outbound HTTPS from the pod to `downloads.claude.ai` (the install step), to Anthropic's services and to your git
+  hosts. The chart's README [lists the hosts](charts/klaude/README.md#outbound-traffic).
+- A claude.ai plan with Remote Control. Claude Code's
+  [documentation](https://code.claude.com/docs/en/remote-control) says which have it; API keys do not work.
 
 ## Quickstart
 
-```bash
-helm install klaude oci://ghcr.io/mcurcio/charts/klaude --version <version> -n klaude --create-namespace
+Write a `values.yaml` with your repositories:
+
+```yaml
+repositories:
+  - url: https://github.com/example/app.git
+    setup: npm ci                # runs in each new session's folder
+  - url: https://github.com/example/docs.git
+    name: handbook               # default: the last part of the URL
+git:
+  authorName: Alice Example      # git refuses to commit without a name and an address
+  authorEmail: alice@example.com
 ```
 
-Pick `<version>` from the [releases](https://github.com/mcurcio/klaude/releases). The chart creates two volumes
-on your default StorageClass, each configured on its own:
+Install it:
 
-- **config** (`persistence.config`, 10 GiB): the home, `/home/claude`, with Claude Code's state in `~/.claude`
-  (`CLAUDE_CONFIG_DIR`): the login, settings, `.claude.json`, MCP servers and the sessions' history; the sessions'
-  dotfiles and tool caches live there too;
-- **workspace** (`persistence.workspace`, 20 GiB): the code, at `~/workspace` (`server.workspaceDir`), inside the
-  home.
+```bash
+helm install klaude oci://ghcr.io/mcurcio/charts/klaude --version <version> \
+  -n klaude --create-namespace -f values.yaml
+```
+
+Pick `<version>` from the [releases](https://github.com/mcurcio/klaude/releases). Then [sign in](#first-sign-in), open
+[claude.ai/code](https://claude.ai/code) and start a session. Each repository should appear there as an entry of its own,
+under its name.
+
+**Private repositories, and pushing,** need a GitHub token, from a Secret. Create the Secret, add its name to your
+values, and run `helm upgrade` with the install's other arguments:
+
+```bash
+kubectl create secret generic git-token -n klaude --from-file=token=/path/to/token
+```
+
+```yaml
+git:
+  tokenSecret:
+    name: git-token
+```
+
+git and `gh` use it for github.com only. Every session can read it, so give it no more rights than the sessions need.
+
+The chart creates two volumes on your default StorageClass:
+
+- **config** (`persistence.config`, 10 GiB): `~/.claude`, with the sign-in, Claude Code's settings and its plugins;
+- **workspace** (`persistence.workspace`, 20 GiB): the rest of the home, `/home/claude`: the code in `~/workspace`,
+  the tools and caches of the sessions, their history, and `/tmp`, which is emptied at each start. Full code storage
+  cannot break the sign-in.
 
 Set a volume's `existingClaim` to use your own claim, or its `storageClass`, `size` and `accessModes`; see the
-[chart's README](charts/klaude/README.md#the-volumes), which also says how to upgrade from chart 0.1's single
-home volume.
+[chart's README](charts/klaude/README.md#the-volumes), which also says
+[how to upgrade from an earlier version](charts/klaude/README.md#upgrading-to-this-version).
 
 Both volumes are kept when you `helm uninstall` (the config volume holds the login). Installing a release of the
 same name in the same namespace again adopts them (Helm 3.2 or later). A release under another name, or a changed
@@ -86,7 +131,7 @@ kubectl exec -it deploy/klaude -n klaude -c server -- claude auth login
 ```
 
 Open the link it prints, approve it with your claude.ai account, and paste the code back. The login is stored on
-the config volume and survives restarts. The server notices it and starts Remote Control by itself: it shows up in
+the config volume and survives restarts. The server notices it and starts Remote Control by itself: it should show up in
 the Claude apps (the Code tab on mobile, or [claude.ai/code](https://claude.ai/code)). If it does not, the server
 container's log says why, for example that the account's plan has no Remote Control.
 
@@ -124,6 +169,183 @@ kubectl scale deploy/klaude -n klaude --replicas=0
 
 Neither undoes what was done in the meantime. If someone else had control, also replace the secrets the server could
 reach (its git token, its MCP servers' keys) and check both volumes, which its sessions can write.
+
+## Sessions and repositories
+
+klaude keeps one shared clone of each repository, and gives each session a folder of its own: a
+[git worktree](https://git-scm.com/docs/git-worktree) of that clone, at `~/workspace/<repository>/session_<id>/<repository>`.
+The session starts on a new branch, `klaude/session_<id>`, from the newest commit of the remote's default branch. When
+that commit cannot be fetched, the session is refused rather than started from old code.
+
+**Setup.** A repository's `setup`, or else the chart's, is a bash script. It runs in the session's folder before the
+session's first message is answered, as the sessions' own user (uid 10001, no root), for at most 30 minutes. If it fails,
+the message is refused with the script's last line, and the next message runs it again. It also runs again when a session
+returns after its folder was removed.
+
+**The standing session.** Claude Code opens one session by itself in each entry, titled `<name> <repository>`, for example
+"klaude handbook". It has no checkout. Ask it which work was kept, or ask it to push or delete that work, or to free disk
+space. It answers even when the workspace volume is full.
+
+**When a session is over.** Archiving a session in the app should end it; this has not been tested with a real account. An
+idle session is not over: it keeps its folder and one of the repository's places (`server.sessionsPerRepository`, 4).
+klaude tidies up when the next session in the same repository starts:
+
+| Left in the folder | What happens |
+|---|---|
+| Nothing, or only commits | The folder is removed. A branch with commits is kept, pushed or not, and comes back with the session |
+| Uncommitted or untracked files, or submodules | The folder is kept, and listed in the standing session "`<name> <repository>`" |
+| Files git ignores (`.env`, `node_modules`) | Lost with the folder, once nothing above keeps it |
+
+So klaude never deletes a commit, a stash or an uncommitted file, but the only copy of unpushed work is on the workspace
+volume: push what matters. To see the kept work from a terminal:
+
+```bash
+kubectl exec deploy/klaude -n klaude -c server -- klaude-checkout kept app
+```
+
+**What a repository's sessions share.** The stash, git's settings and git's hooks belong to the shared clone, so all its
+sessions have the same ones. Only one session at a time can have a given branch checked out.
+
+**A repository taken off the list** loses its entry, but its folders and its clone stay on the workspace volume. Delete
+`~/workspace/<repository>` and `~/workspace/.repositories/<repository>.git` when you no longer need them.
+
+**Without repositories,** there is one entry, and its sessions share one folder, `~/workspace`. klaude clones and removes
+nothing there.
+
+## Name
+
+`name` is the machine's name and the start of each standing session's title. It is `klaude` unless you set it, and may
+hold placeholders:
+
+| Placeholder | Filled in with |
+|---|---|
+| `{version}` | Claude Code's version, not klaude's, dots as dashes |
+| `{release}` | The Helm release's name |
+| `{namespace}` | The release's namespace |
+
+```yaml
+name: "{release}-{version}"      # for example klaude-2-1-332
+```
+
+The chart refuses `{node}` and `{pod}`: the name is filled in when the chart is rendered, and neither is known then. The
+result must be a DNS label: lower-case letters, digits and dashes, at most 63 characters.
+
+## Tools
+
+The server image has what a coding session commonly needs:
+
+| Tool | Version |
+|---|---|
+| Node, npm | 26.15.0, 11.21.3 |
+| nvm | 0.41.0 |
+| uv, uvx | 0.13.14 |
+| gh | 2.107.0 |
+| bd ([beads](https://github.com/gastownhall/beads)) | 1.4.0 |
+| docker, with buildx and compose | 29.10.2, 0.39.1, 5.8.1 |
+| git, git-lfs, python3, gcc, g++, make, pkg-config, patch, ripgrep, jq, curl, ssh, less, file, zip, unzip, xz, ps | Debian 13's |
+
+It is about 350 MB to download and 1 GB on the node.
+
+- **`.nvmrc`**: in a folder whose `.nvmrc` names a Node version that is installed, the sessions' commands use that one;
+  elsewhere, the image's. To install the version a repository names, let `setup` do it: `nvm install && npm ci`.
+- **What you install stays.** The image is read-only. `nvm install`, `uv python install`, `uv tool install` and
+  `npm install -g` write to the home, on the workspace volume, for all sessions and across restarts.
+- **No root, so no `apt`.** For a system package, build your own image `FROM ghcr.io/mcurcio/klaude-server:<version>`
+  (`USER root`, install, then `USER 10001:10001`) and name it in `server.image`, with its `digest`, or `digest: ""`.
+
+## Docker
+
+With Docker on, the sessions can use `docker`, `docker buildx` and `docker compose`. It is off by default.
+
+> **Warning: Docker here is a privileged container.** On a runtime that shares the node's kernel, which is what most
+> clusters run, anyone who can use a session can take over the node, and so can any code a session runs. Turn it on only if
+> you accept that, or with a RuntimeClass that gives each pod a virtual machine of its own, which should confine it to that
+> machine. The chart cannot tell which kind yours is, so it always wants `docker.acceptPrivileged: true`. It never gives
+> Docker the sign-in's volume. [SECURITY.md](SECURITY.md#docker) has the details.
+
+```yaml
+docker:
+  enabled: true
+  acceptPrivileged: true
+```
+
+Docker's images, containers and volumes go to one of two kinds of storage, of `docker.storage.size` (20Gi):
+
+| `docker.storage.kind` | Where | When it is full |
+|---|---|---|
+| `emptyDir` (default) | The node's own disk | **The kubelet evicts the whole pod, the sessions included** |
+| `ephemeral` | A volume of its own, from `docker.storage.storageClass`, made and deleted with the pod | Docker says "no space left"; the sessions go on |
+
+With `ephemeral`, set `volumeMode: Block` if your runtime runs pods in virtual machines and shares ordinary volumes with
+them through a file system that Docker's overlayfs refuses. The pod then formats the raw volume itself. This has been
+tested with a raw device, not with such a runtime.
+
+```yaml
+runtimeClassName: vm-isolated    # your cluster's own name for it
+docker:
+  enabled: true
+  acceptPrivileged: true
+  storage:
+    kind: ephemeral
+    size: 50Gi
+    storageClass: fast           # yours; one that offers raw block volumes
+    volumeMode: Block
+```
+
+What to know before you use it:
+
+- **Lost at a restart.** Images, containers and Docker's volumes are gone when the pod is replaced: an upgrade, a
+  moved or evicted pod. Keep data in a session's folder or push it to a registry.
+- **A full `emptyDir` evicts the pod,** as the table says. Clean up with `docker system prune`, or use `ephemeral`.
+- **Published ports are on `localhost`.** A port a container publishes opens in the pod's own network: the sessions reach
+  it there. The ports of `api.port` and `metrics.port` (8080 and 9090) are taken.
+- **`-u 10001` cannot write to a mount.** Root in a container is the sessions' user outside it, so files that a container
+  writes to a session's folder belong to the session. Run containers as root, the usual default, to write there. Where
+  the kernel has no user namespaces, such files belong to root instead, and the `docker` container's log says so.
+- **Pod Security.** A namespace that enforces a Pod Security level needs `privileged`.
+- **Mounts.** `docker run -v` works for folders in the home and in `/tmp`. In a container, `~/.claude` is empty.
+- **When Docker is down,** sessions go on without it, and Kubernetes starts it again.
+
+## Limits
+
+- **All sessions are one Linux user.** Each can read the others' files, every secret you give the release, and the Claude
+  login. So can a setup script, a dependency, or a Claude misled by what it read.
+- **All sessions share one memory limit** (`server.resources.limits.memory`, 4Gi). Going over it can end every session in
+  every repository at once. Docker has a limit of its own.
+- **Releases separate volumes and secrets, not the Claude account.** Install one release for each group of repositories
+  you trust together. If you sign them in with the same claude.ai account, that account controls them all.
+
+**How much memory?** Plan:
+
+| For | Memory |
+|---|---|
+| Each repository (its server and standing session), idle | about 160 MB |
+| Each open session that is idle | about 96 MB |
+| Each session at work | 0.5 to 1 GiB, more when it builds something large |
+
+The idle figures are measured, the last is an estimate. The default suits one or two repositories. Twelve repositories use
+about 2 GiB idle; with 16Gi, that leaves room for some 12 to 14 sessions at work. `server.sessionsPerRepository` limits
+each repository alone: twelve of them allow 48 sessions, more than that memory holds.
+
+```yaml
+server:
+  sessionsPerRepository: 2
+  resources:
+    limits:
+      memory: 16Gi
+```
+
+## After a restart
+
+An upgrade, a lost node or a lost connection restarts the server. The sessions' folders are on the workspace volume and
+survive. Open sessions should come back by themselves if the server is up again within about four hours: that is the window
+[Claude Code documents](https://code.claude.com/docs/en/remote-control#resume-sessions-after-stopping-the-server), and it
+has not been tested with a real account. A command that was running is lost, and so are Docker's containers and images when
+the pod was replaced.
+
+Until an open session gets its first message after a restart, klaude cannot tell it from one that is over. If another
+session starts first, its folder is treated [as above](#sessions-and-repositories): uncommitted work keeps it; otherwise it
+is removed, and made again on the session's branch when the session returns, without the files git ignores.
 
 ## Enabling the sign-in page
 
@@ -193,6 +415,8 @@ The metrics:
 - `klaude_setup_ready{next_step="..."}`: 1 when signed in (`next_step=""`), 0 when not
   (`next_step="login"`). Absent when the check failed.
 - `klaude_setup_check_success`: 1 when the scrape's setup check answered, 0 when it failed.
+- `klaude_repository_ready{repository="..."}`: 0 after a repository's last clone, fetch or free space check failed.
+- `klaude_kept_sessions{repository="..."}`: how much ended sessions left that is on no remote.
 
 Set `metrics.podMonitor.enabled: true` for a Prometheus Operator PodMonitor, and admit your Prometheus with
 `networkPolicy.metricsFrom`. The chart ships no alert rules; an alert on "not set up" could read, for example:
@@ -201,7 +425,47 @@ Set `metrics.podMonitor.enabled: true` for a Prometheus Operator PodMonitor, and
 max_over_time(klaude_setup_ready[15m]) == 0 or max_over_time(klaude_setup_check_success[15m]) == 0
 ```
 
-The full HTTP reference is [docs/api.md](docs/api.md).
+The full reference, with alerts for the repositories, is [docs/api.md](docs/api.md#metrics-get-metrics-on-the-metrics-port).
+
+## Troubleshooting
+
+```bash
+kubectl logs deploy/klaude -n klaude -c server
+```
+
+Each line starts with the repository it is about (`klaude` when none is configured). The log never shows your messages, the
+sessions' titles or the commands Claude runs.
+
+| Line | Meaning |
+|---|---|
+| `klaude-entrypoint: waiting for setup (next step: login)` | Nobody has signed in yet: see [First sign-in](#first-sign-in) |
+| `app: Connected` | The server reaches Anthropic; sessions can start. Other states, such as `Connecting`, are Claude Code's own words |
+| `app: klaude: could not clone the repository: ...` | The first clone failed, with git's reason. The next session tries again |
+| `app: session <id> started`, `returned` | It has its folder: a new one, or its earlier one |
+| `app: session <id> refused: ...` | It gets no folder, for the reason given |
+| `app: setup failed (exit 1) in session <id>` | The setup script failed; the session's next message runs it again |
+| `app: session <id> kept` | It ended with uncommitted work: its folder stays |
+| `app: server ended (exit 1); restarting the container` | One server stopped, for example after a long network outage. All of them restart |
+| `klaude-entrypoint: Docker is not answering; sessions start without it` | See the log of the `docker` container |
+
+**A session answers every message with a line that starts with `klaude:`.** It was refused. How the app shows this has not
+been tested with a real account. Fix the cause, archive the session and start a new one. There are four causes:
+
+| The message says | What to do |
+|---|---|
+| `could not clone <repository>` | Check the URL, the token and the network. A private repository without a token gives `could not read Username` |
+| `could not fetch <repository>` | The same; it worked before, so first look for an expired token or an outage |
+| `... free on the workspace volume, below the 2Gi a new session needs` | The message names the largest folders. Ask the standing session to free space, grow `persistence.workspace.size`, or lower `server.minFreeSpace` |
+| `could not make the session's folder` | git's reason follows it |
+
+A message that says **the setup script failed** is not one of these: fix the cause and send any message to run the script
+again in the same session.
+
+**A repository's entry is missing at first.** A repository's server starts when its first clone has ended. A large one
+takes a while, and at most three are cloned at once. Later starts do not clone.
+
+**No new session starts in a repository.** All its places may be taken: an idle session holds one until you archive it. A
+refused session does too. What the app shows then has not been tested.
 
 ## Upgrading Claude Code
 
@@ -216,10 +480,10 @@ curl -fsSL "https://downloads.claude.ai/claude-code-releases/$v/manifest.json" \
 
 ```yaml
 claudeCode:
-  version: "<claude code version>"
+  version: "1.2.3"
   sha256:
-    amd64: <the linux-x64 checksum>
-    arm64: <the linux-arm64 checksum>
+    amd64: "0000000000000000000000000000000000000000000000000000000000000000" # linux-x64
+    arm64: "0000000000000000000000000000000000000000000000000000000000000000" # linux-arm64
 ```
 
 The pod restarts with the new version on the next `helm upgrade`. Claude Code's own auto-updater is turned off:
@@ -228,9 +492,11 @@ bumps it by hand (no bot watches Claude Code's releases), so set the version you
 
 ## Security model
 
-- **The trust boundary is the API.** The sessions can write the config volume, so the API trusts nothing on it:
-  it runs from a read-only root filesystem, with an isolated Python interpreter, and reads that volume only as
-  data. It never mounts the workspace. A sign-in link is shown only when it points at Anthropic's own sign-in
+- **Sessions are not separated from each other.** Each can read every secret of the release, the Claude login and the other
+  sessions' files. [SECURITY.md](SECURITY.md#what-a-session-can-reach) says what that means.
+- **The trust boundary is the API.** The sessions can write the config volume and the repositories' recorded status, so the
+  API trusts neither: it runs from a read-only root filesystem, with an isolated Python interpreter, and reads them only
+  as data. It never mounts the code or the sessions' history. A sign-in link is shown only when it points at Anthropic's own sign-in
   hosts.
 - **In-pod callers reach the API unauthenticated.** Containers in a pod share one network namespace, and a
   NetworkPolicy does not apply inside the pod: the server's sessions can call the API on localhost. Today's
@@ -242,8 +508,11 @@ bumps it by hand (no bot watches Claude Code's releases), so set the version you
   your port-forward, your proxy or the cluster network. It is not authentication: the proxy in front of the
   sign-in page must still do its own.
 - **The sign-in page is the sensitive part.** See [Enabling the sign-in page](#enabling-the-sign-in-page).
-- Both containers run as UID/GID 10001 with no capabilities and no privilege escalation; the pod mounts no
-  service-account token.
+- Every container runs as UID/GID 10001 with a read-only root filesystem, no capabilities and no privilege escalation,
+  except Docker's, when you turn it on: its sidecar is privileged and runs as root, and so does, without capabilities, the
+  step that formats a raw volume. The pod mounts no service-account token.
+- Nothing reaches the pod unless `networkPolicy.apiFrom` or `networkPolicy.metricsFrom` admits it. What the pod reaches is
+  open until you set [`networkPolicy.egress`](charts/klaude/README.md#outbound-traffic).
 - Claude Code is downloaded at start and checked against `claudeCode.sha256`; on a mismatch the install step
   fails and the pod does not start.
 
@@ -264,6 +533,7 @@ klaude is released under the [MIT licence](LICENSE). Claude Code is not part of 
 Anthropic's own terms: see Claude Code's
 [legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance).
 
-The images are built on Debian-based Python images and add Debian packages (git, tini, inotify-tools, jq, curl),
-each under its own licence; an image's `/usr/share/doc/<package>/copyright` files hold them, and Debian publishes
-every package's source.
+The images are built on Debian and add Debian packages, each under its own licence; an image's
+`/usr/share/doc/<package>/copyright` files hold them, and Debian publishes every package's source. The server image's other
+[tools](#tools) are under the MIT or Apache-2.0 licence (Node with the notices of what it bundles); their texts are in
+`/usr/share/doc/<tool>/`.

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 
-from tests.chart.conftest import CHART, by_kind, render, render_error
+from tests.chart.conftest import CHART, by_kind, notes, render, render_error
 from tests.server.conftest import (
     DOCKER_DATA_MOUNT,
     DOCKER_DEVICE,
@@ -874,3 +874,28 @@ def test_no_scheduling_extras_by_default() -> None:
     pod = _pod(render())
     assert "affinity" not in pod
     assert "priorityClassName" not in pod
+
+
+# -- NOTES.txt -----------------------------------------------------------------------------------
+
+
+def test_the_notes_name_each_repository_only_when_there_are_some() -> None:
+    urls = ["https://github.com/example/app.git", "https://github.com/example/docs.git"]
+    text = notes({"repositories": [{"url": urls[0]}, {"url": urls[1], "name": "handbook"}]})
+    assert re.findall(r"^  (\S+): sessions start in claude\.ai/code", text, re.M) == ["app", "handbook"]
+    assert "sessions start in" not in notes()
+
+
+def test_the_notes_warn_of_docker_only_when_it_is_on() -> None:
+    assert "docker" not in notes().lower()
+    on_the_node = notes(_docker(storage={"size": "5Gi"}))
+    assert "Docker is on: a privileged container runs in this pod" in on_the_node
+    assert "emptyDir of at most 5Gi" in on_the_node
+    on_a_volume = notes(_docker(storage={"kind": "ephemeral"}))
+    assert "Docker is on: a privileged container runs in this pod" in on_a_volume
+    assert "emptyDir" not in on_a_volume
+
+
+def test_the_notes_keep_the_sign_in() -> None:
+    assert "kubectl exec -it deploy/t-klaude -n default -c server -- claude auth login" in notes()
+    assert "WARNING: signing in also turns on Remote Control" in notes({"api": {"signIn": {"enabled": True}}})
