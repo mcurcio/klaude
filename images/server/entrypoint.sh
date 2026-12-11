@@ -33,6 +33,8 @@
 #   NVM_DIR                                    set by the image (/home/claude/.nvm); where nvm keeps what it installs
 #   DOCKER_HOST                                optional; when it names the socket in /run/klaude-docker (the chart's
 #                                              docker.enabled), step 5 waits for Docker
+#   OTEL_RESOURCE_ATTRIBUTES                   optional; OpenTelemetry's (the chart's telemetry.*); when set, each
+#                                              repository's server gets klaude.repository=<repository> appended
 #
 # Directories: /tmp and /run/klaude are writable and this container's alone (the chart's workspace volume and a memory
 # volume). klaude-checkout's header lists what is in /run/klaude.
@@ -67,6 +69,8 @@
 #                            claude remote-control --name "$KLAUDE_NAME <repository>" --spawn worktree
 #                              --capacity <sessions + 1> --settings <claude-settings.json: klaude-checkout's hooks>
 #        no repositories     in $HOME/workspace: claude remote-control --name "$KLAUDE_NAME"
+#      With OTEL_RESOURCE_ATTRIBUTES set, a repository's server (and so its sessions) gets ",klaude.repository=<name>"
+#      appended to it.
 #      At most three repositories without a shared clone are cloned at a time; the others wait for their turn, and each
 #      server starts when its own clone has ended.
 #      A server's stdout is its terminal interface: log-filter.awk keeps the log's lines of it. Its stderr is copied. Each
@@ -363,6 +367,10 @@ start_server() {
         fi
         cd -- "$directory"
         export PATH="$session_path"
+        # Claude Code's telemetry names the repository. Its names hold none of the list's separators (step 1).
+        if [ -n "$repository" ] && [ -n "${OTEL_RESOURCE_ATTRIBUTES:-}" ]; then
+            export OTEL_RESOURCE_ATTRIBUTES="$OTEL_RESOURCE_ATTRIBUTES,klaude.repository=$repository"
+        fi
         exec claude remote-control "$@" 5>&-
     ) >"$out" 2>"$err" 4>&- &
     label_of[$!]=$label

@@ -1,9 +1,9 @@
 # Design: sessions from manifests, and usage as telemetry
 
-**Status: proposed (2026-12-11).** Nothing on this page is built. It is a design record for review: the contracts klaude
-would offer, the options weighed for each, and the slices that would build them. When a slice lands, its behaviour moves
-into the [README](../../README.md), [architecture.md](../architecture.md) or [api.md](../api.md), and this page shrinks to what
-is still unbuilt.
+**Status: proposed (2026-12-11).** Only slice T1 (usage as telemetry, from today's release) is built. It is a design
+record for review: the contracts klaude would offer, the options weighed for each, and the slices that would build them.
+When a slice lands, its behaviour moves into the [README](../../README.md), [architecture.md](../architecture.md) or
+[api.md](../api.md), and this page shrinks to what is still unbuilt.
 
 ## What was asked
 
@@ -58,10 +58,10 @@ rests on two premises that must be proven first (the next section).
 
 | Premise | Why it is load-bearing | How slice 0 proves it |
 |---|---|---|
-| **P1. Several pods can use one claude.ai sign-in at once.** | Today one pod holds the sign-in in `~/.claude`. If each session pod needs its own sign-in, B is unusable. Copying `.credentials.json` to many pods may break when one pod refreshes the token and the others still hold the old one | Try, on a real account, by hand: (a) a long-lived token from `claude setup-token`, given as `CLAUDE_CODE_OAUTH_TOKEN`, with `claude remote-control`; (b) two pods sharing one copy of the credentials across a token refresh. Record which works, or that neither does |
+| **P1. Several pods can use one claude.ai sign-in at once.** | If each session pod needs its own sign-in, B is unusable. A long-lived token from `claude setup-token` (`CLAUDE_CODE_OAUTH_TOKEN`) is ruled out: Claude Code's [Remote Control troubleshooting](https://code.claude.com/docs/en/remote-control) says such tokens "can't establish Remote Control sessions", and the chart already refuses that variable. A copy of `.credentials.json` per pod is ruled out too: the first refresh leaves the other copies stale. What is left is one sign-in folder on a volume shared (`ReadWriteMany`) by the release's pod and the session pods, so that every process reads and refreshes one file, as the many `claude` processes in today's one container already do | On a real account, by hand: a session pod mounting the release's config volume through a `ReadWriteMany` claim, both serving sessions across a token refresh (hours). Record whether both keep working. If it holds, the chart's config volume gains a shared mode, and the cost is a storage class with `ReadWriteMany` and working file locks |
 | **P2. A warm pod can learn its parameters after it is claimed.** | Parameters passed as a claim's `spec.env` force a cold start and need the template to allow environment injection (below). Annotations from `additionalPodMetadata` reach a running pod, and the downward API shows them as a file | On kind: claim a warm `Sandbox` with an annotation, and watch the file change in the pod |
 
-If P1 fails, B and A both fail for the same reason, and the next design is C or nothing; that decision goes back to the
+If P1 fails, B and A both fail for the same reason (a sign-in per pod), and the next design is C or nothing; that decision goes back to the
 maintainer with the evidence.
 
 ### The contract klaude would own
@@ -186,7 +186,7 @@ Each slice is one pull request that ships green on its own. The telemetry track 
 
 | # | Slice | Ships | Depends on |
 |---|---|---|---|
-| T1 | `telemetry.*` values and the resource attributes, schema and README rows; a test against `fake_anthropic.py` with a stub OTLP receiver that sees `claude_code.token.usage` for a scripted request | Usage from today's release | Nothing |
+| T1 | **Built**, but for its last test. `telemetry.*` values and the resource attributes, schema and README rows; a test against `fake_anthropic.py` with a stub OTLP receiver that sees `claude_code.token.usage` for a scripted request (not built yet) | Usage from today's release | Nothing |
 | S0 | Prove P1 and P2 (by hand for P1, on a real account; on kind for P2). Record the result here | A go or no-go for the session track | Nothing |
 | S1 | Single-session mode in the server image: the annotations file, the checkout and setup, `--spawn session`, exit at the session's end; tests with the fake API | A session pod, run by hand as a plain Pod | S0 |
 | S2 | The session in the API's status route, in the session pod | Whether Claude Code connected, without exec | S1 |
