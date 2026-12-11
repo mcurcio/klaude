@@ -66,6 +66,19 @@ def test_each_session_gets_its_own_folder_from_the_newest_code(cli: RealCli) -> 
         assert cli.sh(f"cat {cli.folder('app', session)}/README") == "one\nmine\n"
 
 
+def test_the_tools_answer_in_a_sessions_commands(cli: RealCli) -> None:
+    """In Claude Code's own shell, which is neither interactive nor a login shell; nvm is a function there."""
+    session = cli.start_session("app")
+    commands = ("nvm --version", "node -v", "uv --version", "bd version", "gh --version", "docker --version")
+    answer = cli.ask(
+        session, "; ".join(f"{command} && echo it-{number}-ran" for number, command in enumerate(commands))
+    )
+    for number, command in enumerate(commands):
+        assert f"\\nit-{number}-ran" in answer, command
+    # nvm starts this one through files in the home, which the entrypoint links to the image's.
+    assert "version v" in cli.ask(session, "nvm exec --silent system node -p '`version ${process.version}`'")
+
+
 def test_a_subagent_works_inside_its_session(cli: RealCli) -> None:
     session = cli.start_session("crew")
     mark = uuid.uuid4().hex

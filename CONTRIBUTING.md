@@ -21,7 +21,7 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy
 uv run pytest -n auto tests/api                   # the control API, on the host: no Docker, no network
-shellcheck images/server/*.sh tests/server/*.sh tests/api/*.sh tests/chart/kind/*.sh .github/scripts/*.sh
+shellcheck images/server/*.sh charts/klaude/files/*.sh tests/server/*.sh tests/api/*.sh tests/chart/kind/*.sh .github/scripts/*.sh
 actionlint                                        # the workflows (https://github.com/rhysd/actionlint)
 ```
 
@@ -30,7 +30,7 @@ Tests that need more than the host carry a pytest marker (`pyproject.toml`):
 | Marker | Needs | Deselect with |
 |---|---|---|
 | `docker` | a Docker daemon: the test builds or runs klaude's images | `-m "not docker"` |
-| `network` | the internet: the test downloads Claude Code from Anthropic's release site | `-m "not network"` |
+| `network` | the internet: the test downloads Claude Code from Anthropic's release site, or a tool's own versions | `-m "not network"` |
 
 The images and their tests:
 
@@ -68,6 +68,17 @@ The release rules have their own tests (Node 26):
 npm ci --ignore-scripts --no-audit --no-fund
 node --test 'tests/release/*.test.mjs'
 ```
+
+### The tools in the server image
+
+Dependabot proposes new digests for the images the `Dockerfile` copies uv, Node and the Docker client from. Two things are
+done by hand:
+
+- **gh, bd and nvm.** Dependabot does not see them. For gh and bd, change the version in the four URLs and take the checksums
+  from the release's own checksum file; for nvm, change the commit and the version beside it.
+- **Docker.** The client (`docker:<version>-cli` in the `Dockerfile`) and the daemon (`docker.image` in the chart's
+  `values.yaml`) move together: a chart test fails while they differ. Take the NOTICE files in the `tools` stage from the
+  same versions (`docker compose version` names Compose's).
 
 ## Commits and pull requests
 

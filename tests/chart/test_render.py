@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
 
 from tests.chart.conftest import CHART, by_kind, render, render_error
-from tests.server.conftest import SERVER_MOUNTS
+from tests.server.conftest import (
+    DOCKER_DATA_MOUNT,
+    DOCKER_DEVICE,
+    DOCKER_DISK_COMMAND,
+    DOCKER_HOST,
+    DOCKER_MOUNTS,
+    REPO_ROOT,
+    SERVER_MOUNTS,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -183,9 +192,13 @@ def test_containers_in_order() -> None:
 
 
 def test_memory_limits_never_step_down() -> None:
-    pod = _pod(render())
-    limits = [c["resources"]["limits"]["memory"] for c in pod["initContainers"] + pod["containers"]]
-    assert limits == ["64Mi", "256Mi", "1Gi", "4Gi"]
+    for values, expected in (
+        ({}, ["64Mi", "256Mi", "1Gi", "4Gi"]),
+        (_docker(storage=BLOCK), ["64Mi", "256Mi", "256Mi", "1Gi", "4Gi", "4Gi"]),
+    ):
+        pod = _pod(render(values))
+        limits = [c["resources"]["limits"]["memory"] for c in pod["initContainers"] + pod["containers"]]
+        assert limits == expected
 
 
 def test_the_server_claims_none_of_the_nodes_disk() -> None:
@@ -288,6 +301,133 @@ def test_extra_env_cannot_override_what_the_chart_sets(values: dict[str, object]
 def test_extra_env_may_set_a_git_name_the_chart_leaves_unset() -> None:
     server = _container(_pod(render({"server": {"extraEnv": [{"name": "GH_TOKEN", "value": "x"}]}})), "server")
     assert server["env"][-1] == {"name": "GH_TOKEN", "value": "x"}
+
+
+# -- Docker --------------------------------------------------------------------------------
+
+
+def _docker(**values: object) -> dict[str, object]:
+    return {"docker": {"enabled": True, "acceptPrivileged": True, **values}}
+
+
+def _table(container: dict[str, Any]) -> list[tuple[str, str, str]]:
+    return [(m["name"], m.get("subPath", ""), m["mountPath"]) for m in container["volumeMounts"]]
+
+
+BLOCK = {"kind": "ephemeral", "size": "50Gi", "storageClass": "fast", "volumeMode": "Block"}
+
+
+def test_no_docker_by_default() -> None:
+    assert "docker" not in yaml.safe_dump_all(render()).lower()
+
+
+def test_the_docker_sidecar() -> None:
+    """tests/server/test_docker.py runs this script with these mounts, in this image."""
+    pod = _pod(render(_docker()))
+    assert [c["name"] for c in pod["initContainers"]] == ["volumes", "install", "api", "docker"]
+    sidecar = _container(pod, "docker")
+    assert _table(sidecar) == list(DOCKER_MOUNTS)
+    image = CHART_VALUES["docker"]["image"]
+    assert sidecar == {
+        "name": "docker",
+        "image": f"docker:{image['tag']}@{image['digest']}",
+        "imagePullPolicy": "IfNotPresent",
+        "restartPolicy": "Always",
+        "command": ["/bin/sh", "-c", (CHART / "files" / "dockerd.sh").read_text()],
+        "volumeMounts": sidecar["volumeMounts"],
+        "securityContext": {"privileged": True, "runAsUser": 0, "runAsGroup": 0, "runAsNonRoot": False},
+        "resources": {"requests": {"cpu": "250m", "memory": "512Mi"}, "limits": {"memory": "4Gi"}},
+    }
+
+
+def test_the_kubelet_leaves_the_docker_script_as_it_is() -> None:
+    """It expands $(NAME) and $$ in a command."""
+    script = (CHART / "files" / "dockerd.sh").read_text()
+    assert not re.search(r"\$\$|\$\([A-Za-z_.-][\w.-]*\)", script)
+
+
+def test_the_server_uses_the_docker_sidecar() -> None:
+    server = _container(_pod(render(_docker())), "server")
+    assert _env(server)["DOCKER_HOST"] == DOCKER_HOST
+    assert _table(server)[-1] == ("docker-run", "", "/run/klaude-docker")
+    assert "privileged" not in server["securityContext"]
+
+
+def test_docker_keeps_its_data_on_an_empty_dir() -> None:
+    volumes = _volumes(_docker(storage={"size": "5Gi"}))
+    assert volumes["docker-run"] == {"name": "docker-run", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}
+    assert volumes["docker-data"] == {"name": "docker-data", "emptyDir": {"sizeLimit": "5Gi"}}
+
+
+def test_docker_keeps_its_data_on_a_volume_of_its_own() -> None:
+    docs = render(_docker(storage={"kind": "ephemeral"}))
+    volumes = {v["name"]: v for v in _pod(docs)["volumes"]}
+    assert volumes["docker-data"]["ephemeral"]["volumeClaimTemplate"]["spec"] == {
+        "accessModes": ["ReadWriteOnce"],
+        "volumeMode": "Filesystem",
+        "resources": {"requests": {"storage": "20Gi"}},
+    }
+    assert _table(_container(_pod(docs), "docker")) == list(DOCKER_MOUNTS)
+    assert "docker-disk" not in [c["name"] for c in _pod(docs)["initContainers"]]
+
+
+def test_docker_formats_and_mounts_a_raw_volume() -> None:
+    pod = _pod(render(_docker(storage=BLOCK)))
+    assert [c["name"] for c in pod["initContainers"]] == ["volumes", "install", "docker-disk", "api", "docker"]
+    (volume,) = [v for v in pod["volumes"] if v["name"] == "docker-data"]
+    assert volume["ephemeral"]["volumeClaimTemplate"]["spec"] == {
+        "accessModes": ["ReadWriteOnce"],
+        "volumeMode": "Block",
+        "storageClassName": "fast",
+        "resources": {"requests": {"storage": "50Gi"}},
+    }
+    device = [{"name": "docker-data", "devicePath": DOCKER_DEVICE}]
+    disk = _container(pod, "docker-disk")
+    assert disk == {
+        "name": "docker-disk",
+        "image": _container(pod, "server")["image"],
+        "imagePullPolicy": "IfNotPresent",
+        "command": list(DOCKER_DISK_COMMAND),
+        "volumeDevices": device,
+        "securityContext": {
+            "runAsUser": 0,
+            "runAsGroup": 0,
+            "runAsNonRoot": False,
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+        },
+        "resources": {"limits": {"memory": "256Mi"}},
+    }
+    sidecar = _container(pod, "docker")
+    assert sidecar["volumeDevices"] == device
+    assert _table(sidecar) == [mount for mount in DOCKER_MOUNTS if mount != DOCKER_DATA_MOUNT]
+
+
+@pytest.mark.parametrize("values", [{}, {"runtimeClassName": "isolated"}], ids=["no-runtime-class", "runtime-class"])
+def test_docker_needs_the_privilege_accepted(values: dict[str, object]) -> None:
+    """A RuntimeClass's name says nothing about whose kernel it runs on."""
+    error = render_error({**values, "docker": {"enabled": True}})
+    assert "docker.enabled runs a privileged container" in error
+    assert "Set docker.acceptPrivileged: true to accept that, and use a VM-isolated runtimeClassName." in error
+
+
+@pytest.mark.parametrize("storage", [{"storageClass": "fast"}, {"volumeMode": "Block"}])
+def test_refuses_docker_storage_settings_an_empty_dir_ignores(storage: dict[str, object]) -> None:
+    assert "need docker.storage.kind: ephemeral" in render_error(_docker(storage=storage))
+
+
+def test_extra_env_may_name_a_docker_host_only_without_the_sidecar() -> None:
+    extra = {"server": {"extraEnv": [{"name": "DOCKER_HOST", "value": "tcp://docker.example.com:2376"}]}}
+    assert "server.extraEnv must not set DOCKER_HOST" in render_error({**extra, **_docker()})
+    render(extra)
+
+
+def test_the_docker_client_and_daemon_are_one_version() -> None:
+    (client,) = re.findall(
+        r"^FROM docker:(\S+)-cli@sha256:\S+ AS docker$", (REPO_ROOT / "Dockerfile").read_text(), re.M
+    )
+    assert CHART_VALUES["docker"]["image"]["tag"] == f"{client}-dind"
 
 
 # -- A5: persistence -------------------------------------------------------------------

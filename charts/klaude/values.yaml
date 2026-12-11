@@ -68,6 +68,54 @@ server:
       cpu: "2"
       memory: 4Gi
 
+# Docker for the sessions: dockerd in a sidecar of the pod, for the `docker` command (with buildx and compose) in the
+# server image.
+#
+# It is a privileged container, and whoever can use a session can use it: `docker run --privileged` makes them root in
+# it. On a runtime that shares the node's kernel that is root on the node. A VM-isolated runtimeClassName confines it to the
+# pod's VM. The chart cannot tell which kind a RuntimeClass is, so enabled needs acceptPrivileged: true as well. A namespace
+# that enforces Pod Security needs the `privileged` level.
+#
+# `docker run -v` mounts paths of the sidecar: it has the workspace volume (the home) and /tmp at the server's own paths, and
+# never the config volume, so not the sign-in. Root in a container is the sessions' user outside it: what a container
+# writes to a session's folder belongs to the session. (For the same reason `docker run -u 10001` cannot write there: run as
+# the image's root.) Where the kernel has no user namespaces, such files belong to root; the sidecar's log says so.
+#
+# Images, containers and Docker's volumes are lost when the pod restarts. A port a container publishes opens in the pod's
+# network: sessions reach it on localhost; api.port and metrics.port are taken. When Docker is down, sessions go on without
+# it.
+docker:
+  enabled: false
+  acceptPrivileged: false
+  # The official docker:dind image. Keep its version that of the `docker` command in the server image.
+  image:
+    repository: docker
+    tag: 29.10.2-dind
+    digest: "sha256:ea4198646b458d9ba65d6d44df09d10552b16f0daf72d19444efbaa0f1c5728e"
+    pullPolicy: IfNotPresent
+  # Where Docker keeps images, containers and its volumes.
+  storage:
+    # emptyDir: the node's own disk. When it grows over size, the kubelet evicts the whole pod, the sessions included; an
+    #   ephemeral-storage limit of the pod's containers must count it too.
+    # ephemeral: a volume of its own from storageClass, made and deleted with the pod. When it is full, Docker says "no
+    #   space left", and nothing else happens.
+    kind: emptyDir
+    size: 20Gi
+    # ephemeral only. Empty: the cluster's default.
+    storageClass: ""
+    # ephemeral only. Filesystem, or Block: the pod formats the raw volume itself. Block is for VM-isolated runtimes that
+    # share ordinary volumes with the VM through a file system Docker's overlayfs refuses.
+    volumeMode: Filesystem
+  # For Docker and everything that runs in it, together. Going over the memory limit can restart Docker. Some VM-isolated
+  # runtimes resize the VM for each container in start order: there, keep the memory limits from shrinking (install.resources,
+  # 256Mi to format a Block volume, api.resources, then these, then server.resources).
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 4Gi
+
 # Git for the sessions.
 git:
   # The commit identity (git's GIT_AUTHOR_* and GIT_COMMITTER_* variables); unset when empty.

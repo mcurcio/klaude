@@ -1,0 +1,12 @@
+# Docker for the sessions, its data on a raw volume of its own that the pod formats.
+runtimeClassName: isolated-example
+repositories:
+  - url: https://github.com/example/app.git
+docker:
+  enabled: true
+  acceptPrivileged: true
+  storage:
+    kind: ephemeral
+    size: 50Gi
+    storageClass: fast-example
+    volumeMode: Block

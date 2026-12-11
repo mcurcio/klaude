@@ -43,6 +43,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 workspace=${HOME:?}/workspace
 run_dir=/run/klaude
+bash_env=/usr/local/share/klaude/bash-env.sh
 setup_limit=1800
 error=
 
@@ -396,7 +397,8 @@ prompt() {
     (
         cd -- "$path"
         export PATH="$session_path"
-        exec /usr/bin/timeout -k 10 "$setup_limit" /bin/bash -eo pipefail -c "$setup"
+        # With nvm, and the .nvmrc version when it is installed, as in the session's own commands.
+        exec /usr/bin/timeout -k 10 "$setup_limit" /bin/bash -c ". $bash_env"$'\nset -eo pipefail\n'"$setup"
     ) </dev/null >"$git_dir/klaude-setup.log" 2>&1 || status=$?
     if [ "$status" -eq 0 ]; then
         : >"$git_dir/klaude-setup-done"

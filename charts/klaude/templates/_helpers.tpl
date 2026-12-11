@@ -89,6 +89,19 @@ on a disabled volume (which would silently become an emptyDir).
 {{- end -}}
 
 {{/*
+Refuses docker values that need a decision, or that would do nothing.
+*/}}
+{{- define "klaude.checkDocker" -}}
+{{- $docker := .Values.docker -}}
+{{- if and $docker.enabled (not $docker.acceptPrivileged) -}}
+{{- fail "docker.enabled runs a privileged container: on a runtime that shares the node's kernel, everyone who can use a session can take over the node. Set docker.acceptPrivileged: true to accept that, and use a VM-isolated runtimeClassName." -}}
+{{- end -}}
+{{- if and (eq $docker.storage.kind "emptyDir") (or $docker.storage.storageClass (eq $docker.storage.volumeMode "Block")) -}}
+{{- fail "docker.storage.storageClass and docker.storage.volumeMode: Block need docker.storage.kind: ephemeral: an emptyDir has neither" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The server's name: the template .Values.name filled in. Used as the pod's hostname and as KLAUDE_NAME, so it must be a DNS
 label.
 */}}

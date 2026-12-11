@@ -12,6 +12,17 @@ server:
       memory: 256Mi
     limits:
       memory: 2Gi
+docker:
+  enabled: true
+  acceptPrivileged: true
+  storage:
+    size: 2Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 2Gi
 api:
   # A name clients would use besides the Service's own (install.sh checks the API answers it).
   allowedHosts:

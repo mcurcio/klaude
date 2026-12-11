@@ -194,6 +194,110 @@
         }
       }
     },
+    "docker": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Docker for the sessions: a privileged sidecar, off by default",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "acceptPrivileged": {
+          "type": "boolean",
+          "description": "Required with enabled: on a runtime that shares the node's kernel, everyone who can use a session can take over the node"
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tag": {
+              "type": "string",
+              "minLength": 1
+            },
+            "digest": {
+              "type": "string",
+              "description": "sha256:<64 hex>; when set the image is pulled by digest",
+              "pattern": "^(sha256:[0-9a-f]{64})?$"
+            },
+            "pullPolicy": {
+              "type": "string",
+              "enum": [
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ]
+            }
+          }
+        },
+        "storage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "emptyDir",
+                "ephemeral"
+              ]
+            },
+            "size": {
+              "type": "string",
+              "description": "a Kubernetes quantity with a unit, e.g. 8Gi (a bare number would mean bytes)",
+              "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)$"
+            },
+            "storageClass": {
+              "type": "string",
+              "description": "kind ephemeral only; empty for the cluster's default"
+            },
+            "volumeMode": {
+              "type": "string",
+              "enum": [
+                "Filesystem",
+                "Block"
+              ],
+              "description": "Block: kind ephemeral only"
+            }
+          }
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "Kubernetes ResourceRequirements (requests and limits)"
+        }
+      }
+    },
     "git": {
       "type": "object",
       "additionalProperties": false,

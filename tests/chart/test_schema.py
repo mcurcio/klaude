@@ -184,8 +184,10 @@ def test_refuses_bad_image_digest() -> None:
         {"server": {"unknownKey": True}},
         {"repositories": [{"url": "https://github.com/example/app", "branch": "main"}]},
         {"api": {"signIn": {"enabled": True, "open": True}}},
+        {"docker": {"privileged": True}},
+        {"docker": {"storage": {"existingClaim": "mine"}}},
     ],
-    ids=["top-level", "server", "repositories", "api.signIn"],
+    ids=["top-level", "server", "repositories", "api.signIn", "docker", "docker.storage"],
 )
 def test_refuses_unknown_keys(values: dict[str, object]) -> None:
     _refused(values)
@@ -206,6 +208,20 @@ def test_accepts_a_sign_in_email_the_api_takes(email: str) -> None:
     render({"api": {"signIn": {"enabled": True, "email": email}}})
 
 
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"storage": {"kind": "hostPath"}},
+        {"storage": {"volumeMode": "block"}},
+        {"image": {"tag": ""}},
+        {"acceptPrivileged": "yes"},
+    ],
+    ids=["kind", "volumeMode", "image.tag", "acceptPrivileged"],
+)
+def test_refuses_a_docker_value_out_of_range(values: dict[str, object]) -> None:
+    _refused({"docker": values})
+
+
 def test_refuses_mcp_server_name_with_dot() -> None:
     _refused({"mcpServers": {"tools.example": {"url": "https://mcp.example.com/mcp"}}})
 
@@ -220,8 +236,9 @@ def test_refuses_mcp_server_without_url() -> None:
         {"persistence": {"config": {"size": 20}}},
         {"persistence": {"workspace": {"size": "20"}}},
         {"persistence": {"workspace": {"size": "8gb"}}},
+        {"docker": {"storage": {"size": "20"}}},
     ],
-    ids=["number", "bare-string", "bad-unit"],
+    ids=["number", "bare-string", "bad-unit", "docker"],
 )
 def test_refuses_a_quantity_without_a_unit(values: dict[str, object]) -> None:
     # A bare number is bytes to Kubernetes: a 20-byte home.

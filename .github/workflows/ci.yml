@@ -47,7 +47,7 @@ jobs:
       - run: uv run --locked mypy
       # The control API on the host: no Docker, no network.
       - run: uv run --locked pytest -n auto tests/api
-      - run: shellcheck images/server/*.sh tests/server/*.sh tests/api/*.sh tests/chart/kind/*.sh .github/scripts/*.sh
+      - run: shellcheck images/server/*.sh charts/klaude/files/*.sh tests/server/*.sh tests/api/*.sh tests/chart/kind/*.sh .github/scripts/*.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc

@@ -329,6 +329,17 @@ def test_entrypoint_runs_on_the_charts_volumes(start_server: StartServer, pod_vo
     assert server.sh(f"test -e {HOME}/.claude.json").returncode != 0
 
 
+def test_what_a_session_installed_is_for_the_sessions_alone(start_server: StartServer) -> None:
+    tools = f"{HOME}/.local/bin"
+    broken = f"mkdir -p {tools} && printf '#!/bin/sh\\nexit 1\\n' >{tools}/jq && chmod +x {tools}/jq"
+    # The stand-in for Claude Code needs the image's jq itself.
+    server = start_server(setup=f"{SIGN_IN}\n{broken}")
+
+    assert wait_until(lambda: server.sh("pgrep -f 'sleep 3600'").stdout or None, 20), server.logs()
+
+    assert f":{tools}:" in server.server_env()["PATH"]
+
+
 def test_tmp_is_emptied_at_the_start(start_server: StartServer) -> None:
     """It is on a volume, so it outlives the container. A read-only directory in it is no obstacle."""
     server = start_server(

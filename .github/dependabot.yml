@@ -10,6 +10,10 @@ updates:
       interval: weekly
     commit-message:
       prefix: build(deps)
+    # The server image's Node is an LTS release: the next major version is not one.
+    ignore:
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: uv
     directory: /
     schedule:

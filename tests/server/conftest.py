@@ -33,6 +33,18 @@ SERVER_MOUNTS = (
     ("workspace", ".klaude/tmp", "/tmp"),  # noqa: S108 - the container's own
     ("run", "", "/run/klaude"),
 )
+# The same for the Docker sidecar, its data on a volume with a file system (docker.storage.volumeMode Filesystem).
+DOCKER_DATA_MOUNT = ("docker-data", "", "/var/lib/docker")
+DOCKER_MOUNTS = (
+    ("workspace", "", HOME),
+    ("workspace", ".klaude/tmp", "/tmp"),  # noqa: S108 - the container's own
+    ("docker-run", "", "/run/klaude-docker"),
+    DOCKER_DATA_MOUNT,
+)
+DOCKER_HOST = "unix:///run/klaude-docker/docker.sock"
+# The docker-disk container's command, and where it and the sidecar have the raw volume.
+DOCKER_DEVICE = "/dev/klaude-docker"
+DOCKER_DISK_COMMAND = ("mke2fs", "-q", "-F", "-t", "ext4", "-m", "0", "-E", "nodiscard", DOCKER_DEVICE)
 # Where a test needs no other volume: the memory volume alone.
 RUN_VOLUME = ("--tmpfs", "/run/klaude:uid=10001,gid=10001")
 # Lets a container reach a server on the test host (Docker Desktop and Linux alike).
@@ -91,10 +103,10 @@ class PodVolumes:
 
     They outlive a container, as the pod's outlive a restart of one."""
 
-    def __init__(self, image: str) -> None:
+    def __init__(self, image: str, more: Sequence[str] = ()) -> None:
         self.image = image
         unique = uuid.uuid4().hex[:12]
-        self.names = {volume: f"klaude-test-{volume}-{unique}" for volume in ("config", "workspace", "run")}
+        self.names = {volume: f"klaude-test-{volume}-{unique}" for volume in ("config", "workspace", "run", *more)}
         # Writable by the pod's user, as fsGroup makes them.
         whole = [option for volume in self.names for option in self._mount(volume, "", f"/volumes/{volume}")]
         owned = run(image, "chown", "10001:10001", *self._roots(), env={}, volumes={}, extra=(*whole, "--user", "0"))
@@ -111,9 +123,18 @@ class PodVolumes:
 
     def server_options(self) -> list[str]:
         """`docker run` options for the server container: the chart's mounts, and its read-only root."""
-        return ["--read-only", *(option for mount in SERVER_MOUNTS for option in self._mount(*mount))]
+        return ["--read-only", *self.mount_options(SERVER_MOUNTS)]
+
+    def mount_options(self, mounts: Sequence[tuple[str, str, str]]) -> list[str]:
+        return [option for mount in mounts for option in self._mount(*mount)]
 
     def remove(self) -> None:
+        """Removes them, and first any container that still has one: Docker keeps a volume in use."""
+        for name in self.names.values():
+            users = ["docker", "ps", "-aq", "--filter", f"volume={name}"]
+            containers = subprocess.run(users, capture_output=True, text=True, check=False).stdout.split()
+            if containers:
+                subprocess.run(["docker", "rm", "-f", *containers], capture_output=True, check=False)
         subprocess.run(["docker", "volume", "rm", "-f", *self.names.values()], capture_output=True, check=False)
 
 

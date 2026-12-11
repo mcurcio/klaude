@@ -4,8 +4,9 @@
 # Prints `smoke: OK` and exits 0, or prints `smoke: FAIL: <what>` on stderr and exits 1, unless:
 #   the user is 10001:10001, HOME=/home/claude, CLAUDE_CONFIG_DIR=/home/claude/.claude, DISABLE_AUTOUPDATER=1,
 #   KLAUDE_CLAUDE_BIN=/opt/klaude/claude/bin/claude,
-#   PATH's first entry is /opt/klaude/claude/bin; tini, git, jq, curl, inotifywait and sha256sum resolve;
-#   mawk and flock too; klaude's scripts are in /usr/local/bin, mode 0755, owned by root, and the files they use in
+#   PATH's first entry is /opt/klaude/claude/bin; tini, git, jq, curl, inotifywait, sha256sum, mawk and flock resolve;
+#   each tool for the sessions runs, and those that are no Debian package have their licence in /usr/share/doc/<tool>;
+#   klaude's scripts are in /usr/local/bin, mode 0755, owned by root, and the files they use in
 #   /usr/local/share/klaude, readable; the hooks name a script that is there;
 #   and no file named `claude` is anywhere in the image (Claude Code's licence grants no right to redistribute it).
 set -eu
@@ -32,6 +33,19 @@ fail() {
 [ "${PATH%%:*}" = /opt/klaude/claude/bin ] || fail "PATH starts with ${PATH%%:*}, want /opt/klaude/claude/bin"
 for tool in tini git jq curl inotifywait sha256sum mawk flock; do
     command -v "$tool" >/dev/null || fail "$tool not found"
+done
+for tool in uv uvx node npm npx bd gh gcc g++ make patch pkg-config python3 git-lfs rg file less ps xz; do
+    "$tool" --version >/dev/null 2>&1 || fail "$tool does not run"
+done
+for run in "docker --version" "docker buildx version" "docker compose version" "ssh -V" "unzip -v" "zip -v" "mke2fs -V" \
+    "bash -c \". $CLAUDE_ENV_FILE && nvm --version\""; do
+    eval "$run" >/dev/null 2>&1 || fail "$run failed"
+done
+for tool in uv node nvm bd gh docker docker-buildx docker-compose; do
+    [ -s "/usr/share/doc/$tool/LICENSE" ] || [ -s "/usr/share/doc/$tool/LICENSE.md" ] || fail "no licence of $tool"
+done
+for tool in docker docker-compose; do
+    [ -s "/usr/share/doc/$tool/NOTICE" ] || fail "no NOTICE of $tool"
 done
 for script in klaude-install-claude klaude-entrypoint klaude-ready klaude-prepare-volumes klaude-checkout; do
     path=/usr/local/bin/$script

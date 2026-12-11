@@ -17,6 +17,9 @@
 #   - the metrics say klaude_setup_ready{next_step="login"} 0 and klaude_setup_check_success 1, also to a Host naming
 #     the pod's IP (as a PodMonitor's scrape does);
 #   - the server logs that it is waiting for setup;
+#   - Docker (an emptyDir for its data): the server's user runs a container on a folder of the workspace and owns what it
+#     wrote; the container is within the sidecar's limits; with dockerd killed, Docker answers again and the server has
+#     not restarted;
 # then, upgraded with api.signIn.enabled=true, through a port-forward (no credentials, no code submitted):
 #   - POST /api/v1/login starts an attempt that reaches awaiting_code with a link on an Anthropic sign-in host
 #     whose path holds /oauth/authorize (only its host and path are printed);
@@ -24,7 +27,7 @@
 #   - after `helm uninstall` both PVCs are still there;
 #   - `helm install` of the same release name, with no existingClaim, adopts those same claims.
 # The pod downloads the real Claude Code at start; it is used on this runner only, never republished.
-# On failure it prints the pod's description and its four containers' logs.
+# On failure it prints the pod's description and its containers' logs.
 # Needs bash 4.1 or later, kubectl, helm, jq, curl and docker (holding the API image).
 
 # Run by `sh install.sh` too: re-run under bash.
@@ -68,7 +71,7 @@ on_exit() {
   if [[ $status -ne 0 ]]; then
     echo "--- diagnostics (exit $status) ---" >&2
     kubectl -n "$namespace" describe pod -l "app.kubernetes.io/instance=$release" >&2 || true
-    for container in volumes install api server; do
+    for container in volumes install api docker server; do
       echo "--- logs: $container ---" >&2
       kubectl -n "$namespace" logs "deploy/$release" -c "$container" >&2 || true
     done
@@ -232,6 +235,52 @@ echo "ok: metrics report setup not ready (login), also to a Host naming the pod'
 logs=$(kubectl -n "$namespace" logs "deploy/$release" -c server)
 grep -q 'waiting for setup.*login' <<<"$logs" || fail "the server log has no waiting line: $logs"
 echo "ok: the server waits for setup"
+
+docker_answers() {
+  for _ in $(seq 60); do
+    if in_container server 'docker version >/dev/null 2>&1'; then return; fi
+    sleep 1
+  done
+  fail "Docker does not answer the server"
+}
+# restarts <initContainerStatuses|containerStatuses> <container>
+restarts() {
+  kubectl -n "$namespace" get pod "$pod" -o jsonpath="{.status.$1[?(@.name==\"$2\")].restartCount}"
+}
+
+docker_answers
+# An image without a registry: the sidecar's own busybox.
+in_container docker 'tar -C / -c bin usr/bin lib/ld-musl-* lib/libc.musl-* | docker import - example/app:1 >/dev/null'
+# shellcheck disable=SC2016 # expanded by the container's shell
+run_a_container='
+  cd /home/claude/workspace
+  docker run --rm -v "$PWD:/w" example/app:1 /bin/touch /w/made
+  [ "$(stat -c %u:%g made)" = 10001:10001 ]
+  rm made
+'
+in_container server "$run_a_container" || fail "a container does not work in the workspace as the server's user"
+# shellcheck disable=SC2016 # expanded by the container's shell
+in_container docker '
+  id=$(docker run -d --rm example/app:1 /bin/sleep 300)
+  own=$(sed -n "s/^0:://p" /proc/1/cgroup)
+  of_it=$(sed -n "s/^0:://p" "/proc/$(docker inspect -f "{{.State.Pid}}" "$id")/cgroup")
+  docker rm -f "$id" >/dev/null
+  echo "dockerd is in $own, its container in $of_it"
+  case $of_it in "${own%/init}"/?*) ;; *) exit 1 ;; esac
+' || fail "a container is outside the sidecar's limits"
+[[ $(restarts initContainerStatuses docker) == 0 ]] || fail "the Docker sidecar restarted"
+# The exec itself may be cut off as the container ends.
+# shellcheck disable=SC2016 # expanded by the container's shell
+in_container docker 'kill -KILL $(pidof dockerd)' || true
+for _ in $(seq 60); do
+  [[ $(restarts initContainerStatuses docker) == 0 ]] || break
+  sleep 1
+done
+[[ $(restarts initContainerStatuses docker) == 1 ]] || fail "dockerd was not killed"
+docker_answers
+in_container server "$run_a_container" || fail "no container runs after Docker restarted"
+[[ $(restarts containerStatuses server) == 0 ]] || fail "the server restarted with Docker"
+echo "ok: Docker runs containers for the server, within its limits, and comes back without it"
 
 # The sign-in routes on: the chart's wiring (the API's writable home, the shared binary, the switch) in a cluster.
 helm upgrade "$release" "$chart" --namespace "$namespace" --reuse-values --set api.signIn.enabled=true \
