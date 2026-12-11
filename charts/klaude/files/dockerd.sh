@@ -53,6 +53,11 @@ else
     echo "klaude-docker: no user namespaces: files made by containers will belong to root"
 fi
 
+# The kernel lets a container with user namespaces mount /sys only if its creator sees one with nothing mounted over its files.
+# Some clusters do mount over them, kind for one: give dockerd a whole one to see.
+mkdir -p /run/klaude-sysfs
+mount -t sysfs sysfs /run/klaude-sysfs
+
 # The first socket is where a `docker` in this container looks.
 exec dockerd-entrypoint.sh dockerd \
     --host=unix:///var/run/docker.sock --host=unix:///run/klaude-docker/docker.sock --group=10001 "$@"

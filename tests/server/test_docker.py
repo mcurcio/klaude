@@ -55,13 +55,14 @@ def dind_image() -> str:
 
 class Sidecar:
     """The chart's Docker sidecar, on a network of its own, with the cgroups of the whole machine in view, as Kubernetes
-    gives a privileged container."""
+    gives a privileged container, and a file mounted over one of /sys, as kind does in every container."""
 
     def __init__(self, volumes: PodVolumes, options: Sequence[str]) -> None:
         self.name = f"klaude-test-docker-{uuid.uuid4().hex[:12]}"
         docker("network", "create", "--opt", f"com.docker.network.driver.mtu={MTU}", self.name)
         docker(
             *("run", "-d", "--name", self.name, "--network", self.name, "--privileged", "--cgroupns", "host"),
+            *("-v", "/dev/null:/sys/kernel/uevent_seqnum:ro"),
             *(*volumes.mount_options([mount for mount in DOCKER_MOUNTS if mount != DOCKER_DATA_MOUNT]), *options),
             *(dind_image(), "/bin/sh", "-c", SCRIPT),
             timeout=300,
