@@ -173,9 +173,7 @@ session's first message is answered, as the sessions' own user (uid 10001, no ro
 the message is refused with the script's last line, and the next message runs it again. It also runs again when a session
 returns after its folder was removed.
 
-**The standing session.** Claude Code opens one session by itself in each entry, titled `<name> <repository>`, for example
-"klaude handbook". It has no checkout. Ask it which work was kept, or ask it to push or delete that work, or to free disk
-space. It answers even when the workspace volume is full.
+**No session opens by itself.** An entry holds only the sessions someone started in it.
 
 **When a session is over.** Archiving a session in the app should end it; this has not been tested with a real account. An
 idle session is not over: it keeps its folder and one of the repository's places (`server.sessionsPerRepository`, 4).
@@ -184,7 +182,7 @@ klaude tidies up when the next session in the same repository starts:
 | Left in the folder | What happens |
 |---|---|
 | Nothing, or only commits | The folder is removed. A branch with commits is kept, pushed or not, and comes back with the session |
-| Uncommitted or untracked files, also in files marked `skip-worktree` or `assume-unchanged`; an unfinished rebase, merge or bisect; submodules; a lock (`git worktree lock`) | The folder is kept, and listed in the standing session "`<name> <repository>`" |
+| Uncommitted or untracked files, also in files marked `skip-worktree` or `assume-unchanged`; an unfinished rebase, merge or bisect; submodules; a lock (`git worktree lock`) | The folder is kept, and listed by `klaude-checkout kept <repository>` (below) |
 | Files git ignores (`.env`, `node_modules`) | Lost with the folder, once nothing above keeps it |
 
 So klaude deletes no uncommitted file, no stash, and no commit that a branch or the session was on. Commits you left behind
@@ -208,8 +206,7 @@ nothing there.
 
 ## Name
 
-`name` is the machine's name and the start of each standing session's title. It is `klaude` unless you set it, and may
-hold placeholders:
+`name` is the machine's name. It is `klaude` unless you set it, and may hold placeholders:
 
 | Placeholder | Filled in with |
 |---|---|
@@ -319,12 +316,13 @@ What to know before you use it:
 
 | For | Memory |
 |---|---|
-| Each repository (its server and standing session), idle | about 160 MB |
+| Each repository (its server), idle | about 64 MB |
 | Each open session that is idle | about 96 MB |
 | Each session at work | 0.5 to 1 GiB, more when it builds something large |
 
-The idle figures are measured, the last is an estimate. The default suits one or two repositories. Twelve repositories use
-about 2 GiB idle; with 16Gi, that leaves room for some 12 to 14 sessions at work. `server.sessionsPerRepository` limits
+The idle figures are measured, the last is an estimate: a repository's figure is how much the server container's memory
+grew from one idle repository to four, with no session open. The default suits one or two repositories. Twelve repositories
+use about 0.8 GiB idle; with 16Gi, that leaves room for some 14 to 15 sessions at work. `server.sessionsPerRepository` limits
 each repository alone: twelve of them allow 48 sessions, more than that memory holds.
 
 Raise the requests too, not only the limits. They are what the scheduler finds a node for; a pod that uses more memory than it
@@ -345,15 +343,14 @@ server:
 
 ## After a restart
 
-An upgrade, a lost node or a lost connection restarts the server. The sessions' folders are on the workspace volume and
-survive. Open sessions should come back by themselves if the server is up again within about four hours: that is the window
-[Claude Code documents](https://code.claude.com/docs/en/remote-control#resume-sessions-after-stopping-the-server), and it
-has not been tested with a real account. A command that was running is lost, and so are Docker's containers and images when
-the pod was replaced.
+An upgrade, a lost node or a lost connection restarts the server, and every open session ends there: as a server stops,
+Claude Code archives its sessions, because no server opens a session by itself
+([`--no-create-session-in-dir`](https://code.claude.com/docs/en/remote-control#resume-sessions-after-stopping-the-server)).
+A command that was running is lost, and so are Docker's containers and images when the pod was replaced.
 
-Until an open session gets its first message after a restart, klaude cannot tell it from one that is over. If another
-session starts first, its folder is treated [as above](#sessions-and-repositories): uncommitted work keeps it; otherwise it
-is removed, and made again on the session's branch when the session returns, without the files git ignores.
+Their work stays on the workspace volume as [kept work](#sessions-and-repositories): a folder with uncommitted files is
+kept, and a branch with commits stays in the shared clone. To pick it up, start a new session and ask it to carry on from
+what `klaude-checkout kept <repository>` lists: the kept folder, or the session's branch, `klaude/session_<id>`.
 
 ## Enabling the sign-in page
 
@@ -472,7 +469,7 @@ been tested with a real account. Fix the cause, archive the session and start a 
 |---|---|
 | `could not clone <repository>` | Check the URL, the token and the network. A private repository without a token gives `could not read Username` |
 | `could not fetch <repository>` | The same; it worked before, so first look for an expired token or an outage |
-| `... free on the workspace volume, below the 2Gi a new session needs` | The message names the largest folders. Ask the standing session to free space, grow `persistence.workspace.size`, or lower `server.minFreeSpace`. Never delete `~/.klaude`: it holds `/tmp` and every session's history |
+| `... free on the workspace volume, below the 2Gi a new session needs` | The message names the largest folders. Free space from a running session or the server's container (`klaude-checkout kept <repository>` lists the kept work), grow `persistence.workspace.size`, or lower `server.minFreeSpace`. Never delete `~/.klaude`: it holds `/tmp` and every session's history |
 | `could not make the session's folder` | git's reason follows it |
 
 **A folder listed as "not one of git's worktrees"** is something klaude found at a session's place and does not know: what a

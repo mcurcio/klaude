@@ -226,7 +226,7 @@ The pages of the sign-in open in your browser, not in the pod. Block the telemet
 |---|---|---|---|
 | `nameOverride` | string | `""` | Replaces the chart name in resource names. |
 | `fullnameOverride` | string | `""` | Replaces the whole resource name prefix. |
-| `name` | string | `klaude` | The server's name: the pod's hostname, which is the machine name Remote Control shows, and the start of each standing session's title. A template: `{version}` (Claude Code's), `{release}` and `{namespace}` are filled in, dots as dashes; other placeholders are refused. The result must be a DNS label. |
+| `name` | string | `klaude` | The server's name: the pod's hostname, which is the machine name Remote Control shows. A template: `{version}` (Claude Code's), `{release}` and `{namespace}` are filled in, dots as dashes; other placeholders are refused. The result must be a DNS label. |
 | `runtimeClassName` | string | `""` | The pod's RuntimeClass, for example a VM-isolated runtime's. Empty uses the cluster's default. |
 | `repositories` | list | `[]` | The repositories the sessions work on: `[{url, name, setup}]`. `url` is https, without credentials. `name` defaults to the URL's last part without `.git`, and must be a unique folder name. `setup` replaces the default `setup`; `""` means none. |
 | `setup` | string | `""` | A bash script for the repositories without a `setup` of their own. It runs in each new session folder before the first message, for at most 30 minutes. |
@@ -239,7 +239,7 @@ The pages of the sign-in open in your browser, not in the pod. Block the telemet
 | `server.image.tag` | string | `""` (the chart's appVersion) | The image tag. |
 | `server.image.digest` | string | the release's image | `sha256:<64 hex>`; when set the image is pulled by digest. `""` pulls by tag. |
 | `server.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
-| `server.sessionsPerRepository` | integer | `4` | The sessions open at once in each repository, besides its standing one; 1 to 31. An idle one counts until it is archived. Not used without `repositories`. |
+| `server.sessionsPerRepository` | integer | `4` | The sessions open at once in each repository; 1 to 32. An idle one counts until it is archived. Not used without `repositories`. |
 | `server.minFreeSpace` | quantity | `2Gi` | With less than this free on the workspace volume, new sessions in the repositories are refused. A whole number and `Mi`, `Gi` or `Ti`, less than `persistence.workspace.size`. Not every volume shows its own free space: see [The volumes](#the-volumes). |
 | `server.extraEnv` | list of EnvVar | `[]` | Extra environment for the server, e.g. keys an MCP server's headers reference. `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and `DISABLE_GROWTHBOOK` are refused: each disables Remote Control. So are names that start with `KLAUDE_`, and names the chart sets itself. |
 | `server.resources` | ResourceRequirements | requests 250m CPU, 1Gi memory; limits 2 CPU, 4Gi memory | For all servers and sessions together: see [how much memory](../../README.md#limits). |

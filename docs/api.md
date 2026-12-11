@@ -153,7 +153,7 @@ klaude_kept_sessions{repository="handbook"} 0
   Absent while git cannot read the repository's shared clone: nobody can then say what is kept.
 
 The two repository metrics are the **last recorded state**. The server records it when it starts and when a session starts or
-ends, never on a timer, and counts the kept work also at each message in the standing session. So:
+ends, never on a timer. So:
 
 - There is no sample for a repository until the server has first prepared it: not before the sign-in, nor while its first
   clone runs. Without `repositories` neither metric exists. A record that is not readable gives no sample.

@@ -11,8 +11,8 @@ from tests.server.conftest import WRITES
 
 pytestmark = pytest.mark.docker
 
-# What the real `claude remote-control` printed, from its start to SIGTERM, with a working session beside the standing
-# one (tests/server/fake_anthropic.py played the API, so the titles are made up).
+# What the real `claude remote-control` printed, from its start to SIGTERM, with two sessions
+# (tests/server/fake_anthropic.py played the API, so the titles are made up).
 RECORDED = (Path(__file__).parent / "fixtures" / "remote-control-session.raw").read_text()
 TITLES = ("A secret title", "example-name app", "Attached")
 FILTER = "mawk -W interactive -v name=app -f /usr/local/share/klaude/log-filter.awk"

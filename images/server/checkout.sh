@@ -13,19 +13,19 @@
 #       A failure reaches only Claude Code's own log. So a session that cannot have its folder is refused instead: exit 0
 #       with a folder that holds nothing but the reason, and `prompt` answers every message in it with that reason.
 #   klaude-checkout prompt                 UserPromptSubmit; reads .cwd
-#       exit 0: stdout is empty (go on), {"decision": "block", "reason": ...}, or the standing session's additionalContext
+#       exit 0: stdout is empty (go on), or {"decision": "block", "reason": ...}
 #   klaude-checkout remove                 WorktreeRemove; reads .worktree_path
 #       exit 0: the folder is gone; 1: it is kept, or the container is stopping; 2: not a folder made here
 #
-# Environment: HOME, KLAUDE_NAME, KLAUDE_REPOSITORIES and KLAUDE_MIN_FREE_SPACE (see klaude-entrypoint), and what git reads
+# Environment: HOME, KLAUDE_REPOSITORIES and KLAUDE_MIN_FREE_SPACE (see klaude-entrypoint), and what git reads
 # itself. CLAUDE_PROJECT_DIR, which Claude Code sets for hooks to the folder its process was started in, goes before .cwd:
-# that one follows Claude's `cd`, so the standing session could pass for a session whose folder it looked into.
+# that one follows Claude's `cd`, so a session could pass for another one whose folder it looked into.
 #
 # Files:
 #   ~/workspace/.repositories/<repository>.git         the shared clone (bare; the remote's branches are origin/*)
 #   ~/workspace/.repositories/<repository>.git.new/    folders being made: each is moved to its place once it is whole
 #   ~/workspace/.repositories/<repository>.git.trash/  folders that git found clean, on their way out
-#   ~/workspace/<repository>/                          the server's folder, where its standing session sits
+#   ~/workspace/<repository>/                          the server's folder
 #   ~/workspace/<repository>/<session>/<repository>/   a session's folder
 #   ~/workspace/<repository>/<session>/<name>/         a folder made from inside that session (a subagent's, for one)
 #   <shared clone>/klaude-reserve                      space to give back when the volume is full to the last byte
@@ -51,7 +51,7 @@
 #
 # Nothing uncommitted, stashed or committed is ever deleted here. Files git ignores go with the folder.
 #
-# The workspace may be full: nothing on the way to a refusal or to the standing session's answer writes to it.
+# The workspace may be full: nothing on the way to a refusal writes to it.
 set -euo pipefail
 
 # Setup gets the session's own PATH. Everything else here runs the image's tools, never one installed in the home.
@@ -66,7 +66,6 @@ clone_limit=3600
 network_limit=60
 git_limit=60
 check_limit=60
-kept_shown=50
 no_answer="no answer within the time limit"
 error=
 # When $SECONDS must not pass: set below for each command, within Claude Code's own limit for the hook.
@@ -639,7 +638,8 @@ check_space() {
     [ "$free" -lt "$(numfmt --from=auto -- "${KLAUDE_MIN_FREE_SPACE:?}")" ] || return 0
     largest=$(largest_folders) || largest=
     refuse "$(numfmt --to=iec-i --round=down -- "$((free))") free on the workspace volume, below the $KLAUDE_MIN_FREE_SPACE a \
-new session needs${largest:+. Largest: $largest}" "The \"${KLAUDE_NAME:-} $repo\" session can free space."
+new session needs${largest:+. Largest: $largest}" "Free space from a running session or the server's container \
+(\`klaude-checkout kept $repo\` lists the kept work), or grow the workspace volume."
 }
 
 # The folder of $session, started by the server: the one it has; or a new one, on the branch or commit it was last on,
@@ -735,38 +735,6 @@ block() {
     jq -n --arg reason "$1" '{decision: "block", reason: $reason}'
 }
 
-# What the standing session is told with every message.
-prompt_standing() {
-    local context kept free=
-    local -a items=()
-    # While a session is being made, which can take minutes, its maker holds the lock and records the status after.
-    exec 9>"$run_dir/locks/$repo"
-    ! flock -n 9 || free=1
-    if kept=$(list_kept); then
-        [ -z "$kept" ] || mapfile -t items < <(printf '%s\n' "$kept")
-        [ -z "$free" ] || record_status "" "${#items[@]}"
-    else
-        [ -z "$free" ] || record_status "" null
-        items=("$kept")
-        kept=unknown
-    fi
-    context="This is the standing session of $repo. Its folder is no checkout: for other work on the repository, ask the \
-user to start a new session. The sessions' folders are in ~/workspace/$repo, and their shared clone is \
-~/workspace/.repositories/$repo.git. Pushing kept work, deleting it and freeing space may be done here, when the user asks. \
-Never delete ~/.klaude: it holds /tmp and every session's history (~/.claude/projects). Delete single files in those instead."
-    if [ "$kept" = unknown ]; then
-        context+=$'\n'"Whether there is kept work in $repo is not known, as git cannot read the shared clone (${items[0]}). Tell \
-the user. Until that is repaired, take every session's folder and the shared clone for work that is nowhere else."
-    elif [ "${#items[@]}" -eq 0 ]; then
-        context+=$'\n'"No kept work in $repo."
-    else
-        context+=$'\n'"Kept work in $repo:"$(printf '\n%s' "${items[@]:0:kept_shown}")
-        [ "${#items[@]}" -le "$kept_shown" ] || context+=$'\n'"and $((${#items[@]} - kept_shown)) more"
-    fi
-    jq -n --arg context "$context" \
-        '{hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: $context}}'
-}
-
 prompt() {
     local path git_dir status=0 reason
     if [[ $cwd == "$run_dir"/refused/* ]]; then
@@ -778,10 +746,7 @@ prompt() {
     locate "$cwd"
     [ -n "$repo" ] && load_repository "$repo" || return 0
     path=$workspace/$repo/$session/$repo
-    if [ -z "$session" ] || ! find_git_dir "$path"; then
-        prompt_standing
-        return
-    fi
+    [ -n "$session" ] && find_git_dir "$path" || return 0
     claim_session
     [ -n "$setup" ] || return 0
     [ ! -e "$git_dir/klaude-setup-done" ] || return 0
@@ -836,8 +801,8 @@ case $command in
         [ "$#" -eq 2 ] || fail 2 "usage: klaude-checkout kept <repository>"
         load_repository "$2" || fail 2 "unknown repository $2"
         deadline=600
-        kept=$(list_kept) || fail 1 "could not tell what is kept in $2: $kept"
-        [ -z "$kept" ] || printf '%s\n' "$kept"
+        listed=$(list_kept) || fail 1 "could not tell what is kept in $2: $listed"
+        [ -z "$listed" ] || printf '%s\n' "$listed"
         ;;
     create | prompt | remove)
         # Read straight from stdin: the rest of the input (the user's message) is never stored.
