@@ -1,7 +1,9 @@
 # Contributing
 
-Thanks for helping. klaude is pre-release (`0.x`). The [README](README.md) says what it is and how the pod works;
-[docs/api.md](docs/api.md) is the control API's reference.
+Thanks for helping. klaude is pre-release (`0.x`). The [README](README.md) says what it is and how to use it.
+[docs/architecture.md](docs/architecture.md) says how it is built, why, and
+[which file holds what](docs/architecture.md#where-to-find-it-in-the-code). [docs/api.md](docs/api.md) is the control API's
+reference.
 
 ## Set up
 

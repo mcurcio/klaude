@@ -15,41 +15,32 @@ repositories; each gets an entry in the apps, and each session you start there w
 One version names all three: a release `X.Y.Z` publishes both images at tag `X.Y.Z` and the chart at version
 `X.Y.Z`, and the chart's image tags default to it.
 
+[docs/architecture.md](docs/architecture.md) explains how the parts fit together, with diagrams.
+
 > **Unofficial.** klaude is an independent project, not affiliated with or endorsed by Anthropic. Claude Code is
 > Anthropic's software, used under Anthropic's own terms. No klaude image contains it: when the pod starts, it
 > downloads the pinned Claude Code release from Anthropic's release site and checks its SHA-256 before running it.
 
 ## How the pod works
 
-```
- Claude apps                  the pod
- -----------                  -------
-                              server
- entry "app"        <------>    ~/workspace/app/<session>/app             a folder and a branch for each session
- entry "handbook"   <------>    ~/workspace/handbook/<session>/handbook
-                              api       status, metrics, the optional sign-in page
-                              docker    optional: Docker for the sessions
+Everything runs in one pod:
 
- config volume                ~/.claude: the sign-in and Claude Code's settings
- workspace volume             the rest of the home, ~: the code, tools you install, the sessions' history
-```
+- the **server** container runs one `claude remote-control` for each repository, and all their sessions. At a fresh install it
+  waits until you have signed in;
+- the **api** container reports the status and the metrics, and serves the optional sign-in page;
+- the **docker** container, only with `docker.enabled`, runs [Docker](#docker) for the sessions.
 
-The pod's containers start in this order:
-
-1. **volumes** makes the folders that the others mount from the two volumes.
-2. **install** downloads `claudeCode.version` for the node's architecture, checks it against
-   `claudeCode.sha256`, and places it on a volume that the others mount read-only.
-3. **api** starts as a native sidecar (Kubernetes 1.29 or later), so it runs for the pod's whole life.
-4. **docker**, only with `docker.enabled`, runs beside the server, which does not need it. See [Docker](#docker).
-5. **server** waits until you have signed in, registers the configured MCP servers, declares Remote Control enabled and
-   the workspace trusted, and runs one `claude remote-control` for each repository. The connection goes out from the pod:
-   nothing needs to reach it.
+Before they start, the pod downloads the pinned Claude Code and checks it. The connection to the Claude apps goes out from
+the pod: nothing needs to reach it.
 
 The pod is **Ready when the API answers**, signed in or not. Whether it is signed in, the only setup
 step, is its own signal: the API's status route and the `klaude_setup_ready` metric. A fresh install is therefore Ready while signed out, and `helm install --wait` succeeds before anyone
 signs in. While the server container restarts (it exits on a connection it cannot restore) the pod is briefly not
 Ready; the Service publishes the pod's address anyway (`publishNotReadyAddresses`), so the API stays reachable
 then too.
+
+[docs/architecture.md](docs/architecture.md) has the rest: the processes in the pod, a session's life from start to clean-up,
+where each piece of state lives, and why it is built this way.
 
 ## Requirements
 
@@ -519,8 +510,8 @@ bumps it by hand (no bot watches Claude Code's releases), so set the version you
   sessions' files. [SECURITY.md](SECURITY.md#what-a-session-can-reach) says what that means.
 - **The trust boundary is the API.** The sessions can write the config volume and the repositories' recorded status, so the
   API trusts neither: it runs from a read-only root filesystem, with an isolated Python interpreter, and reads them only
-  as data. It never mounts the code or the sessions' history. A sign-in link is shown only when it points at Anthropic's own sign-in
-  hosts.
+  as data. With the sign-in page on, it also runs Claude Code's sign-in command on the config volume. It never mounts the
+  code or the sessions' history. A sign-in link is shown only when it points at Anthropic's own sign-in hosts.
 - **In-pod callers reach the API unauthenticated.** Containers in a pod share one network namespace, and a
   NetworkPolicy does not apply inside the pod: the server's sessions can call the API on localhost. Today's
   routes give them little (a sign-in cannot start while signed in), but weigh it before you add routes.
@@ -548,7 +539,8 @@ Every chart value, with its default, is in [charts/klaude/README.md](charts/klau
 
 ## Development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md), and [docs/architecture.md](docs/architecture.md) for how klaude is built and which file
+holds what.
 
 ## Licence
 
