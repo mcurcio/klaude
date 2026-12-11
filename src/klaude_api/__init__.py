@@ -25,9 +25,13 @@ __all__ = [
     "ENV_POD_IPS",
     "ENV_PORT",
     "ENV_READY_SCRIPT",
+    "ENV_REPOSITORY_STATUS_DIR",
     "ENV_SIGN_IN",
     "ENV_SIGN_IN_EMAIL",
     "LABEL_NEXT_STEP",
+    "LABEL_REPOSITORY",
+    "METRIC_KEPT_SESSIONS",
+    "METRIC_REPOSITORY_READY",
     "METRIC_SETUP_CHECK_SUCCESS",
     "METRIC_SETUP_READY",
     "PROMETHEUS_CONTENT_TYPE",
@@ -68,6 +72,9 @@ ENV_ALLOWED_HOSTS: Final = "KLAUDE_API_ALLOWED_HOSTS"
 # The pod's own IP addresses, comma-separated (the downward API's status.podIPs): the Host the kubelet's probes and
 # a PodMonitor's scrape send. Absent or empty: none.
 ENV_POD_IPS: Final = "KLAUDE_API_POD_IPS"
+# Absolute path of the directory where the server's klaude-checkout records each repository's status, as
+# <repository>.json. The chart sets it when repositories are listed. Absent or empty: no repository metrics.
+ENV_REPOSITORY_STATUS_DIR: Final = "KLAUDE_API_REPOSITORY_STATUS_DIR"
 
 # -- Claude Code's own environment, given to the children ------------------------------
 
@@ -99,3 +106,9 @@ METRIC_SETUP_READY: Final = "klaude_setup_ready"
 LABEL_NEXT_STEP: Final = "next_step"
 # Gauge, always present: 1 when this scrape's setup check answered, 0 when it failed.
 METRIC_SETUP_CHECK_SUCCESS: Final = "klaude_setup_check_success"
+# Gauges, one series for each repository with a recorded status; what the server recorded last, not a check of its own.
+# 1 when the last clone, fetch, free space check or new folder succeeded, 0 when it failed.
+METRIC_REPOSITORY_READY: Final = "klaude_repository_ready"
+# The number of items of kept work: folders with uncommitted changes, and commits that are on no remote.
+METRIC_KEPT_SESSIONS: Final = "klaude_kept_sessions"
+LABEL_REPOSITORY: Final = "repository"

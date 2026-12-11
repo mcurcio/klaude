@@ -109,7 +109,8 @@ jobs:
 
   # The Helm chart: tests/chart (helm template assertions), `helm lint` and kubeconform for every ci/ values file,
   # chart-testing's lint, and, when the chart, the images or the install changed, an install on kind with both
-  # images built from this commit (tests/chart/kind/install.sh). Two legs: kind's default node image, and the chart's
+  # images built from this commit (tests/chart/kind/install.sh) and an upgrade from a published chart (upgrade.sh, on the
+  # first leg). Two legs: kind's default node image, and the chart's
   # kubeVersion floor (1.29, the first with native sidecars), where Kubernetes' own behaviour around a native sidecar
   # differs (a named Service targetPort, for one, resolves against init-container ports only from 1.33).
   chart:
@@ -212,6 +213,10 @@ jobs:
         run: |
           kind load docker-image klaude-server:kind klaude-api:kind --name chart
           sh tests/chart/kind/install.sh klaude-server:kind klaude-api:kind
+      # One leg is enough: what it checks is the chart's layout, not Kubernetes' own behaviour.
+      - name: Upgrade from the last chart with the old volume layout
+        if: steps.changed.outputs.install == 'true' && !matrix.floor
+        run: sh tests/chart/kind/upgrade.sh klaude-server:kind klaude-api:kind
 
   release:
     name: Release (semantic-release)

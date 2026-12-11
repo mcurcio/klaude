@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from tests.server.conftest import HOME, REPO_ROOT
-from tests.server.real_cli import NAME, TOKEN, RealCli, docker, make_certificates
+from tests.server.real_cli import MIN_FREE_SPACE, NAME, TOKEN, RealCli, docker, make_certificates
 
 # network: the CLI itself is downloaded.
 pytestmark = [pytest.mark.docker, pytest.mark.network]
@@ -43,7 +43,7 @@ def certificates(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.fixture(scope="module")
 def cli(server_image: str, api_image: str, chart_default_claude: Path, certificates: Path) -> Iterator[RealCli]:
     """One pod for the module, with a repository for each test."""
-    repositories = {"app": "", "crew": "", "standing": "", "installer": SETUP}
+    repositories = {"app": "", "crew": "", "standing": "", "installer": SETUP, "away": ""}
     cli = RealCli(server_image, api_image, chart_default_claude, certificates, repositories)
     try:
         cli.served()
@@ -123,6 +123,19 @@ def test_setup_comes_before_the_first_message_and_a_failure_blocks_it(cli: RealC
         assert '"content": "ran\\n' in cli.ask(session, "cat node_modules")
 
 
+def test_a_session_without_its_code_says_why_and_the_next_one_works(cli: RealCli) -> None:
+    cli.sh("mv ~/origins/away.git ~/origins/gone")
+    assert cli.refusal("away").startswith("klaude: could not fetch away, and does not start from old code: fatal: ")
+    # As after a first clone that failed.
+    cli.sh("mv ~/workspace/.repositories/away.git ~/old-clone")
+    assert cli.refusal("away").startswith("klaude: could not clone away: fatal: ")
+
+    cli.sh("mv ~/origins/gone ~/origins/away.git")
+
+    session = cli.start_session("away")
+    assert f"{cli.folder('away', session)}\\n" in cli.ask(session, "pwd")
+
+
 def test_the_log_holds_events_and_nothing_anyone_wrote(cli: RealCli) -> None:
     said = f"private-{uuid.uuid4().hex}"
     session = cli.start_session("app")
@@ -135,7 +148,8 @@ def test_the_log_holds_events_and_nothing_anyone_wrote(cli: RealCli) -> None:
     for private in (said, "A secret title", f"{NAME} app", TOKEN, "Capacity", "\x1b", "RUN["):
         assert private not in cli.log()
     assert all(
-        line.partition(": ")[0] in {"klaude-entrypoint", "app", "crew", "standing", "installer"} for line in lines
+        line.partition(": ")[0] in {"klaude-entrypoint", "app", "crew", "standing", "installer", "away"}
+        for line in lines
     )
 
 
@@ -159,5 +173,33 @@ def test_sessions_survive_a_restart_of_the_container(
         cli.until(lambda: f"app: session {working} returned" in cli.log())
         answer = cli.ask(working, "pwd; git branch --show-current; git log -1 --format=%s")
         assert f"{cli.folder('app', working)}\\nfeature\\nmine\\n" in answer
+    finally:
+        cli.remove()
+
+
+def test_a_full_workspace_refuses_new_sessions_and_the_standing_one_frees_it(
+    server_image: str, api_image: str, chart_default_claude: Path, certificates: Path
+) -> None:
+    """The home, the transcripts and /tmp are one volume, and full to the last byte."""
+    cli = RealCli(server_image, api_image, chart_default_claude, certificates, {"app": ""}, workspace_size="200m")
+    try:
+        cli.served()
+        standing = cli.standing_session("app")
+        login = cli.sh("md5sum ~/.claude/.credentials.json")
+        cli.sh("mkdir ~/large && ! cat /dev/zero >~/large/zeros 2>/dev/null")
+        cli.sh("! echo x >/tmp/more")
+
+        refusal = cli.refusal("app")
+
+        assert refusal.startswith(f"klaude: 0 free on the workspace volume, below the {MIN_FREE_SPACE} a new session")
+        assert " Largest: ~/large (" in refusal
+        assert f'The \\"{NAME} app\\" session can free space.' in refusal
+
+        cli.ask(standing, "rm ~/large/zeros")
+
+        assert any("No kept work in app." in text for text in cli.model())
+        assert cli.sh("ls ~/large") == ""
+        assert cli.sh("md5sum ~/.claude/.credentials.json") == login
+        cli.ask(cli.start_session("app"), "cat README")
     finally:
         cli.remove()

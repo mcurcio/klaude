@@ -5,6 +5,9 @@ persistence:
     size: 1Gi
   workspace:
     size: 1Gi
+# Never cloned: the server stays signed out.
+repositories:
+  - url: https://github.com/example/app.git
 server:
   resources:
     requests:

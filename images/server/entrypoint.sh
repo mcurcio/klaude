@@ -18,6 +18,8 @@
 #                                              Claude Code's hooks run, reads it too
 #   KLAUDE_SESSIONS_PER_REPOSITORY             required with repositories; a number: the sessions a server takes, besides
 #                                              its standing one
+#   KLAUDE_MIN_FREE_SPACE                      required with repositories; a number and Mi, Gi or Ti: below it on the
+#                                              workspace volume, klaude-checkout refuses new sessions
 #   KLAUDE_MCP_SERVERS                         optional; a JSON object {"<name>": <Claude Code MCP server JSON>}
 #                                              (default {}); each is registered at user scope on every start
 #   GH_TOKEN                                   optional; when non-empty, git's https://github.com credential
@@ -64,6 +66,8 @@
 #                            claude remote-control --name "$KLAUDE_NAME <repository>" --spawn worktree
 #                              --capacity <sessions + 1> --settings <claude-settings.json: klaude-checkout's hooks>
 #        no repositories     in $HOME/workspace: claude remote-control --name "$KLAUDE_NAME"
+#      At most three repositories without a shared clone are cloned at a time; the others wait for their turn, and each
+#      server starts when its own clone has ended.
 #      A server's stdout is its terminal interface: log-filter.awk keeps the log's lines of it. Its stderr is copied. Each
 #      line starts with the repository's name ("klaude" without repositories).
 #   9. The first server to exit (it does so after a lost connection it cannot restore) ends the container, for the kubelet
@@ -187,6 +191,9 @@ done < <(jq -nr --argjson repositories "$repositories" '$repositories[].name')
 if [ "${#names[@]}" -gt 0 ] && ! [[ ${KLAUDE_SESSIONS_PER_REPOSITORY:-} =~ ^[1-9][0-9]{0,3}$ ]]; then
     fail 2 "KLAUDE_SESSIONS_PER_REPOSITORY must be a number from 1"
 fi
+if [ "${#names[@]}" -gt 0 ] && ! [[ ${KLAUDE_MIN_FREE_SPACE:-} =~ ^[0-9]+[MGT]i$ ]]; then
+    fail 2 "KLAUDE_MIN_FREE_SPACE must be a number followed by Mi, Gi or Ti"
+fi
 status=0
 check_setup || status=$?
 [ "$status" -ne 2 ] || fail 2 "invalid environment (see klaude-ready's message above)"
@@ -300,15 +307,29 @@ lock_config
 # 8. The servers. Hooks cannot write to the container's log: Claude Code keeps their output. They write to a FIFO that is
 # held open here, so it never ends and a writer never waits for a reader.
 rm -f -- "$run_dir/stopping"
-mkdir -p -- "$run_dir/locks" "$run_dir/claims"
-rm -f -- "$run_dir/log"
-mkfifo -- "$run_dir/log"
+mkdir -p -- "$run_dir/locks" "$run_dir/claims" "$run_dir/status"
+rm -f -- "$run_dir/log" "$run_dir/clone-turns"
+mkfifo -- "$run_dir/log" "$run_dir/clone-turns"
 exec 4<>"$run_dir/log"
 cat -- "$run_dir/log" 4>&- &
 copier=$!
+# One line for each clone that may run; taken by reading it, given back by writing it.
+exec 5<>"$run_dir/clone-turns"
+printf '\n\n\n' >&5
 
 declare -A label_of=()
 filters=()
+
+prepare_repository() {
+    # Its message is in the log. The server starts all the same: the next session tries again.
+    if [ -d "$workspace/.repositories/$1.git" ]; then
+        klaude-checkout prepare "$1" || true
+    else
+        read -r _ <&5
+        klaude-checkout prepare "$1" || true
+        echo >&5
+    fi
+}
 
 # start_server <label> <repository, or empty> <directory> <claude remote-control arguments>
 start_server() {
@@ -323,12 +344,11 @@ start_server() {
     filters+=("$!")
     (
         if [ -n "$repository" ]; then
-            # Its message is in the log. The server starts all the same: the next session tries again.
-            klaude-checkout prepare "$repository" >&2 || true
+            prepare_repository "$repository" >&2
         fi
         cd -- "$directory"
         export PATH="$session_path"
-        exec claude remote-control "$@"
+        exec claude remote-control "$@" 5>&-
     ) >"$out" 2>"$err" 4>&- &
     label_of[$!]=$label
 }

@@ -101,12 +101,20 @@ def wait_until[T](probe: Callable[[], T | None], timeout: float) -> T | None:
 class PodVolumes:
     """The pod's volumes as Docker volumes, prepared by the image's own init step and mounted as the chart mounts them.
 
-    They outlive a container, as the pod's outlive a restart of one."""
+    They outlive a container, as the pod's outlive a restart of one. With workspace_size (mount(8)'s size, such as
+    "200m") the workspace volume is that small, and in memory."""
 
-    def __init__(self, image: str, more: Sequence[str] = ()) -> None:
+    def __init__(self, image: str, more: Sequence[str] = (), workspace_size: str = "") -> None:
         self.image = image
         unique = uuid.uuid4().hex[:12]
         self.names = {volume: f"klaude-test-{volume}-{unique}" for volume in ("config", "workspace", "run", *more)}
+        if workspace_size:
+            small = ("--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", f"o=size={workspace_size}")
+            create = ["docker", "volume", "create", *small, self.names["workspace"]]
+            subprocess.run(create, capture_output=True, check=True, timeout=60)
+            # Docker unmounts it, and loses what it holds, once no container has it: remove() ends this one.
+            hold = ["docker", "run", "-d", *self._mount("workspace", "", "/held"), image, "sleep", "infinity"]
+            subprocess.run(hold, capture_output=True, check=True, timeout=60)
         # Writable by the pod's user, as fsGroup makes them.
         whole = [option for volume in self.names for option in self._mount(volume, "", f"/volumes/{volume}")]
         owned = run(image, "chown", "10001:10001", *self._roots(), env={}, volumes={}, extra=(*whole, "--user", "0"))

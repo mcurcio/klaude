@@ -29,6 +29,7 @@ server:
     digest: sha256:0000000000000000000000000000000000000000000000000000000000000001
     pullPolicy: Always
   sessionsPerRepository: 8
+  minFreeSpace: 512Mi
   extraEnv:
     - name: TOOLS_API_KEY
       valueFrom:
@@ -132,6 +133,23 @@ networkPolicy:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: monitoring
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
 
 deploymentAnnotations:
   reloader.example.com/auto: "true"

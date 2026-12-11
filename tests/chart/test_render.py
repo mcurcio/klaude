@@ -534,6 +534,18 @@ def test_api_env() -> None:
     }
 
 
+def test_the_api_reads_the_repositories_status_and_cannot_write_it() -> None:
+    api = _container(_pod(render({"repositories": [{"url": APP}]})), "api")
+    assert _env(api)["KLAUDE_API_REPOSITORY_STATUS_DIR"] == "/run/klaude/status"
+    assert _mounts(api)["run"] == {"name": "run", "mountPath": "/run/klaude", "readOnly": True}
+    assert "run" not in _mounts(_container(_pod(render()), "api"))
+
+
+def test_min_free_space() -> None:
+    server = _container(_pod(render({"server": {"minFreeSpace": "500Mi"}})), "server")
+    assert _env(server)["KLAUDE_MIN_FREE_SPACE"] == "500Mi"
+
+
 def test_api_allowed_hosts_are_the_service_names_then_the_installer_hosts() -> None:
     """The Service's three DNS names in the release's namespace and cluster domain, then api.allowedHosts."""
     docs = render(
@@ -615,6 +627,7 @@ def test_server_env_defaults() -> None:
         {"name": "KLAUDE_NAME", "value": "klaude"},
         {"name": "KLAUDE_REPOSITORIES", "value": "[]"},
         {"name": "KLAUDE_SESSIONS_PER_REPOSITORY", "value": "4"},
+        {"name": "KLAUDE_MIN_FREE_SPACE", "value": "2Gi"},
         {"name": "KLAUDE_MCP_SERVERS", "value": "{}"},
     ]
 
@@ -709,7 +722,7 @@ def test_git_identity_token_and_extra_env_last() -> None:
     }
     server = _container(_pod(render(values)), "server")
     token = {"secretKeyRef": {"name": "gh", "key": "pat"}}
-    assert server["env"][5:] == [
+    assert server["env"][6:] == [
         {"name": "GIT_AUTHOR_NAME", "value": "Alice Example"},
         {"name": "GIT_COMMITTER_NAME", "value": "Alice Example"},
         {"name": "GIT_AUTHOR_EMAIL", "value": "alice@example.com"},
@@ -762,6 +775,41 @@ def test_network_policy_peers() -> None:
 
 def test_network_policy_disabled() -> None:
     assert not by_kind(render({"networkPolicy": {"enabled": False}}), "NetworkPolicy")
+
+
+# The example in values.yaml's comment.
+EGRESS = [
+    {"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+    {
+        "to": [
+            {
+                "ipBlock": {
+                    "cidr": "0.0.0.0/0",
+                    "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"],
+                }
+            }
+        ],
+        "ports": [{"protocol": "TCP", "port": 443}],
+    },
+]
+
+
+def test_network_policy_egress_is_exactly_the_rules() -> None:
+    (policy,) = by_kind(render({"networkPolicy": {"egress": EGRESS}}), "NetworkPolicy")
+    assert policy["spec"]["policyTypes"] == ["Ingress", "Egress"]
+    assert policy["spec"]["egress"] == EGRESS
+    assert policy["spec"]["ingress"] == []
+
+
+def test_the_egress_example_in_the_values_is_the_one_tested() -> None:
+    text = (CHART / "values.yaml").read_text()
+    (example,) = re.findall(r"^  #   egress:\n((?:  #     .*\n)+)", text, re.M)
+    assert yaml.safe_load(example.replace("  #", "")) == EGRESS
+
+
+def test_refuses_egress_rules_without_the_policy() -> None:
+    error = render_error({"networkPolicy": {"enabled": False, "egress": EGRESS}})
+    assert "networkPolicy.egress is set but networkPolicy.enabled is false" in error
 
 
 def test_pod_monitor() -> None:

@@ -18,6 +18,9 @@ spec:
       {{- include "klaude.selectorLabels" . | nindent 6 }}
   policyTypes:
     - Ingress
+    {{- if .Values.networkPolicy.egress }}
+    - Egress
+    {{- end }}
   # Only the peers in networkPolicy.apiFrom and metricsFrom reach the pod; with both empty, nothing does.
   {{- if $rules }}
   ingress:
@@ -25,4 +28,10 @@ spec:
   {{- else }}
   ingress: []
   {{- end }}
+  {{- with .Values.networkPolicy.egress }}
+  egress:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- else if .Values.networkPolicy.egress }}
+{{- fail "networkPolicy.egress is set but networkPolicy.enabled is false: nothing would limit the pod. Set enabled: true, or remove egress" }}
 {{- end }}

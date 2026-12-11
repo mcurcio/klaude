@@ -128,6 +128,11 @@
           "minimum": 1,
           "maximum": 31
         },
+        "minFreeSpace": {
+          "type": "string",
+          "description": "Free space on the workspace volume below which new sessions are refused",
+          "pattern": "^[0-9]+(Mi|Gi|Ti)$"
+        },
         "extraEnv": {
           "type": "array",
           "items": {
@@ -602,6 +607,13 @@
         },
         "metricsFrom": {
           "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "egress": {
+          "type": "array",
+          "description": "NetworkPolicyEgressRule objects; empty leaves egress open",
           "items": {
             "type": "object"
           }

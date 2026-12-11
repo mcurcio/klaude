@@ -4,6 +4,7 @@ Each test has a repository of its own. The hooks' caller is a stand-in `claude` 
 runs them from the real one."""
 
 import json
+import re
 import subprocess
 import uuid
 from collections.abc import Iterator
@@ -51,7 +52,9 @@ class Pod:
         options = ("--name", self.name, *identity, *self.volumes.server_options())
         start = ["docker", "run", "-d", *options, image, "sleep", "infinity"]
         subprocess.run(start, capture_output=True, check=True, timeout=60)
-        made = self.exec("mkdir -p /run/klaude/locks /run/klaude/claims ~/stub && cat >~/stub/claude", CLAUDE)
+        made = self.exec(
+            "mkdir -p /run/klaude/locks /run/klaude/claims /run/klaude/status ~/stub && cat >~/stub/claude", CLAUDE
+        )
         assert made.returncode == 0, made.stderr
         assert self.exec("chmod 0755 ~/stub/claude", "").returncode == 0
 
@@ -87,7 +90,8 @@ class Repository:
 
     def run(self, script: str, stdin: str = "", **env: str) -> subprocess.CompletedProcess[str]:
         repositories = json.dumps([{"name": self.name, "url": self.url, "setup": self.setup}])
-        return self.pod.exec(script, stdin, REPO=self.name, CLONE=self.clone, KLAUDE_REPOSITORIES=repositories, **env)
+        chart = {"KLAUDE_NAME": "example", "KLAUDE_REPOSITORIES": repositories, "KLAUDE_MIN_FREE_SPACE": "1Mi"}
+        return self.pod.exec(script, stdin, **{"REPO": self.name, "CLONE": self.clone, **chart, **env})
 
     def sh(self, script: str, **env: str) -> str:
         result = self.run(script, **env)
@@ -112,6 +116,27 @@ class Repository:
         folder = f"{self.server}/session_{number}/{self.name}"
         assert result.out == f"{folder}\n"
         return folder
+
+    def refused(self, number: int, env: dict[str, str] | None = None) -> str:
+        """Starts a session that cannot have its folder; the answer to a message in what it got."""
+        result = self.hook("create", env=env, cwd=self.server, name=f"bridge-session_{number}")
+        assert result.status == 0, result.err
+        assert result.out == f"/run/klaude/refused/session_{number}\n"
+        answer = json.loads(self.hook("prompt", cwd=result.out.strip()).out)
+        assert answer["decision"] == "block"
+        return str(answer["reason"])
+
+    def kept(self) -> list[str]:
+        return self.sh("klaude-checkout kept $REPO").splitlines()
+
+    def status(self) -> object:
+        return json.loads(self.sh("cat /run/klaude/status/$REPO.json"))
+
+    def standing(self) -> str:
+        """What the standing session is told with a message."""
+        result = self.hook("prompt", cwd=self.server)
+        assert result.status == 0, result.err
+        return str(json.loads(result.out)["hookSpecificOutput"]["additionalContext"])
 
     def inside(self, folder: str, name: str) -> str:
         result = self.hook("create", cwd=folder, name=name)
@@ -140,7 +165,8 @@ def repository(pod: Pod) -> Repository:
     return Repository(pod)
 
 
-COMMIT = "echo work >>README && git commit -qam work && git rev-parse HEAD"
+# Never the same commit twice, also within one second.
+COMMIT = "echo work >>README && git commit -qam work-$RANDOM-$RANDOM && git rev-parse HEAD"
 
 
 # -- what reclaiming removes and keeps ---------------------------------------------------------------------------------
@@ -322,6 +348,7 @@ REFUSED = {
     "an unknown repository": (f"{HOME}/workspace/other", "bridge-session_9", 2, "unknown repository other"),
     "a name that climbs": ("{server}", "bridge-../../x", 2, "not a name"),
     "a name git refuses": ("{server}", "bridge-a..b", 2, "not a name"),
+    "a session without a name": ("{server}", "bridge-", 1, "start a new session"),
     "a hidden name": ("{server}", ".git", 2, "not a name"),
     "no name": ("{server}", "", 2, "not a name"),
 }
@@ -336,20 +363,194 @@ def test_create_refuses(repository: Repository, cwd: str, name: str, status: int
     assert repository.sh(f"ls -A {repository.server}") == ""
 
 
-def test_a_session_never_starts_from_old_code(repository: Repository) -> None:
-    repository.sh("mv ~/origins/$REPO.git ~/origins/$REPO.away")
-
-    result = repository.hook("create", cwd=repository.server, name="bridge-session_1")
-
-    assert (result.status, result.out) == (1, "")
-    assert f"could not fetch {repository.name}" in result.err
-    assert not repository.exists(f"{repository.server}/session_1")
-
-
 def test_a_missing_clone_is_made_by_the_next_session(repository: Repository) -> None:
     repository.sh("mv $CLONE ~/away-$REPO")
 
     assert repository.exists(f"{repository.session(1)}/README")
+
+
+# -- refused sessions --------------------------------------------------------------------------------------------------
+
+AGAIN = " Archive this session and start a new one once that is fixed."
+
+
+def test_a_session_never_starts_from_old_code(repository: Repository) -> None:
+    repository.sh("mv ~/origins/$REPO.git ~/origins/$REPO.away")
+
+    reason = repository.refused(1)
+
+    assert reason.startswith(f"klaude: could not fetch {repository.name}, and does not start from old code: fatal: ")
+    assert reason.endswith(AGAIN)
+    assert not repository.exists(f"{repository.server}/session_1")
+    assert repository.status() == {"ready": False, "kept": 0}
+    repository.sh("mv ~/origins/$REPO.away ~/origins/$REPO.git")
+    repository.session(2)
+    assert repository.status() == {"ready": True, "kept": 0}
+
+
+def test_a_failed_clone_refuses_the_session_and_the_next_one_tries_again(repository: Repository) -> None:
+    repository.sh("mv $CLONE ~/away-$REPO && mv ~/origins/$REPO.git ~/origins/$REPO.away")
+
+    reason = repository.refused(1)
+
+    assert reason.startswith(f"klaude: could not clone {repository.name}: fatal: ")
+    assert reason.endswith(AGAIN)
+    assert "\n" not in reason
+    repository.sh("mv ~/origins/$REPO.away ~/origins/$REPO.git")
+    repository.session(2)
+    # The same session too, if it comes back.
+    repository.session(1)
+    assert not repository.exists("/run/klaude/refused/session_1")
+
+
+def test_a_folder_git_cannot_make_refuses_the_session(repository: Repository) -> None:
+    repository.sh("echo in the way >~/workspace/$REPO/session_1")
+
+    reason = repository.refused(1)
+
+    assert reason.startswith("klaude: could not make the session's folder: fatal: ")
+    assert repository.status() == {"ready": False, "kept": 0}
+
+
+NO_SPACE = {"KLAUDE_MIN_FREE_SPACE": "900000Ti"}
+
+
+def test_a_full_workspace_refuses_the_session_and_says_what_is_large(repository: Repository) -> None:
+    # Larger than what other tests leave.
+    repository.sh("mkdir ~/large-$REPO && fallocate -l 300M ~/large-$REPO/x")
+
+    reason = repository.refused(1, env=NO_SPACE)
+    repository.sh("rm -r ~/large-$REPO")
+
+    size = r"[\d.]+[KMGT]i"
+    assert re.fullmatch(
+        rf"klaude: {size} free on the workspace volume, below the 900000Ti a new session needs\."
+        rf" Largest: ~/large-{repository.name} \(30[01]Mi\), ~/\S+ \({size}\), ~/\S+ \({size}\)\."
+        rf'{AGAIN} The "example {repository.name}" session can free space\.',
+        reason,
+    ), reason
+    assert repository.status() == {"ready": False, "kept": 0}
+
+
+def test_ended_sessions_are_reclaimed_before_space_is_judged(repository: Repository) -> None:
+    """So their folders' space counts. A session that has its folder needs none."""
+    live, ended = repository.session(1, live=True), repository.session(2)
+
+    repository.refused(3, env=NO_SPACE)
+
+    assert not repository.exists(ended)
+    assert repository.session(1, env=NO_SPACE) == live
+
+
+def test_the_end_of_a_refused_session_removes_what_it_got(repository: Repository) -> None:
+    repository.refused(1, env=NO_SPACE)
+    stub = "/run/klaude/refused/session_1"
+
+    assert repository.hook("remove", cwd=stub, worktree_path=stub).status == 0
+
+    assert not repository.exists(stub)
+    assert json.loads(repository.hook("prompt", cwd=stub).out)["decision"] == "block"
+
+
+# -- kept work ---------------------------------------------------------------------------------------------------------
+
+
+def test_kept_lists_what_is_on_no_remote_and_in_no_running_session(repository: Repository) -> None:
+    changed = repository.session(1)
+    repository.sh(f"cd {changed} && {COMMIT} && echo new >new")
+    unpushed = repository.session(2)
+    repository.sh(f"cd {unpushed} && git switch -q -c feature/x && {COMMIT} && {COMMIT}")
+    detached = repository.session(3)
+    commit = repository.sh(f"cd {detached} && git switch -q --detach && {COMMIT}").strip()
+    pushed = repository.session(4)
+    repository.sh(f"cd {pushed} && git switch -q -c pushed && {COMMIT} && git push -q origin pushed")
+    running = repository.session(5, live=True)
+    repository.sh(f"cd {running} && {COMMIT} && echo new >new")
+    # Ages, oldest first.
+    folder = f"{repository.server}/session_1"
+    repository.sh(f"touch -d @1000 {folder}")
+
+    for _ in ("before and", "after the ended ones are reclaimed"):
+        items = repository.kept()
+        assert (
+            items[0] == f"folder ~/workspace/{repository.name}/session_1: uncommitted changes, branch klaude/session_1"
+        )
+        assert sorted(items[1:]) == [
+            "branch feature/x: 2 commits not pushed",
+            f"commit {commit[:12]}: 1 commits not pushed, on no branch (session 3)",
+        ]
+        repository.session(6, live=True)
+        assert not repository.exists(detached)
+
+    assert repository.status() == {"ready": True, "kept": 3}
+
+
+def test_kept_names_a_folder_without_a_branch_and_one_with_a_submodule(repository: Repository) -> None:
+    detached = repository.session(1)
+    commit = repository.sh(f"cd {detached} && git switch -q --detach && echo new >new && git rev-parse HEAD")
+    submodule = repository.session(2, live=True)
+    repository.sh(f"cd {submodule} && {UNCOMMITTED['submodule']} && git push -q origin HEAD:sub")
+    repository.sh("rm /run/klaude/claims/session_2")
+
+    folder = f"folder ~/workspace/{repository.name}"
+    assert sorted(repository.kept()) == [
+        f"{folder}/session_1: uncommitted changes, commit {commit[:12]}",
+        f"{folder}/session_2: submodules, branch klaude/session_2",
+    ]
+
+
+def test_the_standing_session_is_told_of_the_kept_work_afresh(repository: Repository) -> None:
+    assert f"No kept work in {repository.name}." in repository.standing()
+    folder = repository.session(1)
+    repository.sh(f"cd {folder} && {COMMIT} && for i in $(seq 51); do git branch b$i; done")
+
+    told = repository.standing()
+
+    heading = f"\nKept work in {repository.name}:\n"
+    assert heading in told
+    *items, more = told.partition(heading)[2].splitlines()
+    assert len(items) == 50
+    assert all(re.fullmatch(r"branch \S+: 1 commits not pushed", item) for item in items)
+    assert more == "and 2 more"
+    assert repository.status() == {"ready": True, "kept": 52}
+    repository.sh(f"git -C {folder} push -q origin HEAD:theirs")
+    assert "No kept work" in repository.standing()
+    assert repository.status() == {"ready": True, "kept": 0}
+
+
+def test_the_standing_session_answers_while_a_session_is_being_made(repository: Repository) -> None:
+    """Its maker holds the lock, for minutes when a clone is slow."""
+    hold = "setsid flock /run/klaude/locks/$REPO sleep 30 >/dev/null 2>&1 & sleep 0.5"
+    repository.sh(hold)
+
+    assert "No kept work" in repository.standing()
+
+    assert repository.run("flock -n /run/klaude/locks/$REPO true").returncode == 1, "the lock was free by then"
+
+
+def test_a_folder_stays_when_where_it_was_cannot_be_recorded(repository: Repository) -> None:
+    folder = repository.session(1)
+    commit = repository.sh(f"cd {folder} && git switch -q --detach && {COMMIT}")
+    repository.sh("chmod a-w $CLONE/refs")
+
+    result = repository.hook("create", cwd=repository.server, name="bridge-session_2")
+    repository.sh("chmod u+w $CLONE/refs")
+
+    assert "session 1 kept" in result.err
+    assert repository.sh(f"git -C {folder} rev-parse HEAD") == commit
+
+
+def test_a_failed_fetch_stays_on_record_until_the_next_success(repository: Repository) -> None:
+    repository.sh("mv ~/origins/$REPO.git ~/origins/$REPO.away")
+    repository.refused(1)
+
+    repository.standing()
+
+    assert repository.status() == {"ready": False, "kept": 0}
+
+
+def test_kept_refuses_an_unknown_repository(repository: Repository) -> None:
+    assert repository.run("klaude-checkout kept other").returncode == 2
 
 
 def test_nothing_of_the_repository_or_the_home_runs_in_klaudes_own_calls(repository: Repository) -> None:
@@ -483,3 +684,4 @@ def test_prepare_says_why_there_is_no_clone(repository: Repository, origin: str,
     assert result.returncode == 1
     assert reason in result.stderr, result.stderr
     assert not repository.exists(repository.clone)
+    assert repository.status() == {"ready": False, "kept": 0}

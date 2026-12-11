@@ -68,6 +68,15 @@ def test_refuses_a_number_of_sessions_out_of_range(sessions: object) -> None:
     _refused({"server": {"sessionsPerRepository": sessions}})
 
 
+@pytest.mark.parametrize("space", ["2", "2G", "1.5Gi", "-1Gi", "2Gib", "", 2])
+def test_refuses_a_free_space_klaude_checkout_does_not_read(space: object) -> None:
+    _refused({"server": {"minFreeSpace": space}})
+
+
+def test_refuses_an_egress_rule_that_is_no_object() -> None:
+    _refused({"networkPolicy": {"egress": ["api.anthropic.com"]}})
+
+
 @pytest.mark.parametrize("name", ["", "a" * 201])
 def test_refuses_a_name_of_no_sensible_length(name: str) -> None:
     _refused({"name": name})

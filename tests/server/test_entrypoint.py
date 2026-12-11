@@ -464,10 +464,13 @@ def test_entrypoint_sets_no_git_helper_without_a_token(start_server: StartServer
 # -- one server per repository -----------------------------------------------------------------------------------------
 
 
+LIMITS = {"KLAUDE_SESSIONS_PER_REPOSITORY": "4", "KLAUDE_MIN_FREE_SPACE": "2Gi"}
+
+
 def repositories(*names: str) -> dict[str, str]:
     """The environment for these repositories, whose origins are at $HOME/origins."""
     entries = [{"name": name, "url": f"file://{HOME}/origins/{name}.git", "setup": ""} for name in names]
-    return {**BASE_ENV, "KLAUDE_REPOSITORIES": json.dumps(entries), "KLAUDE_SESSIONS_PER_REPOSITORY": "4"}
+    return {**BASE_ENV, "KLAUDE_REPOSITORIES": json.dumps(entries), **LIMITS}
 
 
 ORIGINS = f"""{SIGN_IN}
@@ -509,6 +512,58 @@ def test_a_failed_clone_is_logged_and_stops_no_server(start_server: StartServer)
     served(server, "gone", "docs")
 
     assert "gone: klaude: could not clone the repository: " in server.logs()
+
+
+# A stand-in for git, first on the scripts' PATH: how many fetch at once goes to ~/at-once, and "slow" never ends.
+COUNTING_GIT = f"""#!/bin/bash
+[[ " $* " == *" fetch "* ]] || exec /usr/bin/git "$@"
+mkdir -p {HOME}/running && touch {HOME}/running/$$
+ls {HOME}/running | wc -l >>{HOME}/at-once
+[[ $* != */slow.git* ]] || exec sleep 600
+sleep 1
+/usr/bin/git "$@"
+status=$?
+rm {HOME}/running/$$
+exit "$status"
+"""
+
+
+@pytest.fixture
+def counting_git(tmp_path: Path) -> tuple[str, ...]:
+    """`docker run` options that put COUNTING_GIT into the container."""
+    git = write_executable(tmp_path / "counting" / "git", COUNTING_GIT)
+    return ("-v", f"{git}:/usr/local/bin/git:ro")
+
+
+def test_at_most_three_first_clones_run_at_once(start_server: StartServer, counting_git: tuple[str, ...]) -> None:
+    names = ("app", "docs", "c", "d", "e", "f")
+    setup = ORIGINS.replace("app docs", " ".join(names))
+    server = start_server(env=repositories(*names), setup=setup, extra=counting_git)
+
+    served(server, *names)
+
+    at_once = [int(line) for line in server.sh(f"cat {HOME}/at-once").stdout.split()]
+    assert len(at_once) == 6
+    assert max(at_once) == 3
+
+
+def test_a_clone_that_hangs_delays_no_other_server(start_server: StartServer, counting_git: tuple[str, ...]) -> None:
+    others = ("app", "docs", "c", "d", "e")
+    setup = ORIGINS.replace("app docs", " ".join(("slow", *others)))
+    server = start_server(env=repositories("slow", *others), setup=setup, extra=counting_git)
+
+    served(server, *others)
+
+    assert server.sh(f"test -d {HOME}/{WORKSPACE}/.repositories/slow.git.partial").returncode == 0
+
+
+def test_a_repository_with_a_clone_waits_for_no_turn(start_server: StartServer, counting_git: tuple[str, ...]) -> None:
+    hanging = ("a.slow", "b.slow", "c.slow")
+    setup = ORIGINS.replace("app docs", " ".join(("app", *hanging)))
+    setup += f"\ngit clone -q --bare {HOME}/origins/app.git {HOME}/{WORKSPACE}/.repositories/app.git"
+    server = start_server(env=repositories(*hanging, "app"), setup=setup, extra=counting_git)
+
+    served(server, "app")
 
 
 def test_sigterm_stops_every_server_at_once(start_server: StartServer, pod_volumes: PodVolumes) -> None:
@@ -576,6 +631,8 @@ INVALID_ENV = {
         {**ONE_REPOSITORY, "KLAUDE_SESSIONS_PER_REPOSITORY": "4x"},
         "KLAUDE_SESSIONS_PER_REPOSITORY",
     ),
+    "free space unset": ({**ONE_REPOSITORY, "KLAUDE_MIN_FREE_SPACE": ""}, "KLAUDE_MIN_FREE_SPACE"),
+    "free space without a unit": ({**ONE_REPOSITORY, "KLAUDE_MIN_FREE_SPACE": "2"}, "KLAUDE_MIN_FREE_SPACE"),
     "home relative": ({**BASE_ENV, "HOME": "home"}, "HOME"),
     "config dir relative": ({**BASE_ENV, "CLAUDE_CONFIG_DIR": ".claude"}, "CLAUDE_CONFIG_DIR"),
     "mcp servers a list": ({**BASE_ENV, "KLAUDE_MCP_SERVERS": "[]"}, "KLAUDE_MCP_SERVERS"),

@@ -16,6 +16,7 @@
 #     DNS-rebinding Host and <service>.<namespace>, a registrable name when the namespace is a TLD (421 bad_host);
 #   - the metrics say klaude_setup_ready{next_step="login"} 0 and klaude_setup_check_success 1, also to a Host naming
 #     the pod's IP (as a PodMonitor's scrape does);
+#   - the API reads a repository's status where the server records it, into the metrics, and cannot write it;
 #   - the server logs that it is waiting for setup;
 #   - Docker (an emptyDir for its data): the server's user runs a container on a folder of the workspace and owns what it
 #     wrote; the container is within the sidecar's limits; with dockerd killed, Docker answers again and the server has
@@ -45,23 +46,8 @@ namespace=klaude-test
 release=klaude
 work=$(mktemp -d)
 forwards=()
-
-# image -> "repository tag" (a tag is the part after the last ':' when that part holds no '/').
-split_image() {
-  local image=$1 repository tag
-  repository=${image%:*}
-  tag=${image##*:}
-  if [[ "$repository" == "$image" || "$tag" == */* ]]; then
-    repository=$image
-    tag=latest
-  fi
-  printf '%s %s\n' "$repository" "$tag"
-}
-
-fail() {
-  echo "FAIL: $*" >&2
-  exit 1
-}
+# shellcheck source=tests/chart/kind/lib.sh
+. "$root/tests/chart/kind/lib.sh"
 
 on_exit() {
   local status=$?
@@ -70,11 +56,7 @@ on_exit() {
   done
   if [[ $status -ne 0 ]]; then
     echo "--- diagnostics (exit $status) ---" >&2
-    kubectl -n "$namespace" describe pod -l "app.kubernetes.io/instance=$release" >&2 || true
-    for container in volumes install api docker server; do
-      echo "--- logs: $container ---" >&2
-      kubectl -n "$namespace" logs "deploy/$release" -c "$container" >&2 || true
-    done
+    diagnose volumes install api docker server
   fi
   rm -rf "$work"
 }
@@ -95,16 +77,13 @@ port_forward() {
   forwarded_port=${BASH_REMATCH[1]}
 }
 
-read -r server_repository server_tag < <(split_image "$1")
-read -r api_repository api_tag < <(split_image "$2")
+set_image_options "$1" "$2"
 
 install_chart() {
   helm install "$release" "$chart" \
     --namespace "$namespace" --create-namespace \
     --values "$root/tests/chart/kind/values.yaml" \
-    --set-string "server.image.repository=$server_repository,server.image.tag=$server_tag" \
-    --set-string "api.image.repository=$api_repository,api.image.tag=$api_tag" \
-    --set server.image.pullPolicy=Never,api.image.pullPolicy=Never \
+    "${image_options[@]}" \
     --wait --timeout 10m
 }
 
@@ -131,11 +110,6 @@ for claim in "${claims[@]}"; do
   [[ "$phase" == Bound ]] || fail "the PVC $claim is $phase, want Bound"
 done
 echo "ok: both PVCs Bound: ${claims[*]}"
-
-# in_container <container> <script>: runs the script with sh in the pod.
-in_container() {
-  kubectl -n "$namespace" exec "deploy/$release" -c "$1" -- sh -euc "$2"
-}
 
 # Writes as the server's user, and where each write landed: a volume the kubelet had to make a directory on would be
 # root's. The marks are read back from the API below.
@@ -231,6 +205,17 @@ grep -qx 'klaude_setup_check_success 1' <<<"$scraped" || fail "metrics by the po
 code=$(status_for_host "$port" /metrics "rebind.attacker.example:$port")
 [[ "$code" == 421 ]] || fail "the metrics answered a rebinding Host with $code, want 421"
 echo "ok: metrics report setup not ready (login), also to a Host naming the pod's IP"
+
+# As klaude-checkout records it, once the server is signed in.
+in_container server '
+  mkdir -p /run/klaude/status
+  echo "{\"ready\": false, \"kept\": 2}" >/run/klaude/status/app.json
+'
+metrics=$(curl -fsS "http://127.0.0.1:$port/metrics")
+grep -qx 'klaude_repository_ready{repository="app"} 0' <<<"$metrics" || fail "metrics lack the repository: $metrics"
+grep -qx 'klaude_kept_sessions{repository="app"} 2' <<<"$metrics" || fail "metrics lack the kept work: $metrics"
+in_container api '! (echo x >/run/klaude/status/app.json) 2>/dev/null' || fail "the API can write a repository's status"
+echo "ok: the API reads the repositories' status and cannot write it"
 
 logs=$(kubectl -n "$namespace" logs "deploy/$release" -c server)
 grep -q 'waiting for setup.*login' <<<"$logs" || fail "the server log has no waiting line: $logs"

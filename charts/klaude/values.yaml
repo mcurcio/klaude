@@ -56,10 +56,17 @@ server:
   # The sessions open at once in each repository, besides its standing one (1 to 31). An idle one counts until it is
   # archived.
   sessionsPerRepository: 4
+  # With less than this free on the workspace volume (Mi, Gi or Ti), new sessions in the repositories are refused, and the
+  # refusal names the largest folders. Open sessions go on.
+  minFreeSpace: 2Gi
   # Extra environment for the server (Kubernetes EnvVar objects), e.g. keys an MCP server's headers reference.
   # The schema refuses CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and
   # DISABLE_GROWTHBOOK: each one disables Remote Control. Names that start with KLAUDE_ are the chart's.
   extraEnv: []
+  # One container runs every server and session, so its memory limit holds for all together, and going over it can end them
+  # all. Plan about 160 MB for each repository (its server and its standing session), 96 MB for each open session that is
+  # idle, and 0.5 to 1 GiB for each that works. The 4Gi below suits one or two repositories. Twelve of them, idle, use
+  # about 2 GiB: with 16Gi, that leaves room for some 12 to 14 sessions at work, though sessionsPerRepository allows 48.
   resources:
     requests:
       cpu: 250m
@@ -188,7 +195,9 @@ install:
     limits:
       memory: 256Mi
 
-# The API's Prometheus metrics, on their own port: klaude_setup_ready{next_step} and klaude_setup_check_success.
+# The API's Prometheus metrics, on their own port: klaude_setup_ready{next_step} and klaude_setup_check_success; with
+# repositories also klaude_repository_ready{repository} (0 after a failed clone, fetch or free space check) and
+# klaude_kept_sessions{repository} (ended sessions' work that is on no remote).
 metrics:
   port: 9090
   # A Prometheus Operator PodMonitor (needs its CRD). With networkPolicy.enabled, also admit your Prometheus in
@@ -233,14 +242,28 @@ persistence:
     accessModes:
       - ReadWriteOnce
 
-# A NetworkPolicy for the pod's ingress (egress is not restricted: the server reaches Anthropic, git hosts and
-# its MCP servers). With both lists empty, nothing reaches the pod.
+# A NetworkPolicy for the pod. With apiFrom and metricsFrom empty, nothing reaches it.
 networkPolicy:
   enabled: true
   # Peers (NetworkPolicyPeer objects) admitted to the API port, e.g. your authenticating proxy.
   apiFrom: []
   # Peers admitted to the metrics port, e.g. your Prometheus.
   metricsFrom: []
+  # What the pod may reach (NetworkPolicyEgressRule objects). Empty: everything. With any rule, only what the rules name,
+  # and the server needs Anthropic, the git hosts and its MCP servers. A NetworkPolicy matches addresses, never host
+  # names. Example, DNS and HTTPS to the internet but not to private networks (an MCP server in one of those then needs a
+  # rule of its own):
+  #   egress:
+  #     - ports:
+  #         - { protocol: UDP, port: 53 }
+  #         - { protocol: TCP, port: 53 }
+  #     - to:
+  #         - ipBlock:
+  #             cidr: 0.0.0.0/0
+  #             except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+  #       ports:
+  #         - { protocol: TCP, port: 443 }
+  egress: []
 
 # Annotations on the Deployment, e.g. a reloader's, so a rotated Secret rolls the pod.
 deploymentAnnotations: {}

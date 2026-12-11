@@ -225,6 +225,10 @@ spec:
                   fieldPath: status.podIPs
             - name: KLAUDE_API_ALLOWED_HOSTS
               value: {{ include "klaude.apiAllowedHosts" . | quote }}
+            {{- if .Values.repositories }}
+            - name: KLAUDE_API_REPOSITORY_STATUS_DIR
+              value: /run/klaude/status
+            {{- end }}
           volumeMounts:
             # Claude Code's state, never the code or the sessions' history. Read-only unless the sign-in routes are on:
             # a sign-in writes the login there.
@@ -234,6 +238,12 @@ spec:
               readOnly: {{ not $signIn }}
             - name: api-tmp
               mountPath: /tmp
+            {{- if .Values.repositories }}
+            # Where the server records each repository's status.
+            - name: run
+              mountPath: /run/klaude
+              readOnly: true
+            {{- end }}
             {{- if $signIn }}
             # A sign-in runs Claude Code here.
             - name: claude
@@ -313,6 +323,8 @@ spec:
               value: {{ include "klaude.repositoriesJson" . | quote }}
             - name: KLAUDE_SESSIONS_PER_REPOSITORY
               value: {{ .Values.server.sessionsPerRepository | quote }}
+            - name: KLAUDE_MIN_FREE_SPACE
+              value: {{ .Values.server.minFreeSpace | quote }}
             - name: KLAUDE_MCP_SERVERS
               value: {{ include "klaude.mcpServersJson" . | quote }}
             {{- if $docker.enabled }}
@@ -391,7 +403,7 @@ spec:
         - name: claude
           emptyDir:
             sizeLimit: 1Gi
-        # klaude's locks and its record of running sessions.
+        # klaude's locks and its records of running and refused sessions and of the repositories' status.
         - name: run
           emptyDir:
             medium: Memory

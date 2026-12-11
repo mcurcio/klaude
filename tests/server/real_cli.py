@@ -6,6 +6,7 @@ the sign-in is made up."""
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import uuid
 from typing import TYPE_CHECKING, Any, cast
@@ -36,6 +37,7 @@ ACCOUNT = {
         "emailAddress": "a@example.com",
     },
 }
+MIN_FREE_SPACE = "32Mi"
 # So that the scripted model's tool calls need no one's approval.
 SETTINGS = {"permissions": {"allow": ["Agent", "Bash"]}}
 # Asks the fake, from inside its container. argv: path, then a JSON body for a POST.
@@ -79,13 +81,20 @@ def make_certificates(directory: Path) -> None:
 class RealCli:
     """The pod with a signed-in home, and one server per repository (repository name -> setup script)."""
 
-    def __init__(
-        self, server_image: str, api_image: str, claude_dir: Path, certificates: Path, repositories: Mapping[str, str]
+    def __init__(  # noqa: PLR0913 - what a pod is made of
+        self,
+        server_image: str,
+        api_image: str,
+        claude_dir: Path,
+        certificates: Path,
+        repositories: Mapping[str, str],
+        *,
+        workspace_size: str = "",
     ) -> None:
         unique = uuid.uuid4().hex[:12]
         self.api = f"klaude-test-api-{unique}"
         self.server = f"klaude-test-server-{unique}"
-        self.volumes = PodVolumes(server_image)
+        self.volumes = PodVolumes(server_image, workspace_size=workspace_size)
         self.repositories = [
             {"name": name, "url": f"file://{HOME}/origins/{name}.git", "setup": setup}
             for name, setup in repositories.items()
@@ -119,6 +128,7 @@ class RealCli:
             "KLAUDE_NAME": NAME,
             "KLAUDE_REPOSITORIES": json.dumps(self.repositories),
             "KLAUDE_SESSIONS_PER_REPOSITORY": "4",
+            "KLAUDE_MIN_FREE_SPACE": MIN_FREE_SPACE,
         }
         docker(
             *("run", "-d", "--name", self.server, "--network", f"container:{self.api}"),
@@ -158,12 +168,28 @@ class RealCli:
     def model(self) -> list[str]:
         return cast("list[str]", self.call("model"))
 
-    def start_session(self, repository: str) -> str:
+    def start_session(self, repository: str, outcome: str = "started") -> str:
         """Someone starts a session in the app; its folder, relative to the home, is this repository's `folder(...)`."""
         session = str(self.call("start", directory=f"{HOME}/workspace/{repository}"))
-        started = f"{repository}: session {session} started"
-        self.until(lambda: started in self.log())
+        logged = f"{repository}: session {session} {outcome}"
+        self.until(lambda: logged in self.log())
         return session
+
+    def refusal(self, repository: str) -> str:
+        """Someone starts a session that cannot have its folder, and writes to it: the answer, as the app gets it. The
+        message never reaches the model."""
+        session = self.start_session(repository, "refused")
+        mark = uuid.uuid4().hex
+        self.call("say", session=session, text=f"RUN[echo {mark}]RUN")
+        # As JSON text, from the hook's answer to the end of its string.
+        answer = re.compile(r'klaude: could not (?:[^"\\]|\\.)*|klaude: [\d.]+\w* free on (?:[^"\\]|\\.)*')
+        found = self.until(
+            lambda: next(
+                (m[0] for e in self.call("events") if f"session_{session}" in e and (m := answer.search(e))), None
+            )
+        )
+        assert not any(mark in text for text in self.model())
+        return found
 
     def standing_session(self, repository: str) -> str:
         """The session the server created itself."""

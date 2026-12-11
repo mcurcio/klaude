@@ -1,21 +1,25 @@
 #!/bin/bash
 # klaude-checkout: one shared clone per repository, and one folder (a git worktree) per session.
 #
-# Installed as /usr/local/bin/klaude-checkout in the server image. The entrypoint calls `prepare`; Claude Code calls the
-# others as hooks (claude-settings.json), with the hook's JSON on stdin.
+# Installed as /usr/local/bin/klaude-checkout in the server image. The entrypoint calls `prepare`; `kept` is for anyone in
+# the container; Claude Code calls the others as hooks (claude-settings.json), with the hook's JSON on stdin.
 #
 #   klaude-checkout prepare <repository>   make the shared clone if it is missing, and set its origin to the configured URL
-#       exit 0: the clone is there; 1: it is not (git's last line on stderr); 2: unknown repository
+#       exit 0: the clone is there; 1: it is not (git's reason on stderr); 2: unknown repository
+#   klaude-checkout kept <repository>      list the work that is on no remote and in no running session
+#       exit 0: one line per item, oldest first (see list_kept); 2: unknown repository
 #   klaude-checkout create                 WorktreeCreate; reads .cwd and .name
 #       exit 0: stdout is exactly one line, the folder; 1: the reason is on stderr; 2: unknown repository or bad name
+#       A failure reaches only Claude Code's own log. So a session that cannot have its folder is refused instead: exit 0
+#       with a folder that holds nothing but the reason, and `prompt` answers every message in it with that reason.
 #   klaude-checkout prompt                 UserPromptSubmit; reads .cwd
 #       exit 0: stdout is empty (go on), {"decision": "block", "reason": ...}, or the standing session's additionalContext
 #   klaude-checkout remove                 WorktreeRemove; reads .worktree_path
 #       exit 0: the folder is gone; 1: it is kept, or the container is stopping; 2: not a folder made here
 #
-# Environment: HOME, KLAUDE_REPOSITORIES (see klaude-entrypoint), and what git reads itself. CLAUDE_PROJECT_DIR, which
-# Claude Code sets for hooks to the folder its process was started in, goes before .cwd: that one follows Claude's `cd`, so
-# the standing session could pass for a session whose folder it looked into.
+# Environment: HOME, KLAUDE_NAME, KLAUDE_REPOSITORIES and KLAUDE_MIN_FREE_SPACE (see klaude-entrypoint), and what git reads
+# itself. CLAUDE_PROJECT_DIR, which Claude Code sets for hooks to the folder its process was started in, goes before .cwd:
+# that one follows Claude's `cd`, so the standing session could pass for a session whose folder it looked into.
 #
 # Files:
 #   ~/workspace/.repositories/<repository>.git         the shared clone (bare; the remote's branches are origin/*)
@@ -25,6 +29,9 @@
 #   <git directory of a session's folder>/klaude-setup-done, klaude-setup.log   setup succeeded there; its last output
 #   /run/klaude/locks/<repository>                     held while the clone or the set of folders changes
 #   /run/klaude/claims/<session>                       "<pid> <start time>" of the claude process that holds the session
+#   /run/klaude/refused/<session>/reason               why that session was refused
+#   /run/klaude/status/<repository>.json               {"ready": <did the last clone, fetch, space check or new folder
+#                                                      succeed>, "kept": <number of items of kept work>}, for the API
 #   /run/klaude/stopping                               exists while the container stops
 #   /run/klaude/log                                    a FIFO the entrypoint copies to the container's log
 #
@@ -35,6 +42,8 @@
 # session that returns finds its work and git never collects it.
 #
 # Nothing uncommitted, stashed or committed is ever deleted here. Files git ignores go with the folder.
+#
+# The workspace may be full: nothing on the way to a refusal or to the standing session's answer writes to it.
 set -euo pipefail
 
 # Setup gets the session's own PATH. Everything else here runs the image's tools, never one installed in the home.
@@ -45,6 +54,8 @@ workspace=${HOME:?}/workspace
 run_dir=/run/klaude
 bash_env=/usr/local/share/klaude/bash-env.sh
 setup_limit=1800
+clone_limit=3600
+kept_shown=50
 error=
 
 fail() {
@@ -87,14 +98,15 @@ clone_git() {
         -C "$clone" "$@" 9>&-
 }
 
-# try <command>: run it with its output in $output; on failure, $error is why.
+# try <command>: run it with its output in $output; on failure, $error is why: git's first "fatal:" line, as what follows
+# that one can be advice; else its last line.
 try() {
     local status=0
     output=$("$@" 2>&1) || status=$?
     case $status in
         0) return 0 ;;
         124) error="no answer within the time limit" ;;
-        *) error=$(last_line "$output") ;;
+        *) error=$(last_line "$(grep -m 1 '^fatal: ' < <(printf '%s\n' "$output") || printf '%s' "$output")") ;;
     esac
     return 1
 }
@@ -253,6 +265,92 @@ remove_worktree() {
     fi
 }
 
+# Would git refuse to remove the worktree $1? $why is the reason. A check that fails counts as a change.
+is_kept() {
+    local output
+    [ -e "$1/.git" ] || return 1
+    output=$(clone_git 0 --no-optional-locks -C "$1" status --porcelain 2>&1) || output=unknown
+    if [ -n "$output" ]; then
+        why="uncommitted changes"
+    elif clone_git 0 -C "$1" ls-files --stage | grep '^160000 ' >/dev/null; then
+        why=submodules
+    else
+        return 1
+    fi
+}
+
+# list_kept: the work of $repo that is on no remote and in no running session, a line for each, the oldest first:
+#   folder ~/workspace/<repository>/<session>: uncommitted changes, branch <branch>
+#   branch <branch>: <n> commits not pushed
+#   commit <commit>: <n> commits not pushed, on no branch (session <session>)
+# The last is for a session that left its branch; its folder may be gone.
+list_kept() {
+    local this_repo=$repo repo session folder why path branch at ref target count
+    # Branches not to list, worktrees that are there, commits a session was on without a branch; what a session's folders
+    # hold, and the branches they are on.
+    local -A shown=() present=() detached=() whys=() places=()
+    [ -d "$clone" ] || return 0
+    list_worktrees
+    for path in "${worktrees[@]}"; do
+        locate "$path"
+        [ "$repo" = "$this_repo" ] && [ -n "$folder" ] || continue
+        branch=${branch_of[$path]}
+        present[$session/$folder]=1
+        if is_live "$session"; then
+            [ -z "$branch" ] || shown[$branch]=1
+        elif is_kept "$path"; then
+            [ "${whys[$session]:-}" = "uncommitted changes" ] || whys[$session]=$why
+            if [ -n "$branch" ]; then
+                shown[$branch]=1
+                places[$session]+=", branch ${branch#refs/heads/}"
+            else
+                places[$session]+=", commit ${head_of[$path]:0:12}"
+            fi
+        elif [ -z "$branch" ]; then
+            detached[$session/$folder]=${head_of[$path]}
+        fi
+    done
+    while read -r target ref path; do
+        ref=${ref#refs/klaude/}
+        # A symbolic record names a branch, which is listed as one.
+        if [ -z "$path" ] && [ -z "${present[$ref]:-}" ] && ! is_live "${ref%%/*}"; then
+            detached[$ref]=$target
+        fi
+    done < <(clone_git 0 for-each-ref --format='%(objectname) %(refname) %(symref)' refs/klaude)
+
+    {
+        for ref in "${!whys[@]}"; do
+            path=$workspace/$this_repo/$ref
+            at=$(stat -c %Y -- "$path") || at=0
+            echo "$at folder ~${path#"$HOME"}: ${whys[$ref]}${places[$ref]}"
+        done
+        while read -r at ref; do
+            [ -z "${shown[$ref]:-}" ] || continue
+            count=$(clone_git 0 rev-list --count "$ref" --not --remotes) || continue
+            [ "$count" -eq 0 ] || echo "$at branch ${ref#refs/heads/}: $count commits not pushed"
+        done < <(clone_git 0 for-each-ref --format='%(committerdate:unix) %(refname)' refs/heads)
+        for ref in "${!detached[@]}"; do
+            target=${detached[$ref]}
+            count=$(clone_git 0 rev-list --count "$target" --not --remotes --branches) || continue
+            [ "$count" -ne 0 ] || continue
+            at=$(clone_git 0 show -s --format=%ct "$target") || at=0
+            ref=${ref%%/*}
+            echo "$at commit ${target:0:12}: $count commits not pushed, on no branch (session ${ref#session_})"
+        done
+    } | sort -n | cut -d ' ' -f 2-
+}
+
+# record_status <true, false, or empty for no change> [<number of items of kept work>]: for the API. By rename, and under
+# the repository's lock.
+record_status() {
+    local ready=$1 count=${2:-} status=$run_dir/status new=$run_dir/status/.$repo.$$
+    [ -n "$ready" ] || ready=$(jq '.ready != false' "$status/$repo.json" 2>/dev/null) || ready=true
+    [ -n "$count" ] || count=$(list_kept | wc -l) || true
+    if ! { printf '{"ready": %s, "kept": %s}\n' "$ready" "$count" >"$new" && mv -f -- "$new" "$status/$repo.json"; }; then
+        log "could not record the repository's status"
+    fi
+}
+
 # reclaim: remove the folders of every session that is not live. reclaim <directory>: the folders at and below it, live
 # or not. Folders inside others come first, and one that still holds a kept folder is kept too.
 reclaim() {
@@ -298,37 +396,88 @@ reclaim() {
 prepare() {
     load_repository "$1" || fail 2 "unknown repository $1"
     lock_repository
-    if [ -d "$clone" ]; then
-        try clone_git 0 config remote.origin.url "$url" || fail 1 "could not set the repository's URL: $error"
-    else
-        make_clone 0 || fail 1 "could not clone the repository: $error"
+    if [ ! -d "$clone" ]; then
+        make_clone "$clone_limit" || error="could not clone the repository: $error"
+    elif ! try clone_git 0 config remote.origin.url "$url"; then
+        error="could not set the repository's URL: $error"
     fi
+    if [ -n "$error" ]; then
+        record_status false
+        fail 1 "$error"
+    fi
+    record_status true
+}
+
+# refuse <reason> [<more to say>]: give $session a folder that holds only the reason.
+refuse() {
+    local stub=$run_dir/refused/$session
+    log "session ${session#session_} refused: ${1%.}"
+    # Nothing of it is in use.
+    rm -f -- "$run_dir/claims/$session"
+    mkdir -p -- "$stub"
+    printf 'klaude: %s. Archive this session and start a new one once that is fixed.%s\n' "${1%.}" "${2:+ $2}" >"$stub/reason"
+    record_status false
+    echo "$stub"
+    exit 0
+}
+
+# The three largest folders of the workspace volume, "<folder> (<size>), ..."; fails when counting takes too long.
+largest_folders() {
+    local path size sizes list=
+    local -a folders=()
+    shopt -s nullglob
+    for path in "$HOME"/* "$HOME"/.[!.]* "$workspace"/*/* "$workspace"/.repositories/*; do
+        # The workspace is counted by its parts; the other is the config volume.
+        [ "$path" != "$workspace" ] && [ "$path" != "$HOME/.claude" ] || continue
+        [ ! -d "$path" ] || [ -L "$path" ] || folders+=("$path")
+    done
+    [ "${#folders[@]}" -gt 0 ] || return 1
+    # du also fails when it may not read a folder, and has counted the others then.
+    sizes=$(timeout 20 du -sx -B1 -- "${folders[@]}" 2>/dev/null) || [ "$?" -ne 124 ] || return 1
+    while IFS=$'\t' read -r size path; do
+        path=${path//[[:cntrl:]]/}
+        list+="${list:+, }~${path#"$HOME"} ($(numfmt --to=iec-i "$size"))"
+    done < <(printf '%s\n' "$sizes" | sort -rn | sed -n 1,3p)
+    printf '%s' "$list"
+}
+
+# Refuse $session unless the workspace volume has room for it.
+check_space() {
+    local free largest
+    free=$(df --output=avail -B1 -- "$workspace" | tail -n 1)
+    [ "$free" -lt "$(numfmt --from=auto -- "${KLAUDE_MIN_FREE_SPACE:?}")" ] || return 0
+    largest=$(largest_folders) || largest=
+    refuse "$(numfmt --to=iec-i --round=down -- "$((free))") free on the workspace volume, below the $KLAUDE_MIN_FREE_SPACE a \
+new session needs${largest:+. Largest: $largest}" "The \"${KLAUDE_NAME:-} $repo\" session can free space."
 }
 
 # The folder of $session, started by the server: the one it has; or a new one, on the branch or commit it was last on,
-# else on a new branch from the newest default branch.
+# else on a new branch from the newest default branch. Or the session is refused.
 create_for_session() {
     local path=$workspace/$repo/$session/$repo record=refs/klaude/$session/$repo own=klaude/$session verb=returned branch=
     claim_session
     lock_repository
+    rm -rf -- "$run_dir/refused/$session"
     if usable_worktree "$path"; then
         log "session ${session#session_} returned"
+        record_status ""
         echo "$path"
         return
     fi
     reclaim
+    check_space
     if [ ! -d "$clone" ]; then
         # With the 60 seconds for finding the default branch, 540 in all: inside the hook's own time limit.
-        make_clone 480 || fail 1 "could not clone $repo: $error"
+        make_clone 480 || refuse "could not clone $repo: $error"
     elif ! find_default_branch ||
         ! fetch_origin 60 "+refs/heads/$default_branch:refs/remotes/origin/$default_branch"; then
-        fail 1 "could not fetch $repo, and does not start from old code: $error"
+        refuse "could not fetch $repo, and does not start from old code: $error"
     fi
     list_worktrees
     if [ -n "${head_of[$path]:-}" ]; then
         # Its folder was deleted by hand: git still lists it, and would refuse to make it again.
         folder=$repo
-        remove_worktree "$path" || fail 1 "could not make the session's folder: $error"
+        remove_worktree "$path" || refuse "could not make the session's folder: $error"
         list_worktrees
     fi
     if try clone_git 0 symbolic-ref --quiet "$record"; then
@@ -349,8 +498,9 @@ create_for_session() {
     else
         set -- "$path" "${branch#refs/heads/}"
     fi
-    try clone_git 0 worktree add --quiet "$@" || fail 1 "could not make the session's folder: $error"
+    try clone_git 0 worktree add --quiet "$@" || refuse "could not make the session's folder: $error"
     log "session ${session#session_} $verb"
+    record_status true
     echo "$path"
 }
 
@@ -370,7 +520,7 @@ create() {
     fi
     locate "$cwd"
     [ -z "$repo" ] || load_repository "$repo" || fail 2 "unknown repository $repo"
-    if [[ -n $repo && -z $session && $name == bridge-* ]]; then
+    if [[ -n $repo && -z $session && $name == bridge-?* && $name != */* ]]; then
         session=${name#bridge-}
         create_for_session
     elif [ -n "$session" ] && usable_worktree "$workspace/$repo/$session/$repo"; then
@@ -380,14 +530,45 @@ create() {
     fi
 }
 
+block() {
+    jq -n --arg reason "$1" '{decision: "block", reason: $reason}'
+}
+
+# What the standing session is told with every message.
+prompt_standing() {
+    local context locked=
+    local -a items
+    # While a session is being made, which can take minutes, its maker holds the lock and records the status after.
+    exec 9>"$run_dir/locks/$repo"
+    ! flock -n 9 || locked=1
+    mapfile -t items < <(list_kept)
+    [ -z "$locked" ] || record_status "" "${#items[@]}"
+    context="This is the standing session of $repo. Its folder is no checkout: for other work on the repository, ask the \
+user to start a new session. The sessions' folders are in ~/workspace/$repo, and their shared clone is \
+~/workspace/.repositories/$repo.git. Pushing kept work, deleting it and freeing space may be done here, when the user asks."
+    if [ "${#items[@]}" -eq 0 ]; then
+        context+=$'\n'"No kept work in $repo."
+    else
+        context+=$'\n'"Kept work in $repo:"$(printf '\n%s' "${items[@]:0:kept_shown}")
+        [ "${#items[@]}" -le "$kept_shown" ] || context+=$'\n'"and $((${#items[@]} - kept_shown)) more"
+    fi
+    jq -n --arg context "$context" \
+        '{hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: $context}}'
+}
+
 prompt() {
     local path git_dir status=0 reason
+    if [[ $cwd == "$run_dir"/refused/* ]]; then
+        session=${cwd#"$run_dir"/refused/}
+        block "$(cat -- "$run_dir/refused/${session%%/*}/reason" 2>/dev/null ||
+            echo "klaude: this session was refused. Archive it and start a new one.")"
+        return
+    fi
     locate "$cwd"
     [ -n "$repo" ] && load_repository "$repo" || return 0
     path=$workspace/$repo/$session/$repo
     if [ -z "$session" ] || ! usable_worktree "$path"; then
-        jq -n --arg context "This is the standing session of $repo. Its folder is no checkout: for work on the repository, ask the user to start a new session." \
-            '{hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: $context}}'
+        prompt_standing
         return
     fi
     claim_session
@@ -406,11 +587,15 @@ prompt() {
     fi
     log "setup failed (exit $status) in session ${session#session_}"
     reason=$(last_line "$(tail -c 4096 -- "$git_dir/klaude-setup.log")")
-    jq -n --arg reason "klaude: the setup script for $repo failed (exit $status): $reason. Send any message to run it again." \
-        '{decision: "block", reason: $reason}'
+    block "klaude: the setup script for $repo failed (exit $status): $reason. Send any message to run it again."
 }
 
 remove() {
+    session=${worktree_path#"$run_dir"/refused/}
+    if [[ $session != "$worktree_path" && $session =~ ^[A-Za-z0-9_-][^/]*$ ]]; then
+        rm -rf -- "$run_dir/refused/$session"
+        return
+    fi
     [ ! -e "$run_dir/stopping" ] || fail 1 "the container is stopping: $worktree_path is kept"
     locate "$worktree_path"
     if [ -z "$folder" ] || ! load_repository "$repo"; then
@@ -423,6 +608,7 @@ remove() {
     else
         reclaim "$worktree_path"
     fi
+    record_status ""
     [ ! -e "$worktree_path" ] || fail 1 "kept: $worktree_path"
 }
 
@@ -432,6 +618,11 @@ case $command in
         [ "$#" -eq 2 ] || fail 2 "usage: klaude-checkout prepare <repository>"
         prepare "$2"
         ;;
+    kept)
+        [ "$#" -eq 2 ] || fail 2 "usage: klaude-checkout kept <repository>"
+        load_repository "$2" || fail 2 "unknown repository $2"
+        list_kept
+        ;;
     create | prompt | remove)
         # Read straight from stdin: the rest of the input (the user's message) is never stored.
         { IFS= read -r -d '' cwd && IFS= read -r -d '' name && IFS= read -r -d '' worktree_path; } \
@@ -440,5 +631,5 @@ case $command in
         cwd=${CLAUDE_PROJECT_DIR:-$cwd}
         "$command"
         ;;
-    *) fail 2 "usage: klaude-checkout prepare <repository> | create | prompt | remove" ;;
+    *) fail 2 "usage: klaude-checkout prepare <repository> | kept <repository> | create | prompt | remove" ;;
 esac

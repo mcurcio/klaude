@@ -59,7 +59,8 @@ ct lint --config ct.yaml                          # chart-testing (https://githu
 
 CI also renders every `charts/klaude/ci/` values file through kubeconform, and, when the chart, the images or the
 install script change, installs the chart on kind with both images built from the pull request
-(`sh tests/chart/kind/install.sh <server-image> <api-image>`, against your current kind cluster).
+(`sh tests/chart/kind/install.sh <server-image> <api-image>`, against your current kind cluster) and upgrades a published
+one to it (`upgrade.sh` beside it, with the same arguments).
 `Chart.yaml`'s `version` and `appVersion` stay `0.0.0`: the release packages the chart with its own version.
 
 The release rules have their own tests (Node 26):
