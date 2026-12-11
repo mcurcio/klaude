@@ -9,7 +9,7 @@ import pytest
 
 from klaude_api.web import HostAllowlist
 from tests.api.test_settings import EMAILS, NOT_EMAILS
-from tests.chart.conftest import CHART, by_kind, render, render_error
+from tests.chart.conftest import CHART, render, render_error
 
 SCHEMA_ERROR = "values don't meet the specifications of the schema"
 
@@ -35,16 +35,51 @@ def test_accepts_other_extra_env() -> None:
     render({"server": {"extraEnv": [{"name": "TOOLS_API_KEY", "value": "x"}]}})
 
 
-@pytest.mark.parametrize("workspace", ["../x", "/abs", ".hidden", "a/../b", "a/.git", "a/", ""])
-def test_refuses_workspace_outside_home_or_hidden(workspace: str) -> None:
-    _refused({"server": {"workspaceDir": workspace}})
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://github.com/example/app",
+        "git@github.com:example/app.git",
+        "ssh://git@github.com/example/app",
+        "file:///srv/app.git",
+        "https://token@github.com/example/app",
+        "https://user:token@github.com/example/app",
+        "https://github.com",
+        "https://github.com/example/app?x=1",
+        "https://github.com/example/a b",
+        "",
+    ],
+)
+def test_refuses_a_repository_url_that_is_not_https_or_has_credentials(url: str) -> None:
+    _refused({"repositories": [{"url": url}]})
 
 
-@pytest.mark.parametrize("workspace", ["Code", "a/b"])
-def test_accepts_workspace(workspace: str) -> None:
-    (deployment,) = by_kind(render({"server": {"workspaceDir": workspace}}), "Deployment")
-    (server,) = deployment["spec"]["template"]["spec"]["containers"]
-    assert {"name": "KLAUDE_WORKSPACE_DIR", "value": workspace} in server["env"]
+@pytest.mark.parametrize("name", ["", "a/b", "..", ".hidden", "a b", "+a", "a" * 64])
+def test_refuses_a_repository_name_that_is_no_folder_name(name: str) -> None:
+    _refused({"repositories": [{"url": "https://github.com/example/app", "name": name}]})
+
+
+def test_refuses_a_repository_without_a_url() -> None:
+    _refused({"repositories": [{"name": "app"}]})
+
+
+@pytest.mark.parametrize("sessions", [0, 32, 1.5, "4"])
+def test_refuses_a_number_of_sessions_out_of_range(sessions: object) -> None:
+    _refused({"server": {"sessionsPerRepository": sessions}})
+
+
+@pytest.mark.parametrize("space", ["2", "2G", "1.5Gi", "-1Gi", "2Gib", "", 2])
+def test_refuses_a_free_space_klaude_checkout_does_not_read(space: object) -> None:
+    _refused({"server": {"minFreeSpace": space}})
+
+
+def test_refuses_an_egress_rule_that_is_no_object() -> None:
+    _refused({"networkPolicy": {"egress": ["api.anthropic.com"]}})
+
+
+@pytest.mark.parametrize("name", ["", "a" * 201])
+def test_refuses_a_name_of_no_sensible_length(name: str) -> None:
+    _refused({"name": name})
 
 
 @pytest.mark.parametrize("sha", ["abc", "A" * 64, "g" * 64, "0" * 63])
@@ -58,11 +93,6 @@ def test_refuses_trailing_slash_download_url() -> None:
 
 def test_refuses_bad_version() -> None:
     _refused({"claudeCode": {"version": "2.1"}})
-
-
-@pytest.mark.parametrize("prefix", ["Claude", "-claude", "claude-", "claude_1"])
-def test_refuses_hostname_prefix_that_is_no_dns_label(prefix: str) -> None:
-    _refused({"server": {"hostnamePrefix": prefix}})
 
 
 @pytest.mark.parametrize(
@@ -161,12 +191,20 @@ def test_refuses_bad_image_digest() -> None:
     [
         {"unknownKey": True},
         {"server": {"unknownKey": True}},
+        {"repositories": [{"url": "https://github.com/example/app", "branch": "main"}]},
         {"api": {"signIn": {"enabled": True, "open": True}}},
+        {"docker": {"privileged": True}},
+        {"docker": {"storage": {"existingClaim": "mine"}}},
     ],
-    ids=["top-level", "server", "api.signIn"],
+    ids=["top-level", "server", "repositories", "api.signIn", "docker", "docker.storage"],
 )
 def test_refuses_unknown_keys(values: dict[str, object]) -> None:
     _refused(values)
+
+
+@pytest.mark.parametrize("key", ["sessionNamePrefix", "hostnamePrefix", "workspaceDir", "tmpSize"])
+def test_refuses_the_removed_server_keys(key: str) -> None:
+    _refused({"server": {key: "1Gi"}})
 
 
 @pytest.mark.parametrize("email", NOT_EMAILS)
@@ -177,6 +215,20 @@ def test_refuses_a_sign_in_email_the_api_refuses(email: str) -> None:
 @pytest.mark.parametrize("email", ["", *EMAILS])
 def test_accepts_a_sign_in_email_the_api_takes(email: str) -> None:
     render({"api": {"signIn": {"enabled": True, "email": email}}})
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"storage": {"kind": "hostPath"}},
+        {"storage": {"volumeMode": "block"}},
+        {"image": {"tag": ""}},
+        {"acceptPrivileged": "yes"},
+    ],
+    ids=["kind", "volumeMode", "image.tag", "acceptPrivileged"],
+)
+def test_refuses_a_docker_value_out_of_range(values: dict[str, object]) -> None:
+    _refused({"docker": values})
 
 
 def test_refuses_mcp_server_name_with_dot() -> None:
@@ -192,21 +244,18 @@ def test_refuses_mcp_server_without_url() -> None:
     [
         {"persistence": {"config": {"size": 20}}},
         {"persistence": {"workspace": {"size": "20"}}},
-        {"server": {"tmpSize": 1.5}},
-        {"server": {"tmpSize": "8gb"}},
+        {"persistence": {"workspace": {"size": "8gb"}}},
+        {"docker": {"storage": {"size": "20"}}},
     ],
-    ids=["size-number", "size-bare-string", "tmpSize-number", "tmpSize-bad-unit"],
+    ids=["number", "bare-string", "bad-unit", "docker"],
 )
 def test_refuses_a_quantity_without_a_unit(values: dict[str, object]) -> None:
-    # A bare number is bytes to Kubernetes: a 20-byte home, a 1.5-byte /tmp.
+    # A bare number is bytes to Kubernetes: a 20-byte home.
     _refused(values)
 
 
-@pytest.mark.parametrize(
-    "values", [{"persistence": {"workspace": {"size": "1.5Gi"}}}, {"server": {"tmpSize": "512Mi"}}]
-)
-def test_accepts_a_quantity_with_a_unit(values: dict[str, object]) -> None:
-    render(values)
+def test_accepts_a_quantity_with_a_unit() -> None:
+    render({"persistence": {"workspace": {"size": "1.5Gi"}}})
 
 
 @pytest.mark.parametrize("key", ["api", "metrics"])

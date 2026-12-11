@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
 
-from tests.chart.conftest import CHART, by_kind, render, render_error
+from tests.chart.conftest import CHART, by_kind, notes, render, render_error
+from tests.server.conftest import (
+    DOCKER_DATA_MOUNT,
+    DOCKER_DEVICE,
+    DOCKER_DISK_COMMAND,
+    DOCKER_HOST,
+    DOCKER_MOUNTS,
+    REPO_ROOT,
+    SERVER_MOUNTS,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -85,7 +95,12 @@ def test_sign_in_off_by_default() -> None:
     api = _container(_pod(render()), "api")
     assert _env(api)["KLAUDE_API_SIGN_IN"] == "false"
     mounts = _mounts(api)
-    assert mounts["config"] == {"name": "config", "mountPath": "/home/claude", "readOnly": True}
+    assert mounts["config"] == {
+        "name": "config",
+        "mountPath": "/home/claude/.claude",
+        "subPath": ".claude",
+        "readOnly": True,
+    }
     assert "claude" not in mounts
     assert "workspace" not in mounts
 
@@ -155,26 +170,49 @@ def test_pod_security() -> None:
     }
     assert pod["automountServiceAccountToken"] is False
     assert pod["enableServiceLinks"] is False
-    assert "hostname" not in pod
+    assert "runtimeClassName" not in pod
     (account,) = by_kind(render(), "ServiceAccount")
     assert account["automountServiceAccountToken"] is False
     assert pod["serviceAccountName"] == account["metadata"]["name"]
 
 
-@pytest.mark.parametrize(("name", "read_only_root"), [("install", True), ("api", True), ("server", False)])
-def test_container_security(name: str, read_only_root: bool) -> None:
+@pytest.mark.parametrize("name", ["volumes", "install", "api", "server"])
+def test_container_security(name: str) -> None:
     security = _container(_pod(render()), name)["securityContext"]
     assert security["allowPrivilegeEscalation"] is False
     assert security["capabilities"] == {"drop": ["ALL"]}
-    assert security.get("readOnlyRootFilesystem", False) is read_only_root
+    assert security["readOnlyRootFilesystem"] is True
 
 
 def test_containers_in_order() -> None:
     pod = _pod(render())
-    assert [c["name"] for c in pod["initContainers"]] == ["install", "api"]
+    assert [c["name"] for c in pod["initContainers"]] == ["volumes", "install", "api"]
     assert [c["name"] for c in pod["containers"]] == ["server"]
-    assert "restartPolicy" not in pod["initContainers"][0]
-    assert pod["initContainers"][1]["restartPolicy"] == "Always"
+    assert [c.get("restartPolicy") for c in pod["initContainers"]] == [None, None, "Always"]
+
+
+def test_memory_limits_never_step_down() -> None:
+    for values, expected in (
+        ({}, ["256Mi", "256Mi", "1Gi", "4Gi"]),
+        (_docker(storage=BLOCK), ["256Mi", "256Mi", "256Mi", "1Gi", "4Gi", "4Gi"]),
+    ):
+        pod = _pod(render(values))
+        limits = [c["resources"]["limits"]["memory"] for c in pod["initContainers"] + pod["containers"]]
+        assert limits == expected
+
+
+def test_every_container_requests_cpu_and_memory() -> None:
+    """A namespace with a quota on them refuses a pod with a container that does not."""
+    pod = _pod(render(_docker(storage=BLOCK)))
+    for container in pod["initContainers"] + pod["containers"]:
+        assert {"cpu", "memory"} <= container["resources"]["requests"].keys(), container["name"]
+
+
+def test_the_server_claims_none_of_the_nodes_disk() -> None:
+    assert _container(_pod(render()), "server")["resources"] == {
+        "requests": {"cpu": "250m", "memory": "1Gi"},
+        "limits": {"cpu": "2", "memory": "4Gi"},
+    }
 
 
 def test_api_probes_are_health_not_sign_in() -> None:
@@ -199,15 +237,28 @@ def test_volumes() -> None:
     assert volumes["config"]["persistentVolumeClaim"] == {"claimName": "t-klaude-config"}
     assert volumes["workspace"]["persistentVolumeClaim"] == {"claimName": "t-klaude-workspace"}
     assert volumes["claude"]["emptyDir"] == {"sizeLimit": "1Gi"}
-    assert volumes["tmp"]["emptyDir"] == {"sizeLimit": "8Gi"}
+    assert volumes["run"]["emptyDir"] == {"medium": "Memory", "sizeLimit": "64Mi"}
     assert volumes["api-tmp"]["emptyDir"] == {"sizeLimit": "64Mi"}
+    assert len(volumes) == 5
     install = _mounts(_container(pod, "install"))
     assert install == {"claude": {"name": "claude", "mountPath": "/opt/klaude/claude"}}
-    server = _mounts(_container(pod, "server"))
-    assert server["config"] == {"name": "config", "mountPath": "/home/claude"}
-    assert server["workspace"] == {"name": "workspace", "mountPath": "/home/claude/workspace"}
-    assert server["tmp"]["mountPath"] == "/tmp"  # noqa: S108 - the container's own /tmp, an emptyDir
-    assert server["claude"] == {"name": "claude", "mountPath": "/opt/klaude/claude", "readOnly": True}
+
+
+def test_the_server_mounts_what_the_image_is_tested_on() -> None:
+    """tests/server lays these volumes out for the real server image, and checks klaude-prepare-volumes makes each
+    sub-path."""
+    mounts = _container(_pod(render()), "server")["volumeMounts"]
+    assert mounts[-1] == {"name": "claude", "mountPath": "/opt/klaude/claude", "readOnly": True}
+    assert [(m["name"], m.get("subPath", ""), m["mountPath"]) for m in mounts[:-1]] == list(SERVER_MOUNTS)
+
+
+def test_the_volumes_container_sees_both_volumes_whole() -> None:
+    volumes = _container(_pod(render()), "volumes")
+    assert volumes["command"] == ["/usr/local/bin/klaude-prepare-volumes"]
+    assert volumes["volumeMounts"] == [
+        {"name": "config", "mountPath": "/volumes/config"},
+        {"name": "workspace", "mountPath": "/volumes/workspace"},
+    ]
 
 
 def test_service_targets_the_api() -> None:
@@ -241,8 +292,8 @@ def test_one_port_for_api_and_metrics_is_refused() -> None:
     ("values", "name"),
     [
         ({}, "CLAUDE_CONFIG_DIR"),
-        ({}, "KLAUDE_WORKSPACE_DIR"),
-        ({}, "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"),
+        ({}, "KLAUDE_NAME"),
+        ({}, "KLAUDE_ANYTHING_ELSE"),
         ({}, "KLAUDE_MCP_SERVERS"),
         ({"git": {"authorName": "alice"}}, "GIT_COMMITTER_NAME"),
         ({"git": {"authorEmail": "alice@example.com"}}, "GIT_AUTHOR_EMAIL"),
@@ -257,6 +308,162 @@ def test_extra_env_cannot_override_what_the_chart_sets(values: dict[str, object]
 def test_extra_env_may_set_a_git_name_the_chart_leaves_unset() -> None:
     server = _container(_pod(render({"server": {"extraEnv": [{"name": "GH_TOKEN", "value": "x"}]}})), "server")
     assert server["env"][-1] == {"name": "GH_TOKEN", "value": "x"}
+
+
+# -- Docker --------------------------------------------------------------------------------
+
+
+def _docker(**values: object) -> dict[str, object]:
+    return {"docker": {"enabled": True, "acceptPrivileged": True, **values}}
+
+
+def _table(container: dict[str, Any]) -> list[tuple[str, str, str]]:
+    return [(m["name"], m.get("subPath", ""), m["mountPath"]) for m in container["volumeMounts"]]
+
+
+BLOCK = {"kind": "ephemeral", "size": "50Gi", "storageClass": "fast", "volumeMode": "Block"}
+
+
+def test_no_docker_by_default() -> None:
+    assert "docker" not in yaml.safe_dump_all(render()).lower()
+
+
+def test_the_docker_sidecar() -> None:
+    """tests/server/test_docker.py runs this script with these mounts, in this image."""
+    pod = _pod(render(_docker()))
+    # Not an init container: the server would not start without its image.
+    assert [c["name"] for c in pod["containers"]] == ["docker", "server"]
+    sidecar = _container(pod, "docker")
+    assert _table(sidecar) == list(DOCKER_MOUNTS)
+    image = CHART_VALUES["docker"]["image"]
+    assert sidecar == {
+        "name": "docker",
+        "image": f"docker:{image['tag']}@{image['digest']}",
+        "imagePullPolicy": "IfNotPresent",
+        "command": ["/bin/sh", "-c", (CHART / "files" / "dockerd.sh").read_text()],
+        "volumeMounts": sidecar["volumeMounts"],
+        "securityContext": {"privileged": True, "runAsUser": 0, "runAsGroup": 0, "runAsNonRoot": False},
+        "resources": {
+            "requests": {"cpu": "250m", "memory": "512Mi", "ephemeral-storage": "20Gi"},
+            "limits": {"memory": "4Gi"},
+        },
+    }
+
+
+def test_kubectl_takes_the_server_unless_told_otherwise() -> None:
+    def annotations(values: dict[str, object]) -> object:
+        (deployment,) = by_kind(render(values), "Deployment")
+        return deployment["spec"]["template"]["metadata"].get("annotations")
+
+    key = "kubectl.kubernetes.io/default-container"
+    assert annotations({}) is None
+    assert annotations({**_docker(), "podAnnotations": {"a": "1"}}) == {"a": "1", key: "server"}
+    assert annotations({**_docker(), "podAnnotations": {key: "docker"}}) == {key: "docker"}
+
+
+@pytest.mark.parametrize(
+    ("values", "requested"),
+    [
+        ({"storage": {"size": "5Gi"}}, "5Gi"),
+        ({"resources": None}, "20Gi"),
+        ({"resources": {"requests": {"ephemeral-storage": "1Gi"}}}, "1Gi"),
+        ({"resources": {"limits": {"ephemeral-storage": "30Gi"}}}, None),
+        ({"storage": {"kind": "ephemeral"}}, None),
+    ],
+)
+def test_docker_requests_the_node_disk_it_may_fill(values: dict[str, object], requested: str | None) -> None:
+    resources = _container(_pod(render(_docker(**values))), "docker")["resources"]
+    assert resources["requests"].get("ephemeral-storage") == requested
+
+
+def test_the_kubelet_leaves_the_docker_script_as_it_is() -> None:
+    """It expands $(NAME) and $$ in a command."""
+    script = (CHART / "files" / "dockerd.sh").read_text()
+    assert not re.search(r"\$\$|\$\([A-Za-z_.-][\w.-]*\)", script)
+
+
+def test_the_server_uses_the_docker_sidecar() -> None:
+    server = _container(_pod(render(_docker())), "server")
+    assert _env(server)["DOCKER_HOST"] == DOCKER_HOST
+    assert _table(server)[-1] == ("docker-run", "", "/run/klaude-docker")
+    assert "privileged" not in server["securityContext"]
+
+
+def test_docker_keeps_its_data_on_an_empty_dir() -> None:
+    volumes = _volumes(_docker(storage={"size": "5Gi"}))
+    assert volumes["docker-run"] == {"name": "docker-run", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}
+    assert volumes["docker-data"] == {"name": "docker-data", "emptyDir": {"sizeLimit": "5Gi"}}
+
+
+def test_docker_keeps_its_data_on_a_volume_of_its_own() -> None:
+    docs = render(_docker(storage={"kind": "ephemeral"}))
+    volumes = {v["name"]: v for v in _pod(docs)["volumes"]}
+    assert volumes["docker-data"]["ephemeral"]["volumeClaimTemplate"]["spec"] == {
+        "accessModes": ["ReadWriteOnce"],
+        "volumeMode": "Filesystem",
+        "resources": {"requests": {"storage": "20Gi"}},
+    }
+    assert _table(_container(_pod(docs), "docker")) == list(DOCKER_MOUNTS)
+    assert "docker-disk" not in [c["name"] for c in _pod(docs)["initContainers"]]
+
+
+def test_docker_formats_and_mounts_a_raw_volume() -> None:
+    pod = _pod(render(_docker(storage=BLOCK)))
+    assert [c["name"] for c in pod["initContainers"]] == ["volumes", "install", "docker-disk", "api"]
+    (volume,) = [v for v in pod["volumes"] if v["name"] == "docker-data"]
+    assert volume["ephemeral"]["volumeClaimTemplate"]["spec"] == {
+        "accessModes": ["ReadWriteOnce"],
+        "volumeMode": "Block",
+        "storageClassName": "fast",
+        "resources": {"requests": {"storage": "50Gi"}},
+    }
+    device = [{"name": "docker-data", "devicePath": DOCKER_DEVICE}]
+    disk = _container(pod, "docker-disk")
+    assert disk == {
+        "name": "docker-disk",
+        "image": _container(pod, "server")["image"],
+        "imagePullPolicy": "IfNotPresent",
+        "command": list(DOCKER_DISK_COMMAND),
+        "volumeDevices": device,
+        "securityContext": {
+            "runAsUser": 0,
+            "runAsGroup": 0,
+            "runAsNonRoot": False,
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+        },
+        "resources": CHART_VALUES["install"]["resources"],
+    }
+    sidecar = _container(pod, "docker")
+    assert sidecar["volumeDevices"] == device
+    assert _table(sidecar) == [mount for mount in DOCKER_MOUNTS if mount != DOCKER_DATA_MOUNT]
+
+
+@pytest.mark.parametrize("values", [{}, {"runtimeClassName": "isolated"}], ids=["no-runtime-class", "runtime-class"])
+def test_docker_needs_the_privilege_accepted(values: dict[str, object]) -> None:
+    """A RuntimeClass's name says nothing about whose kernel it runs on."""
+    error = render_error({**values, "docker": {"enabled": True}})
+    assert "docker.enabled runs a privileged container" in error
+    assert "Set docker.acceptPrivileged: true to accept that, and use a VM-isolated runtimeClassName." in error
+
+
+@pytest.mark.parametrize("storage", [{"storageClass": "fast"}, {"volumeMode": "Block"}])
+def test_refuses_docker_storage_settings_an_empty_dir_ignores(storage: dict[str, object]) -> None:
+    assert "need docker.storage.kind: ephemeral" in render_error(_docker(storage=storage))
+
+
+def test_extra_env_may_name_a_docker_host_only_without_the_sidecar() -> None:
+    extra = {"server": {"extraEnv": [{"name": "DOCKER_HOST", "value": "tcp://docker.example.com:2376"}]}}
+    assert "server.extraEnv must not set DOCKER_HOST" in render_error({**extra, **_docker()})
+    render(extra)
+
+
+def test_the_docker_client_and_daemon_are_one_version() -> None:
+    (client,) = re.findall(
+        r"^FROM docker:(\S+)-cli@sha256:\S+ AS docker$", (REPO_ROOT / "Dockerfile").read_text(), re.M
+    )
+    assert CHART_VALUES["docker"]["image"]["tag"] == f"{client}-dind"
 
 
 # -- A5: persistence -------------------------------------------------------------------
@@ -330,12 +537,6 @@ def test_an_existing_claim_on_a_disabled_volume_is_refused(volume: str) -> None:
     assert f"persistence.{volume}.existingClaim is set but persistence.{volume}.enabled is false" in error
 
 
-def test_the_workspace_volume_is_mounted_at_the_workspace_dir() -> None:
-    server = _mounts(_container(_pod(render({"server": {"workspaceDir": "Code/projects"}})), "server"))
-    assert server["workspace"]["mountPath"] == "/home/claude/Code/projects"
-    assert server["config"]["mountPath"] == "/home/claude"
-
-
 # -- A6: the environment contract ------------------------------------------------------------
 
 
@@ -367,6 +568,37 @@ def test_api_env() -> None:
         "KLAUDE_API_POD_IPS": {"fieldRef": {"fieldPath": "status.podIPs"}},
         "KLAUDE_API_ALLOWED_HOSTS": "t-klaude,t-klaude.default.svc,t-klaude.default.svc.cluster.local",
     }
+
+
+def test_the_api_reads_the_repositories_status_and_cannot_write_it() -> None:
+    api = _container(_pod(render({"repositories": [{"url": APP}]})), "api")
+    assert _env(api)["KLAUDE_API_REPOSITORY_STATUS_DIR"] == "/run/klaude/status"
+    assert _mounts(api)["run"] == {"name": "run", "mountPath": "/run/klaude", "readOnly": True}
+    assert "run" not in _mounts(_container(_pod(render()), "api"))
+
+
+def test_min_free_space() -> None:
+    server = _container(_pod(render({"server": {"minFreeSpace": "500Mi"}})), "server")
+    assert _env(server)["KLAUDE_MIN_FREE_SPACE"] == "500Mi"
+
+
+REPOSITORY = {"repositories": [{"url": "https://github.com/example/app.git"}]}
+
+
+@pytest.mark.parametrize("size", ["2Gi", "1Gi", "2147M", "0.5Gi", "2047Mi"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_refuses_a_min_free_space_the_workspace_can_never_have(size: str, enabled: bool) -> None:
+    volume = {"persistence": {"workspace": {"size": size, "enabled": enabled}}}
+    error = render_error({**REPOSITORY, **volume})
+    assert f"server.minFreeSpace (2Gi) must be less than persistence.workspace.size ({size})" in error
+    # Without repositories nothing checks the space.
+    render(volume)
+
+
+@pytest.mark.parametrize("workspace", [{"size": "2148M"}, {"size": "1Ti"}, {"size": "1Gi", "existingClaim": "mine"}])
+def test_takes_a_min_free_space_the_workspace_may_have(workspace: dict[str, object]) -> None:
+    """The chart does not know the size of a claim that is not its own."""
+    render({**REPOSITORY, "persistence": {"workspace": workspace}})
 
 
 def test_api_allowed_hosts_are_the_service_names_then_the_installer_hosts() -> None:
@@ -402,25 +634,113 @@ def test_api_allowed_hosts_omit_service_dot_namespace() -> None:
     assert f"{service['metadata']['name']}.ai" not in hosts
 
 
-def test_hostname_from_prefix_and_version() -> None:
-    pod = _pod(render({"server": {"hostnamePrefix": "h"}}))
-    assert pod["hostname"] == "h-" + CHART_VALUES["claudeCode"]["version"].replace(".", "-")
-    assert pod["hostname"] == "h-2-1-332"
+VERSION = CHART_VALUES["claudeCode"]["version"].replace(".", "-")
+
+
+@pytest.mark.parametrize(
+    ("name", "rendered"),
+    [
+        (None, "klaude"),
+        ("klaude-{version}", f"klaude-{VERSION}"),
+        ("{namespace}-{release}", "tools-r-1"),
+        ("a" * 63, "a" * 63),
+    ],
+)
+def test_one_name_for_the_machine_and_the_sessions(name: str | None, rendered: str) -> None:
+    pod = _pod(render({} if name is None else {"name": name}, release="r.1", namespace="tools"))
+    assert pod["hostname"] == rendered
+    assert _env(_container(pod, "server"))["KLAUDE_NAME"] == rendered
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("klaude-{node}", "{node} is not known when the chart is rendered; {version}, {release} and {namespace} are"),
+        ("{pod}", "{pod} is not known when the chart is rendered"),
+        ("klaude-{Version}", "{Version} is no placeholder; {version}, {release} and {namespace} are"),
+        ("{}", "{} is no placeholder"),
+        ("Klaude", '"Klaude" is no machine name'),
+        ("klaude-", '"klaude-" is no machine name'),
+        ("my klaude", '"my klaude" is no machine name'),
+        ("{release", '"{release" is no machine name'),
+        ("a" * 64, "at most 63 characters"),
+        ("a" * 58 + "-{version}", f"{'a' * 58}-{VERSION}"),
+    ],
+)
+def test_refuses_a_name_that_is_no_machine_name(name: str, reason: str) -> None:
+    assert reason in render_error({"name": name})
+
+
+def test_runtime_class() -> None:
+    assert _pod(render({"runtimeClassName": "isolated"}))["runtimeClassName"] == "isolated"
 
 
 def test_server_env_defaults() -> None:
     server = _container(_pod(render()), "server")
     assert server["env"] == [
         {"name": "CLAUDE_CONFIG_DIR", "value": "/home/claude/.claude"},
-        {"name": "KLAUDE_WORKSPACE_DIR", "value": "workspace"},
-        {"name": "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX", "value": "t-klaude"},
+        {"name": "KLAUDE_NAME", "value": "klaude"},
+        {"name": "KLAUDE_REPOSITORIES", "value": "[]"},
+        {"name": "KLAUDE_SESSIONS_PER_REPOSITORY", "value": "4"},
+        {"name": "KLAUDE_MIN_FREE_SPACE", "value": "2Gi"},
         {"name": "KLAUDE_MCP_SERVERS", "value": "{}"},
     ]
 
 
-def test_session_name_prefix() -> None:
-    server = _container(_pod(render({"server": {"sessionNamePrefix": "alice"}})), "server")
-    assert _env(server)["CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"] == "alice"
+APP = "https://github.com/example/app.git"
+
+
+def _repositories(values: dict[str, object]) -> tuple[str, list[dict[str, str]]]:
+    """KLAUDE_REPOSITORIES as rendered, and parsed."""
+    text = _env(_container(_pod(render(values)), "server"))["KLAUDE_REPOSITORIES"]
+    parsed: list[dict[str, str]] = json.loads(text)
+    return text, parsed
+
+
+def test_repositories_with_their_defaults_filled_in() -> None:
+    _, repositories = _repositories(
+        {
+            "setup": "make setup",
+            "repositories": [
+                {"url": APP},
+                {"url": "https://git.example.com:8443/example/docs/", "name": "handbook", "setup": "npm ci\n"},
+                {"url": "https://github.com/example/plain", "setup": ""},
+            ],
+        }
+    )
+    assert repositories == [
+        {"name": "app", "url": APP, "setup": "make setup"},
+        {"name": "handbook", "url": "https://git.example.com:8443/example/docs/", "setup": "npm ci\n"},
+        {"name": "plain", "url": "https://github.com/example/plain", "setup": ""},
+    ]
+
+
+def test_a_setup_script_reaches_the_server_as_written() -> None:
+    """Kubernetes expands $(VAR) and $$ in an environment value, so none may be left in it."""
+    script = "echo \"$(pwd)\" $$ '$HOME' \\$x <&1 >é\n"
+    text, (repository,) = _repositories({"repositories": [{"url": APP, "setup": script}]})
+    assert repository["setup"] == script
+    assert "$" not in text
+
+
+def test_refuses_two_repositories_of_one_name() -> None:
+    other = "https://git.example.com/other/app"
+    for second in ({"url": other}, {"url": "https://git.example.com/other/x", "name": "app"}):
+        error = render_error({"repositories": [{"url": APP}, second]})
+        assert f"{APP} and {second['url']} are both named" in error
+
+
+@pytest.mark.parametrize("last", ["~example", ".github", "a%20b", "a+b", "a" * 64, ".git"])
+def test_refuses_a_url_whose_last_part_is_no_folder_name(last: str) -> None:
+    url = f"https://github.com/example/{last}"
+    assert f"from {url}, is no folder name: set the repository's name" in render_error({"repositories": [{"url": url}]})
+    render({"repositories": [{"url": url, "name": "app"}]})
+
+
+@pytest.mark.parametrize("name", ["a..b", "a.", "a.lock"])
+def test_refuses_a_repository_name_git_cannot_record(name: str) -> None:
+    for repository in ({"url": f"https://github.com/example/{name}"}, {"url": APP, "name": name}):
+        assert f'git takes no name like "{name}"' in render_error({"repositories": [repository]})
 
 
 def test_mcp_servers_json() -> None:
@@ -457,7 +777,7 @@ def test_git_identity_token_and_extra_env_last() -> None:
     }
     server = _container(_pod(render(values)), "server")
     token = {"secretKeyRef": {"name": "gh", "key": "pat"}}
-    assert server["env"][4:] == [
+    assert server["env"][6:] == [
         {"name": "GIT_AUTHOR_NAME", "value": "Alice Example"},
         {"name": "GIT_COMMITTER_NAME", "value": "Alice Example"},
         {"name": "GIT_AUTHOR_EMAIL", "value": "alice@example.com"},
@@ -510,6 +830,51 @@ def test_network_policy_peers() -> None:
 
 def test_network_policy_disabled() -> None:
     assert not by_kind(render({"networkPolicy": {"enabled": False}}), "NetworkPolicy")
+
+
+# The example in values.yaml's comment.
+EGRESS = [
+    {
+        "to": [
+            {
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+            }
+        ],
+        "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+    },
+    {
+        "to": [
+            {
+                "ipBlock": {
+                    "cidr": "0.0.0.0/0",
+                    "except": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"],
+                }
+            }
+        ],
+        "ports": [{"protocol": "TCP", "port": 443}],
+    },
+]
+
+
+def test_network_policy_egress_is_exactly_the_rules() -> None:
+    (policy,) = by_kind(render({"networkPolicy": {"egress": EGRESS}}), "NetworkPolicy")
+    assert policy["spec"]["policyTypes"] == ["Ingress", "Egress"]
+    assert policy["spec"]["egress"] == EGRESS
+    assert policy["spec"]["ingress"] == []
+
+
+def test_the_egress_example_in_the_values_is_the_one_tested() -> None:
+    text = (CHART / "values.yaml").read_text()
+    (example,) = re.findall(r"^  #   egress:\n((?:  #     .*\n)+)", text, re.M)
+    assert yaml.safe_load(example.replace("  #", "")) == EGRESS
+    readme = re.findall(r"^networkPolicy:\n  egress:\n(?:    .*\n)+", (CHART / "README.md").read_text(), re.M)
+    assert [yaml.safe_load(block)["networkPolicy"]["egress"] for block in readme] == [EGRESS]
+
+
+def test_refuses_egress_rules_without_the_policy() -> None:
+    error = render_error({"networkPolicy": {"enabled": False, "egress": EGRESS}})
+    assert "networkPolicy.egress is set but networkPolicy.enabled is false" in error
 
 
 def test_pod_monitor() -> None:
@@ -574,3 +939,28 @@ def test_no_scheduling_extras_by_default() -> None:
     pod = _pod(render())
     assert "affinity" not in pod
     assert "priorityClassName" not in pod
+
+
+# -- NOTES.txt -----------------------------------------------------------------------------------
+
+
+def test_the_notes_name_each_repository_only_when_there_are_some() -> None:
+    urls = ["https://github.com/example/app.git", "https://github.com/example/docs.git"]
+    text = notes({"repositories": [{"url": urls[0]}, {"url": urls[1], "name": "handbook"}]})
+    assert re.findall(r"^  (\S+): sessions start in claude\.ai/code", text, re.M) == ["app", "handbook"]
+    assert "sessions start in" not in notes()
+
+
+def test_the_notes_warn_of_docker_only_when_it_is_on() -> None:
+    assert "docker" not in notes().lower()
+    on_the_node = notes(_docker(storage={"size": "5Gi"}))
+    assert "Docker is on: a privileged container runs in this pod" in on_the_node
+    assert "emptyDir of at most 5Gi" in on_the_node
+    on_a_volume = notes(_docker(storage={"kind": "ephemeral"}))
+    assert "Docker is on: a privileged container runs in this pod" in on_a_volume
+    assert "emptyDir" not in on_a_volume
+
+
+def test_the_notes_keep_the_sign_in() -> None:
+    assert "kubectl exec -it deploy/t-klaude -n default -c server -- claude auth login" in notes()
+    assert "WARNING: signing in also turns on Remote Control" in notes({"api": {"signIn": {"enabled": True}}})

@@ -47,7 +47,7 @@ jobs:
       - run: uv run --locked mypy
       # The control API on the host: no Docker, no network.
       - run: uv run --locked pytest -n auto tests/api
-      - run: shellcheck images/server/*.sh tests/server/*.sh tests/api/*.sh tests/chart/kind/*.sh .github/scripts/*.sh
+      - run: shellcheck images/server/*.sh charts/klaude/files/*.sh tests/server/*.sh tests/api/*.sh tests/chart/kind/*.sh .github/scripts/*.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
@@ -94,6 +94,7 @@ jobs:
       - run: uv run --locked pytest tests/server
         env:
           KLAUDE_SERVER_IMAGE: klaude-server:ci
+          KLAUDE_API_IMAGE: klaude-api:ci
       - run: sh tests/api/smoke.sh klaude-api:ci
       # The server image's install step fetches the chart's pinned Claude Code into the runner's temporary directory,
       # which the runner discards with the job (licence: see the header).
@@ -108,7 +109,8 @@ jobs:
 
   # The Helm chart: tests/chart (helm template assertions), `helm lint` and kubeconform for every ci/ values file,
   # chart-testing's lint, and, when the chart, the images or the install changed, an install on kind with both
-  # images built from this commit (tests/chart/kind/install.sh). Two legs: kind's default node image, and the chart's
+  # images built from this commit (tests/chart/kind/install.sh) and an upgrade from a published chart (upgrade.sh, on the
+  # first leg). Two legs: kind's default node image, and the chart's
   # kubeVersion floor (1.29, the first with native sidecars), where Kubernetes' own behaviour around a native sidecar
   # differs (a named Service targetPort, for one, resolves against init-container ports only from 1.33).
   chart:
@@ -211,6 +213,10 @@ jobs:
         run: |
           kind load docker-image klaude-server:kind klaude-api:kind --name chart
           sh tests/chart/kind/install.sh klaude-server:kind klaude-api:kind
+      # One leg is enough: what it checks is the chart's layout, not Kubernetes' own behaviour.
+      - name: Upgrade from the last chart with the old volume layout
+        if: steps.changed.outputs.install == 'true' && !matrix.floor
+        run: sh tests/chart/kind/upgrade.sh klaude-server:kind klaude-api:kind
 
   release:
     name: Release (semantic-release)

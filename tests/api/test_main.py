@@ -28,6 +28,7 @@ from klaude_api import (
     ENV_POD_IPS,
     ENV_PORT,
     ENV_READY_SCRIPT,
+    ENV_REPOSITORY_STATUS_DIR,
     ENV_SIGN_IN,
     ENV_SIGN_IN_EMAIL,
 )
@@ -287,7 +288,9 @@ def test_python_dash_i_serves_both_ports_and_exits_0_on_sigterm(tmp_path: Path) 
         # As the chart sets them: the pod's IPs (downward API) and the Service's names.
         ENV_POD_IPS: "192.0.2.7,2001:db8::7",
         ENV_ALLOWED_HOSTS: "klaude,klaude.ns.svc",
+        ENV_REPOSITORY_STATUS_DIR: str(tmp_path),
     }
+    (tmp_path / "app.json").write_text('{"ready": true, "kept": 2}')
     process = subprocess.Popen(
         [sys.executable, "-I", "-u", "-m", "klaude_api"],
         env=environ,
@@ -314,6 +317,8 @@ def test_python_dash_i_serves_both_ports_and_exits_0_on_sigterm(tmp_path: Path) 
         assert status == 200
         assert 'klaude_setup_ready{next_step="login"} 0\n' in text
         assert "klaude_setup_check_success 1\n" in text
+        assert 'klaude_repository_ready{repository="app"} 1\n' in text
+        assert 'klaude_kept_sessions{repository="app"} 2\n' in text
         assert get(metrics_port, "/healthz")[0] == 404
 
         # The kubelet's probes and a PodMonitor's scrape name the pod's IP; a client of the Service names it.

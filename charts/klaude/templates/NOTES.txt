@@ -24,6 +24,21 @@ This also turns on Remote Control for this server: the claude.ai account that ap
 everything the server can reach.
 {{- end }}
 
+In the Claude apps the machine should appear as {{ include "klaude.serverName" . }}
+{{- with include "klaude.repositoriesJson" . | fromJsonArray }}, with an entry for each repository:
+{{ range . }}
+  {{ .name }}: sessions start in claude.ai/code under {{ .name }}
+{{- end }}
+{{- else }}.{{ end }}
+{{- if .Values.docker.enabled }}
+
+Docker is on: a privileged container runs in this pod; on a runtime that shares the node's kernel, anyone who can use a
+session can take over the node.
+{{- if eq .Values.docker.storage.kind "emptyDir" }}
+Docker's data is on an emptyDir of at most {{ .Values.docker.storage.size }}: when it grows over that, the kubelet evicts the whole pod, the sessions included.
+{{- end }}
+{{- end }}
+
 Setup status (signed in or not):
 
   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ $fullname }} 8080:{{ .Values.service.port }}

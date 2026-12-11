@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, NoReturn, Protocol
 
 from klaude_api.metrics import metrics_routes
 from klaude_api.process import PipeLoginProcess
+from klaude_api.repository_status import DirectoryRepositoryStatusSource
 from klaude_api.routes import v1_routes
 from klaude_api.service import LoginService
 from klaude_api.settings import Settings, SettingsError
@@ -67,7 +68,8 @@ def main(environ: Mapping[str, str] | None = None, flags: IsolationFlags | None 
     and, ONLY when settings.sign_in is set, a LoginService spawning
     PipeLoginProcess.spawn(sign_in.claude_bin, email=..., claude_home=..., claude_config_dir=...);
     with sign-in off no service and no spawn callable exist. Serves the v1
-    routes on settings.port and the metrics route on settings.metrics_port,
+    routes on settings.port and the metrics route on settings.metrics_port
+    (with the repositories' metrics only when settings.repository_status_dir is set),
     both answering only a Host on loopback or in settings.allowed_hosts;
     an OSError from binding exits 2 with 'cannot listen (<type>)'.
     On SIGTERM: service.shutdown() when a service exists, then exit 0.
@@ -84,6 +86,11 @@ def main(environ: Mapping[str, str] | None = None, flags: IsolationFlags | None 
         sys.exit(_BAD_START)
 
     probe = ReadyScriptProbe(settings.ready_script, claude_config_dir=settings.claude_config_dir)
+    repositories = (
+        None
+        if settings.repository_status_dir is None
+        else DirectoryRepositoryStatusSource(settings.repository_status_dir)
+    )
     service: LoginService | None = None
     if settings.sign_in is not None:
         service = LoginService(
@@ -109,7 +116,7 @@ def main(environ: Mapping[str, str] | None = None, flags: IsolationFlags | None 
         serve(
             [
                 (Router(v1_routes(probe, service)), settings.port),
-                (Router(metrics_routes(probe)), settings.metrics_port),
+                (Router(metrics_routes(probe, repositories)), settings.metrics_port),
             ],
             allowed_hosts=settings.allowed_hosts,
             log=_log,

@@ -5,16 +5,28 @@ persistence:
     size: 1Gi
   workspace:
     size: 1Gi
+# Never cloned: the server stays signed out.
+repositories:
+  - url: https://github.com/example/app.git
 server:
-  tmpSize: 1Gi
+  minFreeSpace: 256Mi
   resources:
     requests:
       cpu: 100m
       memory: 256Mi
-      ephemeral-storage: 512Mi
     limits:
       memory: 2Gi
-      ephemeral-storage: 4Gi
+docker:
+  enabled: true
+  acceptPrivileged: true
+  storage:
+    size: 2Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 2Gi
 api:
   # A name clients would use besides the Service's own (install.sh checks the API answers it).
   allowedHosts:

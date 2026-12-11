@@ -22,6 +22,7 @@ from klaude_api import (
     ENV_POD_IPS,
     ENV_PORT,
     ENV_READY_SCRIPT,
+    ENV_REPOSITORY_STATUS_DIR,
     ENV_SIGN_IN,
     ENV_SIGN_IN_EMAIL,
 )
@@ -137,6 +138,8 @@ class Settings:
     sign_in: SignInSettings | None  # None: the sign-in routes are not registered
     # The Host names both listeners answer for besides loopback: the pod's IPs and the allowed hosts.
     allowed_hosts: HostAllowlist
+    # Absolute; where the server records each repository's status. None: no repository metrics.
+    repository_status_dir: Path | None
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> Settings:
@@ -160,4 +163,7 @@ class Settings:
             claude_config_dir=_absolute_path(environ, ENV_CLAUDE_CONFIG_DIR),
             sign_in=_sign_in(environ),
             allowed_hosts=_allowed_hosts(environ),
+            repository_status_dir=(
+                _absolute_path(environ, ENV_REPOSITORY_STATUS_DIR) if environ.get(ENV_REPOSITORY_STATUS_DIR) else None
+            ),
         )

@@ -1,0 +1,23 @@
+{
+  "disableAllHooks": false,
+  "hooks": {
+    "WorktreeCreate": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/bin/klaude-checkout create", "timeout": 600 }] }
+    ],
+    "WorktreeRemove": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/bin/klaude-checkout remove", "timeout": 120 }] }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/klaude-checkout prompt",
+            "timeout": 1860,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}

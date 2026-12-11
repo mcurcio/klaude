@@ -54,5 +54,5 @@ addopts = ["--import-mode=importlib", "--strict-markers"]
 timeout = 300
 markers = [
     "docker: needs a Docker daemon (builds or runs klaude's images)",
-    "network: reaches Claude Code's release site on the internet",
+    "network: reaches the internet: Claude Code's release site, or a tool's downloads",
 ]

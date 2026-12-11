@@ -123,20 +123,61 @@ own sign-in in front of the API.
 
 ## Metrics (`GET /metrics` on the metrics port)
 
-`text/plain; version=0.0.4` (the Prometheus text exposition). Each scrape runs the setup check once.
+`text/plain; version=0.0.4` (the Prometheus text exposition). Each scrape runs the setup check once, and reads what the server
+recorded last about each repository.
 
 ```
 # HELP klaude_setup_ready 1 when the server is signed in, its only setup step; next_step names the step still needed.
 # TYPE klaude_setup_ready gauge
-klaude_setup_ready{next_step="login"} 0
+klaude_setup_ready{next_step=""} 1
 # HELP klaude_setup_check_success 1 when the setup check ran and answered, 0 when it failed.
 # TYPE klaude_setup_check_success gauge
 klaude_setup_check_success 1
+# HELP klaude_repository_ready 1 when the repository's last clone, fetch, free space check or new session folder succeeded, 0 when it failed.
+# TYPE klaude_repository_ready gauge
+klaude_repository_ready{repository="app"} 1
+klaude_repository_ready{repository="handbook"} 0
+# HELP klaude_kept_sessions Ended sessions' work that is on no remote: folders with uncommitted changes, and branches or commits not pushed.
+# TYPE klaude_kept_sessions gauge
+klaude_kept_sessions{repository="app"} 2
+klaude_kept_sessions{repository="handbook"} 0
 ```
 
 - `klaude_setup_ready{next_step}`: one series. 1 with `next_step=""` when signed in; 0 with `next_step="login"`
   when not. Absent when the check failed.
 - `klaude_setup_check_success`: always present. 1 when the check answered, 0 when it failed.
+- `klaude_repository_ready{repository}`: one series for each repository. 1 when the last thing klaude did for it
+  succeeded: the clone, a fetch, the free space check, or making a session's folder. 0 when it failed.
+- `klaude_kept_sessions{repository}`: one series for each repository. The number of items of kept work: folders of ended
+  sessions that are not removed, branches and commits that are on no remote, and stashes. One session can leave several.
+  Absent while git cannot read the repository's shared clone: nobody can then say what is kept.
+
+The two repository metrics are the **last recorded state**. The server records it when it starts and when a session starts or
+ends, never on a timer, and counts the kept work also at each message in the standing session. So:
+
+- There is no sample for a repository until the server has first prepared it: not before the sign-in, nor while its first
+  clone runs. Without `repositories` neither metric exists. A record that is not readable gives no sample.
+- `klaude_repository_ready` stays 0 after you have fixed the cause, until the next session starts in that repository. An
+  outage shows only once a session has run into it.
+- The sessions run as the same user as klaude and can write these records. Do not base a security decision on them.
+
+The chart ships no alert rules. Two examples:
+
+```yaml
+groups:
+  - name: klaude
+    rules:
+      - alert: KlaudeRepositoryNotReady
+        expr: klaude_repository_ready == 0
+        for: 15m
+        annotations:
+          summary: "klaude cannot start sessions in {{ $labels.repository }}"
+      - alert: KlaudeKeptWork
+        expr: klaude_kept_sessions > 0
+        for: 1w
+        annotations:
+          summary: "Work in {{ $labels.repository }} has been on no remote for a week"
+```
 
 ## Logs
 

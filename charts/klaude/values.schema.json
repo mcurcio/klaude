@@ -10,6 +10,45 @@
     "fullnameOverride": {
       "type": "string"
     },
+    "name": {
+      "type": "string",
+      "description": "The server's name, a template: {version}, {release} and {namespace} are filled in. The result must be a DNS label",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "runtimeClassName": {
+      "type": "string"
+    },
+    "repositories": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "https, without credentials",
+            "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._~/%+-]+$"
+          },
+          "name": {
+            "type": "string",
+            "description": "A folder name; default: the last part of the URL without .git",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,62}$"
+          },
+          "setup": {
+            "type": "string",
+            "description": "A bash script that replaces the default setup; empty for none"
+          }
+        },
+        "required": [
+          "url"
+        ]
+      }
+    },
+    "setup": {
+      "type": "string",
+      "description": "The setup script of the repositories without one of their own"
+    },
     "clusterDomain": {
       "type": "string",
       "description": "The cluster's DNS domain, for the Service's fully qualified name",
@@ -83,20 +122,16 @@
             }
           }
         },
-        "sessionNamePrefix": {
-          "type": "string",
-          "maxLength": 64
+        "sessionsPerRepository": {
+          "type": "integer",
+          "description": "Open sessions per repository, besides the standing one",
+          "minimum": 1,
+          "maximum": 31
         },
-        "hostnamePrefix": {
+        "minFreeSpace": {
           "type": "string",
-          "description": "DNS label; the hostname is <prefix>-<version with dashes>",
-          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
-          "maxLength": 40
-        },
-        "workspaceDir": {
-          "type": "string",
-          "description": "Relative to the home; segments not starting with '.'",
-          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$"
+          "description": "Free space on the workspace volume below which new sessions are refused",
+          "pattern": "^[0-9]+(Mi|Gi|Ti)$"
         },
         "extraEnv": {
           "type": "array",
@@ -129,10 +164,109 @@
             ]
           }
         },
-        "tmpSize": {
-          "type": "string",
-          "description": "a Kubernetes quantity with a unit, e.g. 8Gi (a bare number would mean bytes)",
-          "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)$"
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "Kubernetes ResourceRequirements (requests and limits)"
+        }
+      }
+    },
+    "docker": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Docker for the sessions: a privileged sidecar, off by default",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "acceptPrivileged": {
+          "type": "boolean",
+          "description": "Required with enabled: on a runtime that shares the node's kernel, everyone who can use a session can take over the node"
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tag": {
+              "type": "string",
+              "minLength": 1
+            },
+            "digest": {
+              "type": "string",
+              "description": "sha256:<64 hex>; when set the image is pulled by digest",
+              "pattern": "^(sha256:[0-9a-f]{64})?$"
+            },
+            "pullPolicy": {
+              "type": "string",
+              "enum": [
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ]
+            }
+          }
+        },
+        "storage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "emptyDir",
+                "ephemeral"
+              ]
+            },
+            "size": {
+              "type": "string",
+              "description": "a Kubernetes quantity with a unit, e.g. 8Gi (a bare number would mean bytes)",
+              "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)$"
+            },
+            "storageClass": {
+              "type": "string",
+              "description": "kind ephemeral only; empty for the cluster's default"
+            },
+            "volumeMode": {
+              "type": "string",
+              "enum": [
+                "Filesystem",
+                "Block"
+              ],
+              "description": "Block: kind ephemeral only"
+            }
+          }
         },
         "resources": {
           "type": "object",
@@ -436,7 +570,7 @@
     "persistence": {
       "type": "object",
       "additionalProperties": false,
-      "description": "persistence.config (the home, with Claude Code's state) and persistence.workspace (the code), each its own volume",
+      "description": "persistence.config (the sign-in and Claude Code's state) and persistence.workspace (the home with the code), each its own volume",
       "properties": {
         "config": {
           "$ref": "#/definitions/volume"
@@ -473,6 +607,13 @@
         },
         "metricsFrom": {
           "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "egress": {
+          "type": "array",
+          "description": "NetworkPolicyEgressRule objects; empty leaves egress open",
           "items": {
             "type": "object"
           }

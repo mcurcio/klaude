@@ -5,6 +5,29 @@
 nameOverride: ""
 fullnameOverride: ""
 
+# The server's name: the machine name Remote Control shows (the pod's hostname), and the start of each standing session's
+# title ("klaude app"). A template: {version} (Claude Code's), {release} and {namespace} are filled in, dots as dashes,
+# for example "klaude-{version}". The result must be a DNS label: lower case, at most 63 characters.
+name: klaude
+
+# The pod's RuntimeClass, for example a VM-isolated runtime's. Empty: the cluster's default.
+runtimeClassName: ""
+
+# The repositories the sessions work on. Each gets an entry of its own in the Claude apps: every session started there
+# works in a folder of its own, on a branch of its own, from the newest default branch. Example:
+#   repositories:
+#     - url: https://github.com/example/app.git
+#     - url: https://github.com/example/docs.git
+#       name: handbook      # default: the last part of the URL, without .git
+#       setup: npm ci       # replaces the default setup below; "" for none
+# URLs are https, without credentials (see git.tokenSecret). Without repositories, one server's sessions share the
+# folder /home/claude/workspace.
+repositories: []
+
+# A bash script for the repositories without a setup of their own. It runs in a session's folder before the session's
+# first message, as the sessions' user, for at most 30 minutes. While it fails, messages are refused and run it again.
+setup: ""
+
 # The cluster's DNS domain, for the Service's fully qualified name (<service>.<namespace>.svc.<clusterDomain>).
 clusterDomain: cluster.local
 
@@ -30,30 +53,81 @@ server:
     # built: when you change repository or tag, set the matching digest, or "" to pull by tag.
     digest: ""
     pullPolicy: IfNotPresent
-  # The name Remote Control sessions carry (each spawned session is named <prefix>-...). Default: the release's
-  # full name.
-  sessionNamePrefix: ""
-  # When set, the pod's hostname (the machine name Remote Control shows) is <prefix>-<version>, the Claude Code
-  # version's dots as dashes, e.g. "claude-2-1-332". Default: the pod name.
-  hostnamePrefix: ""
-  # The sessions' working directory, relative to the home (/home/claude): the workspace volume is mounted there, and
-  # the server declares it trusted.
-  workspaceDir: workspace
+  # The sessions open at once in each repository, besides its standing one (1 to 31). An idle one counts until it is
+  # archived.
+  sessionsPerRepository: 4
+  # With less than this free on the workspace volume (Mi, Gi or Ti), new sessions in the repositories are refused, and the
+  # refusal names the largest folders. Open sessions go on. Must be less than persistence.workspace.size. It is the free space
+  # of the file system the volume is on: an emptyDir, a local-path volume and some network volumes show the whole disk's,
+  # and there it does not protect.
+  minFreeSpace: 2Gi
   # Extra environment for the server (Kubernetes EnvVar objects), e.g. keys an MCP server's headers reference.
   # The schema refuses CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and
-  # DISABLE_GROWTHBOOK: each one disables Remote Control.
+  # DISABLE_GROWTHBOOK: each one disables Remote Control. Names that start with KLAUDE_ are the chart's.
   extraEnv: []
-  # The size cap of the server's /tmp (an emptyDir on the node's disk).
-  tmpSize: 8Gi
+  # One container runs every server and session, so its memory limit holds for all together, and going over it can end them
+  # all. Plan about 160 MB for each repository (its server and its standing session), 96 MB for each open session that is
+  # idle, and 0.5 to 1 GiB for each that works. The 4Gi below suits one or two repositories. Twelve of them, idle, use
+  # about 2 GiB: with 16Gi, that leaves room for some 12 to 14 sessions at work, though sessionsPerRepository allows 48.
+  # Raise the requests with the limits: they are what the scheduler keeps for the pod, and a pod above its memory request is
+  # among the first to go when its node runs short.
   resources:
     requests:
       cpu: 250m
       memory: 1Gi
-      ephemeral-storage: 4Gi
     limits:
       cpu: "2"
       memory: 4Gi
-      ephemeral-storage: 10Gi
+
+# Docker for the sessions: dockerd in a sidecar of the pod, for the `docker` command (with buildx and compose) in the
+# server image.
+#
+# It is a privileged container, and whoever can use a session can use it: `docker run --privileged` makes them root in
+# it. On a runtime that shares the node's kernel that is root on the node. A VM-isolated runtimeClassName confines it to the
+# pod's VM. The chart cannot tell which kind a RuntimeClass is, so enabled needs acceptPrivileged: true as well. A namespace
+# that enforces Pod Security needs the `privileged` level.
+#
+# `docker run -v` mounts paths of the sidecar: it has the workspace volume (the home) and /tmp at the server's own paths, and
+# never the config volume, so not the sign-in. Root in a container is the sessions' user outside it: what a container
+# writes to a session's folder belongs to the session. (For the same reason `docker run -u 10001` cannot write there: run as
+# the image's root.) Where the kernel has no user namespaces, such files belong to root; the sidecar's log says so.
+#
+# Images, containers and Docker's volumes are lost when the pod restarts. A port a container publishes opens in the pod's
+# network: sessions reach it on localhost; api.port and metrics.port are taken. When Docker is down, or its image cannot be
+# pulled, sessions go on without it, but the pod is not Ready: `helm --wait` and alerts on availability see that.
+docker:
+  enabled: false
+  acceptPrivileged: false
+  # The official docker:dind image. Keep its version that of the `docker` command in the server image.
+  image:
+    repository: docker
+    tag: 29.10.2-dind
+    digest: "sha256:ea4198646b458d9ba65d6d44df09d10552b16f0daf72d19444efbaa0f1c5728e"
+    pullPolicy: IfNotPresent
+  # Where Docker keeps images, containers and its volumes.
+  storage:
+    # emptyDir: the node's own disk, shared with everything that runs there. The Docker container requests size of it as
+    #   ephemeral-storage, so the pod needs a node with that much to spare; set that request in docker.resources to change
+    #   it. When it grows over size, the kubelet evicts the whole pod, the sessions included; an ephemeral-storage limit of
+    #   the pod's containers must count it too.
+    # ephemeral: a volume of its own from storageClass, made and deleted with the pod. When it is full, Docker says "no
+    #   space left", and nothing else happens.
+    kind: emptyDir
+    size: 20Gi
+    # ephemeral only. Empty: the cluster's default.
+    storageClass: ""
+    # ephemeral only. Filesystem, or Block: the pod formats the raw volume itself. Block is for VM-isolated runtimes that
+    # share ordinary volumes with the VM through a file system Docker's overlayfs refuses.
+    volumeMode: Filesystem
+  # For Docker and everything that runs in it, together. Going over the memory limit can restart Docker. Some VM-isolated
+  # runtimes resize the VM for each container in start order: there, keep the memory limits from shrinking (install.resources,
+  # api.resources, then these, then server.resources).
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 4Gi
 
 # Git for the sessions.
 git:
@@ -118,7 +192,7 @@ api:
       # A sign-in runs the Claude Code CLI inside this container.
       memory: 1Gi
 
-# The install step (the init container that downloads Claude Code).
+# The init containers: the one that downloads Claude Code, and those that prepare the volumes.
 install:
   resources:
     requests:
@@ -127,7 +201,9 @@ install:
     limits:
       memory: 256Mi
 
-# The API's Prometheus metrics, on their own port: klaude_setup_ready{next_step} and klaude_setup_check_success.
+# The API's Prometheus metrics, on their own port: klaude_setup_ready{next_step} and klaude_setup_check_success; with
+# repositories also klaude_repository_ready{repository} (0 after a failed clone, fetch or free space check) and
+# klaude_kept_sessions{repository} (ended sessions' work that is on no remote).
 metrics:
   port: 9090
   # A Prometheus Operator PodMonitor (needs its CRD). With networkPolicy.enabled, also admit your Prometheus in
@@ -142,7 +218,8 @@ service:
   type: ClusterIP
   port: 80
 
-# The server's two volumes, each configured on its own: config is the home, workspace the code inside it.
+# The server's two volumes, each configured on its own: config is the sign-in and Claude Code's settings, workspace the
+# home with the code.
 #
 # Each volume: with enabled, the chart mounts existingClaim, or creates a PVC (<fullname>-config,
 # <fullname>-workspace) of size, kept when the release is uninstalled; size can only grow after install (on a
@@ -150,10 +227,9 @@ service:
 # accessModes are fixed at install: to change them, move the data to a new claim and set existingClaim. Without
 # enabled, the volume is an emptyDir: its data lasts only as long as the pod.
 persistence:
-  # The home, /home/claude: Claude Code's state in ~/.claude (CLAUDE_CONFIG_DIR: the sign-in, settings,
-  # .claude.json, MCP servers and the sessions' history), and whatever else the sessions keep in the home (dotfiles
-  # such as ~/.gitconfig, tool caches). Mounted in the server, and in the API, read-only unless api.signIn.enabled.
-  # Claude Code deletes session transcripts older than its cleanupPeriodDays setting (30 days by default).
+  # Claude Code's state, /home/claude/.claude (CLAUDE_CONFIG_DIR): the sign-in, settings, .claude.json and MCP servers,
+  # but not its folders that grow (the sessions' history, uploads), which are on the workspace volume, so full code
+  # storage cannot break the sign-in. Mounted in the server, and in the API, read-only unless api.signIn.enabled.
   config:
     enabled: true
     existingClaim: ""
@@ -161,8 +237,9 @@ persistence:
     storageClass: ""
     accessModes:
       - ReadWriteOnce
-  # The sessions' code: mounted at /home/claude/<server.workspaceDir>, inside the home, in the server only. Two
-  # existing ReadWriteOnce claims must be attachable on the same node.
+  # The rest of the home, /home/claude: the code in ~/workspace, dotfiles and tool caches, the sessions' history (Claude
+  # Code deletes transcripts older than its cleanupPeriodDays setting, 30 days by default) and the server's /tmp, which is
+  # emptied at each start. Those last two are in ~/.klaude, which must not be deleted. In the server only. Two existing ReadWriteOnce claims must be attachable on the same node.
   workspace:
     enabled: true
     existingClaim: ""
@@ -171,14 +248,32 @@ persistence:
     accessModes:
       - ReadWriteOnce
 
-# A NetworkPolicy for the pod's ingress (egress is not restricted: the server reaches Anthropic, git hosts and
-# its MCP servers). With both lists empty, nothing reaches the pod.
+# A NetworkPolicy for the pod. With apiFrom and metricsFrom empty, nothing reaches it.
 networkPolicy:
   enabled: true
   # Peers (NetworkPolicyPeer objects) admitted to the API port, e.g. your authenticating proxy.
   apiFrom: []
   # Peers admitted to the metrics port, e.g. your Prometheus.
   metricsFrom: []
+  # What the pod may reach (NetworkPolicyEgressRule objects). Empty: everything. With any rule, only what the rules name,
+  # and the server needs Anthropic, the git hosts and its MCP servers. A NetworkPolicy matches addresses, never host
+  # names. Example, the cluster's DNS, and HTTPS to the internet but not to private networks (an MCP server in one of those
+  # then needs a rule of its own). Adapt it: the labels are those most clusters give their DNS, and `except` must cover your
+  # cluster's own pod, service and node ranges.
+  #   egress:
+  #     - to:
+  #         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+  #           podSelector: { matchLabels: { k8s-app: kube-dns } }
+  #       ports:
+  #         - { protocol: UDP, port: 53 }
+  #         - { protocol: TCP, port: 53 }
+  #     - to:
+  #         - ipBlock:
+  #             cidr: 0.0.0.0/0
+  #             except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10]
+  #       ports:
+  #         - { protocol: TCP, port: 443 }
+  egress: []
 
 # Annotations on the Deployment, e.g. a reloader's, so a rotated Secret rolls the pod.
 deploymentAnnotations: {}

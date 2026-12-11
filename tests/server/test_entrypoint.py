@@ -12,17 +12,27 @@ from pathlib import Path
 
 import pytest
 
-from tests.server.conftest import CLAUDE_DIR, CONFIG_DIR, HOME, run, write_executable
+from tests.server.conftest import (
+    CLAUDE_DIR,
+    CONFIG_DIR,
+    HOME,
+    RUN_VOLUME,
+    WRITES,
+    PodVolumes,
+    run,
+    wait_until,
+    write_executable,
+)
 
 pytestmark = pytest.mark.docker
 
-WORKSPACE = "projects/work"
-PREFIX = "test-server"
-BASE_ENV = {"KLAUDE_WORKSPACE_DIR": WORKSPACE, "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX": PREFIX}
+WORKSPACE = "workspace"
+NAME = "test-server"
+BASE_ENV = {"KLAUDE_NAME": NAME}
 CREDENTIALS = {"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}}
 WAITING_FOR_LOGIN = "klaude-entrypoint: waiting for setup (next step: login)"
 SETUP_COMPLETE = "klaude-entrypoint: setup complete"
-REMOTE_CONTROL = ["remote-control", "--name", PREFIX]
+REMOTE_CONTROL = ["remote-control", "--name", NAME]
 CONFIG = f"{CONFIG_DIR}/.claude.json"
 # What Claude Code saves when someone accepts its two prompts: workspace trust and "Enable Remote Control?".
 TRUSTED = {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}}
@@ -30,16 +40,6 @@ ANSWERED = {"remoteDialogSeen": True, "projects": TRUSTED}
 
 # One recorded call of the stub: its working directory and its arguments.
 type Call = tuple[str, list[str]]
-
-
-def wait_until[T](probe: Callable[[], T | None], timeout: float) -> T | None:
-    """Poll probe until it returns a value other than None, or the timeout passes."""
-    deadline = time.monotonic() + timeout
-    while True:
-        value = probe()
-        if value is not None or time.monotonic() >= deadline:
-            return value
-        time.sleep(0.1)
 
 
 class Server:
@@ -50,6 +50,8 @@ class Server:
     ) -> None:
         self.name = f"klaude-server-test-{uuid.uuid4().hex[:12]}"
         command = ["docker", "run", "-d", "--name", self.name, "-v", f"{claude_dir}:{CLAUDE_DIR}:ro", *extra]
+        if not any("/run/klaude" in option for option in extra):
+            command += RUN_VOLUME
         for name, value in env.items():
             command += ["-e", f"{name}={value}"]
         command += [image, "sh", "-c", f"set -e\n{setup}\nexec klaude-entrypoint"]
@@ -90,6 +92,11 @@ class Server:
     def logs(self) -> str:
         result = subprocess.run(["docker", "logs", self.name], capture_output=True, text=True, timeout=60, check=True)
         return result.stdout + result.stderr
+
+    def exit_status(self) -> int:
+        """Waits until the container has ended."""
+        waited = subprocess.run(["docker", "wait", self.name], capture_output=True, text=True, timeout=20, check=True)
+        return int(waited.stdout)
 
     def running(self) -> bool:
         result = subprocess.run(
@@ -312,19 +319,49 @@ def test_entrypoint_stops_on_a_config_it_cannot_read(start_server: StartServer, 
         assert member.read().decode() == content
 
 
-def test_entrypoint_runs_on_the_charts_two_volumes(start_server: StartServer) -> None:
-    """The home and the workspace inside it as separate mounts, as the chart lays them out (a fresh config volume
-    has no config directory yet): the sign-in is read from and the answers written to CLAUDE_CONFIG_DIR on the
-    home's volume, and the server runs in the workspace volume."""
-    mounts = ("--tmpfs", f"{HOME}:uid=10001,gid=10001", "--tmpfs", f"{HOME}/{WORKSPACE}:uid=10001,gid=10001")
-    server = start_server(setup=SIGN_IN, extra=mounts)
+def test_entrypoint_runs_on_the_charts_volumes(start_server: StartServer, pod_volumes: PodVolumes) -> None:
+    """The volumes as the chart lays them out, below a read-only root: the sign-in is read from and the answers written
+    to the config volume, and the server runs in the workspace volume."""
+    server = start_server(setup=SIGN_IN, extra=pod_volumes.server_options())
 
     assert started(server) == (f"{HOME}/{WORKSPACE}", REMOTE_CONTROL)
 
     assert server.read_json(CONFIG) == ANSWERED
     assert server.sh(f"test -e {HOME}/.claude.json").returncode != 0
-    mounted = server.sh(f"grep -c -e ' {HOME} ' -e ' {HOME}/{WORKSPACE} ' /proc/mounts")
-    assert mounted.stdout.strip() == "2", mounted.stdout
+
+
+def test_what_a_session_installed_is_for_the_sessions_alone(start_server: StartServer) -> None:
+    tools = f"{HOME}/.local/bin"
+    broken = f"mkdir -p {tools} && printf '#!/bin/sh\\nexit 1\\n' >{tools}/jq && chmod +x {tools}/jq"
+    # The stand-in for Claude Code needs the image's jq itself.
+    server = start_server(setup=f"{SIGN_IN}\n{broken}")
+
+    assert wait_until(lambda: server.sh("pgrep -f 'sleep 3600'").stdout or None, 20), server.logs()
+
+    assert f":{tools}:" in server.server_env()["PATH"]
+
+
+def test_tmp_is_emptied_at_the_start(start_server: StartServer) -> None:
+    """It is on a volume, so it outlives the container. A read-only directory in it is no obstacle."""
+    server = start_server(
+        setup=f"{SIGN_IN}\nmkdir -p /tmp/a/b && touch /tmp/a/b/c /tmp/.d && chmod a-w /tmp/a/b /tmp/a"
+    )
+
+    started(server)
+
+    assert server.sh("ls -A /tmp").stdout == ""
+
+
+def test_a_tmp_that_is_gone_is_named(server_image: str, stub_claude_dir: Path) -> None:
+    """The kubelet makes a mount's missing folder again, as root's."""
+    extra = ("--mount", "type=tmpfs,dst=/tmp,tmpfs-mode=0755", *RUN_VOLUME)
+
+    result = run(
+        server_image, "klaude-entrypoint", env=BASE_ENV, volumes={stub_claude_dir: f"{CLAUDE_DIR}:ro"}, extra=extra
+    )
+
+    assert result.returncode == 1
+    assert "Its folder on the workspace volume, ~/.klaude, may have been deleted" in result.stderr
 
 
 # A klaude-ready stand-in on the stub directory (first on the image's PATH): `login` until $CLAUDE_CONFIG_DIR/fail
@@ -437,17 +474,230 @@ def test_entrypoint_sets_no_git_helper_without_a_token(start_server: StartServer
     assert helpers.stdout == ""
 
 
+# -- one server per repository -----------------------------------------------------------------------------------------
+
+
+LIMITS = {"KLAUDE_SESSIONS_PER_REPOSITORY": "4", "KLAUDE_MIN_FREE_SPACE": "2Gi"}
+
+
+def repositories(*names: str) -> dict[str, str]:
+    """The environment for these repositories, whose origins are at $HOME/origins."""
+    entries = [{"name": name, "url": f"file://{HOME}/origins/{name}.git", "setup": ""} for name in names]
+    return {**BASE_ENV, "KLAUDE_REPOSITORIES": json.dumps(entries), **LIMITS}
+
+
+ORIGINS = f"""{SIGN_IN}
+export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@example.com GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@example.com
+for name in app docs; do
+    git init -q -b main {HOME}/origins/$name.git
+    git -C {HOME}/origins/$name.git commit -q --allow-empty -m one
+done"""
+
+
+def served(server: Server, *names: str) -> None:
+    """Waits until each repository's server runs, with its own arguments and folder."""
+    expected = [
+        (
+            f"{HOME}/{WORKSPACE}/{name}",
+            [
+                *("remote-control", "--name", f"{NAME} {name}", "--spawn", "worktree", "--capacity", "5"),
+                *("--settings", "/usr/local/share/klaude/claude-settings.json"),
+            ],
+        )
+        for name in sorted(names)
+    ]
+    assert wait_until(lambda: True if sorted(server.calls()) == expected else None, timeout=20), server.logs()
+
+
+def test_each_repository_gets_a_server_and_a_clone(start_server: StartServer) -> None:
+    server = start_server(env=repositories("app", "docs"), setup=ORIGINS)
+
+    served(server, "app", "docs")
+
+    for name in ("app", "docs"):
+        clone = f"{HOME}/{WORKSPACE}/.repositories/{name}.git"
+        assert server.sh(f"git -C {clone} rev-parse refs/remotes/origin/HEAD").returncode == 0
+
+
+def test_a_failed_clone_is_logged_and_stops_no_server(start_server: StartServer) -> None:
+    server = start_server(env=repositories("gone", "docs"), setup=ORIGINS)
+
+    served(server, "gone", "docs")
+
+    assert "gone: klaude: could not clone the repository: " in server.logs()
+
+
+def test_the_locks_a_killed_git_left_are_gone_after_a_restart(start_server: StartServer) -> None:
+    server = start_server(env=repositories("app"), setup=ORIGINS)
+    served(server, "app")
+    clone = f"{HOME}/{WORKSPACE}/.repositories/app.git"
+    left = " ".join(f"{clone}/{file}.lock" for file in ("config", "HEAD", "packed-refs", "refs/remotes/origin/main"))
+    assert server.sh(f"touch {left} && rm {HOME}/calls.log").returncode == 0
+
+    subprocess.run(["docker", "restart", "-t", "15", server.name], capture_output=True, timeout=60, check=True)
+
+    served(server, "app")
+    assert "could not" not in server.logs()
+    assert server.sh(f"find {clone} -name '*.lock'").stdout == ""
+    assert server.sh(f"git -C {clone} config remote.origin.url").stdout == f"file://{HOME}/origins/app.git\n"
+
+
+# A stand-in for git, first on the scripts' PATH: how many fetch at once goes to ~/at-once, and "slow" never ends.
+COUNTING_GIT = f"""#!/bin/bash
+[[ " $* " == *" fetch "* ]] || exec /usr/bin/git "$@"
+mkdir -p {HOME}/running && touch {HOME}/running/$$
+ls {HOME}/running | wc -l >>{HOME}/at-once
+[[ $* != */slow.git* ]] || exec sleep 600
+sleep 1
+/usr/bin/git "$@"
+status=$?
+rm {HOME}/running/$$
+exit "$status"
+"""
+
+
+@pytest.fixture
+def counting_git(tmp_path: Path) -> tuple[str, ...]:
+    """`docker run` options that put COUNTING_GIT into the container."""
+    git = write_executable(tmp_path / "counting" / "git", COUNTING_GIT)
+    return ("-v", f"{git}:/usr/local/bin/git:ro")
+
+
+def test_at_most_three_first_clones_run_at_once(start_server: StartServer, counting_git: tuple[str, ...]) -> None:
+    names = ("app", "docs", "c", "d", "e", "f")
+    setup = ORIGINS.replace("app docs", " ".join(names))
+    server = start_server(env=repositories(*names), setup=setup, extra=counting_git)
+
+    served(server, *names)
+
+    at_once = [int(line) for line in server.sh(f"cat {HOME}/at-once").stdout.split()]
+    assert len(at_once) == 6
+    assert max(at_once) == 3
+
+
+def test_a_clone_that_hangs_delays_no_other_server(start_server: StartServer, counting_git: tuple[str, ...]) -> None:
+    others = ("app", "docs", "c", "d", "e")
+    setup = ORIGINS.replace("app docs", " ".join(("slow", *others)))
+    server = start_server(env=repositories("slow", *others), setup=setup, extra=counting_git)
+
+    served(server, *others)
+
+    assert server.sh(f"test -d {HOME}/{WORKSPACE}/.repositories/slow.git.partial").returncode == 0
+
+
+def test_a_repository_with_a_clone_waits_for_no_turn(start_server: StartServer, counting_git: tuple[str, ...]) -> None:
+    hanging = ("a.slow", "b.slow", "c.slow")
+    setup = ORIGINS.replace("app docs", " ".join(("app", *hanging)))
+    setup += f"\ngit clone -q --bare {HOME}/origins/app.git {HOME}/{WORKSPACE}/.repositories/app.git"
+    server = start_server(env=repositories(*hanging, "app"), setup=setup, extra=counting_git)
+
+    served(server, "app")
+
+
+def test_sigterm_stops_every_server_at_once(start_server: StartServer, pod_volumes: PodVolumes) -> None:
+    server = start_server(env=repositories("app", "docs"), setup=ORIGINS, extra=pod_volumes.server_options())
+    served(server, "app", "docs")
+
+    begun = time.monotonic()
+    subprocess.run(["docker", "stop", "-t", "15", server.name], capture_output=True, timeout=60, check=True)
+
+    assert time.monotonic() - begun < 5
+    assert server.exit_status() == 0
+    assert "server ended" not in server.logs()
+    left = run(pod_volumes.image, "ls", "/run/klaude", env={}, volumes={}, extra=pod_volumes.server_options())
+    assert "stopping" in left.stdout.split()
+
+
+def test_a_server_that_does_not_stop_is_killed(start_server: StartServer, stub_claude_dir: Path) -> None:
+    stubborn = "#!/bin/bash\ntrap '' TERM\necho running >&2\nwhile :; do sleep 1; done\n"
+    write_executable(stub_claude_dir / "bin" / "claude", stubborn)
+    # With 2 seconds for the entrypoint's 20.
+    copy = f"{HOME}/impatient"
+    impatient = f"sed 's/^stop_limit=20$/stop_limit=2/' /usr/local/bin/klaude-entrypoint >{copy}\n"
+    server = start_server(setup=f"{SIGN_IN}\n{impatient}grep -qx stop_limit=2 {copy}\nexec bash {copy}")
+    assert wait_until(lambda: True if "klaude: running" in server.logs() else None, timeout=20), server.logs()
+
+    subprocess.run(["docker", "stop", "-t", "15", server.name], capture_output=True, timeout=60, check=True)
+
+    assert server.exit_status() == 0
+
+
+@pytest.mark.parametrize(("signal", "status"), [("KILL", 137), ("TERM", 143)])
+def test_the_first_server_to_end_ends_the_container(start_server: StartServer, signal: str, status: int) -> None:
+    server = start_server(env=repositories("app", "docs"), setup=ORIGINS)
+    served(server, "app", "docs")
+
+    find = (
+        "for p in /proc/[0-9]*; do"
+        f' [ "$(readlink $p/cwd)" = {HOME}/{WORKSPACE}/docs ] && grep -q "^sleep" $p/comm && basename $p; done'
+    )
+    assert server.sh(f"kill -{signal} $({find} || true)").returncode == 0
+
+    assert server.exit_status() == status
+    assert f"docs: server ended (exit {status}); restarting the container" in server.logs()
+
+
+def test_a_server_that_ends_well_still_restarts_the_container(start_server: StartServer, stub_claude_dir: Path) -> None:
+    """Its last words reach the log, each line with the repository's name."""
+    script = "#!/bin/sh\necho 'on stdout'\necho 'on stderr' >&2\n"
+    write_executable(stub_claude_dir / "bin" / "claude", script)
+    server = start_server(setup=SIGN_IN)
+
+    assert server.exit_status() == 1
+    logs = server.logs().splitlines()
+    for line in ("on stdout", "on stderr", "server ended (exit 0); restarting the container"):
+        assert f"klaude: {line}" in logs
+
+
+def test_every_writer_puts_whole_lines_in_the_log(server_image: str, stub_claude_dir: Path) -> None:
+    """They share it: a write that ends inside a line can have another writer's line after it."""
+    script = """#!/bin/sh
+echo 'on stdout'
+seq -f 'app: session %g started' 2000 >/run/klaude/log
+printf 'on stderr\\nlast words' >&2
+"""
+    write_executable(stub_claude_dir / "bin" / "claude", script)
+    command = f"{SIGN_IN} && exec python3 -c {shlex.quote(WRITES)} klaude-entrypoint"
+
+    result = run(
+        server_image, "sh", "-c", command, env=BASE_ENV, volumes={stub_claude_dir: CLAUDE_DIR}, extra=RUN_VOLUME
+    )
+
+    assert result.returncode == 1, result.stderr
+    writes = json.loads(result.stdout)
+    assert [write for write in writes if not write.endswith("\n")] == []
+    lines = "".join(writes).splitlines()
+    for line in ("on stdout", "on stderr", "last words", "server ended (exit 0); restarting the container"):
+        assert f"klaude: {line}" in lines
+    assert lines.count("app: session 2000 started") == 1
+
+
+def test_the_hooks_lines_reach_the_log(start_server: StartServer) -> None:
+    server = start_server(setup=SIGN_IN)
+    started(server)
+
+    server.sh("echo 'app: session 1 started' >/run/klaude/log")
+
+    assert wait_until(lambda: True if "app: session 1 started" in server.logs().splitlines() else None, timeout=5)
+
+
+ONE_REPOSITORY = repositories("app")
 INVALID_ENV = {
-    "prefix unset": ({"KLAUDE_WORKSPACE_DIR": WORKSPACE}, "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"),
-    "prefix empty": ({**BASE_ENV, "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX": ""}, "CLAUDE_REMOTE_CONTROL_SESSION"),
-    "workspace unset": ({"CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX": PREFIX}, "KLAUDE_WORKSPACE_DIR"),
-    "workspace empty": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": ""}, "KLAUDE_WORKSPACE_DIR"),
-    "workspace escapes home": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "../x"}, "KLAUDE_WORKSPACE_DIR"),
-    "workspace with a dot segment": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "a/../b"}, "KLAUDE_WORKSPACE_DIR"),
-    "workspace absolute": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "/workspace"}, "KLAUDE_WORKSPACE_DIR"),
-    "workspace trailing slash": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "workspace/"}, "KLAUDE_WORKSPACE_DIR"),
-    "workspace empty segment": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "a//b"}, "KLAUDE_WORKSPACE_DIR"),
-    "workspace newline": ({**BASE_ENV, "KLAUDE_WORKSPACE_DIR": "a\nb"}, "KLAUDE_WORKSPACE_DIR"),
+    "name unset": ({}, "KLAUDE_NAME"),
+    "name empty": ({"KLAUDE_NAME": ""}, "KLAUDE_NAME"),
+    "repositories not json": ({**BASE_ENV, "KLAUDE_REPOSITORIES": "["}, "KLAUDE_REPOSITORIES"),
+    "repositories an object": ({**BASE_ENV, "KLAUDE_REPOSITORIES": "{}"}, "KLAUDE_REPOSITORIES"),
+    "a repository that climbs": (repositories("../app"), "KLAUDE_REPOSITORIES"),
+    "a repository with a newline": (repositories("app\nb"), "KLAUDE_REPOSITORIES"),
+    "two repositories of one name": (repositories("app", "app"), "KLAUDE_REPOSITORIES"),
+    "a repository without a url": ({**ONE_REPOSITORY, "KLAUDE_REPOSITORIES": '[{"name": "a"}]'}, "KLAUDE_REPOSITORIES"),
+    "sessions unset": ({**ONE_REPOSITORY, "KLAUDE_SESSIONS_PER_REPOSITORY": ""}, "KLAUDE_SESSIONS_PER_REPOSITORY"),
+    "sessions no number": (
+        {**ONE_REPOSITORY, "KLAUDE_SESSIONS_PER_REPOSITORY": "4x"},
+        "KLAUDE_SESSIONS_PER_REPOSITORY",
+    ),
+    "free space unset": ({**ONE_REPOSITORY, "KLAUDE_MIN_FREE_SPACE": ""}, "KLAUDE_MIN_FREE_SPACE"),
+    "free space without a unit": ({**ONE_REPOSITORY, "KLAUDE_MIN_FREE_SPACE": "2"}, "KLAUDE_MIN_FREE_SPACE"),
     "home relative": ({**BASE_ENV, "HOME": "home"}, "HOME"),
     "config dir relative": ({**BASE_ENV, "CLAUDE_CONFIG_DIR": ".claude"}, "CLAUDE_CONFIG_DIR"),
     "mcp servers a list": ({**BASE_ENV, "KLAUDE_MCP_SERVERS": "[]"}, "KLAUDE_MCP_SERVERS"),

@@ -6,9 +6,9 @@
 # Installs the chart with tests/chart/kind/values.yaml and checks, while the server is signed out:
 #   - the pod becomes Ready (readiness is the API serving, not the sign-in; the kubelet's probe names the pod's IP as
 #     its Host, which the API's Host allowlist must take);
-#   - both volumes' PVCs (config and workspace) are Bound, and the server has the config volume at the home (with
-#     CLAUDE_CONFIG_DIR in it) and the workspace volume at the workspace, two separate mounts; the API has the config
-#     volume only;
+#   - both volumes' PVCs (config and workspace) are Bound; the server can write its home, /tmp and each folder of
+#     CLAUDE_CONFIG_DIR, those that grow on the workspace volume and the rest on the config volume, but not its root;
+#     the API sees neither the code nor the transcripts;
 #   - the Service's EndpointSlice holds the pod with its port resolved to api.port (the API is a native sidecar);
 #   - `claude --version` in the server starts with the chart's Claude Code version, and the binary is read-only;
 #   - the API's status says the next step is login and carries no sign-in attempt; the sign-in route is off (404);
@@ -16,15 +16,20 @@
 #     DNS-rebinding Host and <service>.<namespace>, a registrable name when the namespace is a TLD (421 bad_host);
 #   - the metrics say klaude_setup_ready{next_step="login"} 0 and klaude_setup_check_success 1, also to a Host naming
 #     the pod's IP (as a PodMonitor's scrape does);
+#   - the API reads a repository's status where the server records it, into the metrics, and cannot write it;
 #   - the server logs that it is waiting for setup;
+#   - Docker (an emptyDir for its data): the server's user runs a container on a folder of the workspace and owns what it
+#     wrote; the container is within the sidecar's limits; with dockerd killed, Docker answers again and the server has
+#     not restarted;
 # then, upgraded with api.signIn.enabled=true, through a port-forward (no credentials, no code submitted):
 #   - POST /api/v1/login starts an attempt that reaches awaiting_code with a link on an Anthropic sign-in host
 #     whose path holds /oauth/authorize (only its host and path are printed);
 # and last:
 #   - after `helm uninstall` both PVCs are still there;
-#   - `helm install` of the same release name, with no existingClaim, adopts those same claims.
+#   - `helm install` of the same release name, with no existingClaim, adopts those same claims;
+#   - with a Docker image that cannot be pulled, the server runs all the same.
 # The pod downloads the real Claude Code at start; it is used on this runner only, never republished.
-# On failure it prints the pod's description and its three containers' logs.
+# On failure it prints the pod's description and its containers' logs.
 # Needs bash 4.1 or later, kubectl, helm, jq, curl and docker (holding the API image).
 
 # Run by `sh install.sh` too: re-run under bash.
@@ -42,23 +47,8 @@ namespace=klaude-test
 release=klaude
 work=$(mktemp -d)
 forwards=()
-
-# image -> "repository tag" (a tag is the part after the last ':' when that part holds no '/').
-split_image() {
-  local image=$1 repository tag
-  repository=${image%:*}
-  tag=${image##*:}
-  if [[ "$repository" == "$image" || "$tag" == */* ]]; then
-    repository=$image
-    tag=latest
-  fi
-  printf '%s %s\n' "$repository" "$tag"
-}
-
-fail() {
-  echo "FAIL: $*" >&2
-  exit 1
-}
+# shellcheck source=tests/chart/kind/lib.sh
+. "$root/tests/chart/kind/lib.sh"
 
 on_exit() {
   local status=$?
@@ -67,11 +57,7 @@ on_exit() {
   done
   if [[ $status -ne 0 ]]; then
     echo "--- diagnostics (exit $status) ---" >&2
-    kubectl -n "$namespace" describe pod -l "app.kubernetes.io/instance=$release" >&2 || true
-    for container in install api server; do
-      echo "--- logs: $container ---" >&2
-      kubectl -n "$namespace" logs "deploy/$release" -c "$container" >&2 || true
-    done
+    diagnose volumes install api docker server
   fi
   rm -rf "$work"
 }
@@ -92,16 +78,13 @@ port_forward() {
   forwarded_port=${BASH_REMATCH[1]}
 }
 
-read -r server_repository server_tag < <(split_image "$1")
-read -r api_repository api_tag < <(split_image "$2")
+set_image_options "$1" "$2"
 
 install_chart() {
   helm install "$release" "$chart" \
     --namespace "$namespace" --create-namespace \
     --values "$root/tests/chart/kind/values.yaml" \
-    --set-string "server.image.repository=$server_repository,server.image.tag=$server_tag" \
-    --set-string "api.image.repository=$api_repository,api.image.tag=$api_tag" \
-    --set server.image.pullPolicy=Never,api.image.pullPolicy=Never \
+    "${image_options[@]}" \
     --wait --timeout 10m
 }
 
@@ -119,7 +102,6 @@ for volume in config workspace; do
   [[ -n "$claim" ]] || claim="$release-$volume"
   claims+=("$claim")
 done
-workspace_dir=$(jq -r '.server.workspaceDir' <<<"$values")
 
 kubectl -n "$namespace" wait pod -l "app.kubernetes.io/instance=$release" --for=condition=Ready --timeout=60s
 echo "ok: pod Ready while signed out"
@@ -130,21 +112,31 @@ for claim in "${claims[@]}"; do
 done
 echo "ok: both PVCs Bound: ${claims[*]}"
 
-# The mounts as the containers see them: the config volume at the home, holding CLAUDE_CONFIG_DIR, and the workspace
-# at the workspace directory, each its own mount point in the server (mountinfo's fifth field); only the config
-# volume in the API.
+# Writes as the server's user, and where each write landed: a volume the kubelet had to make a directory on would be
+# root's. The marks are read back from the API below.
 # shellcheck disable=SC2016 # expanded by the container's shell
-config_dir=$(kubectl -n "$namespace" exec "deploy/$release" -c server -- sh -c 'echo "$CLAUDE_CONFIG_DIR"')
-[[ "$config_dir" == /home/claude/.claude ]] || fail "the server's CLAUDE_CONFIG_DIR is $config_dir"
-# shellcheck disable=SC2016 # awk's field, not the shell's
-mount_points=$(kubectl -n "$namespace" exec "deploy/$release" -c server -- awk '{print $5}' /proc/self/mountinfo)
-for path in /home/claude "/home/claude/$workspace_dir"; do
-  grep -qx -- "$path" <<<"$mount_points" || fail "no volume is mounted at $path in the server: $mount_points"
-done
-api_volumes=$(kubectl -n "$namespace" get deploy "$release" -o json \
-  | jq -r '.spec.template.spec.initContainers[] | select(.name == "api") | [.volumeMounts[].name] | sort | join(",")')
-[[ "$api_volumes" == "api-tmp,config" ]] || fail "the API mounts $api_volumes, want api-tmp,config"
-echo "ok: config volume at the home ($config_dir in it) and the workspace at ~/$workspace_dir, apart; the API has the config only"
+in_container server '
+  config=/home/claude/.claude
+  for dir in /home/claude /home/claude/workspace /tmp /run/klaude "$config" \
+    "$config/projects" "$config/file-history" "$config/uploads" "$config/child-logs" "$config/telemetry"; do
+    echo mark >"$dir/kind-mark" || { echo "cannot write $dir"; exit 1; }
+  done
+  for dir in projects file-history uploads child-logs telemetry; do
+    [ -f "/home/claude/.klaude/claude/$dir/kind-mark" ] || { echo "$dir is not on the workspace volume"; exit 1; }
+  done
+  ! [ -e /home/claude/.klaude/claude/kind-mark ] || { echo "the sign-in is on the workspace volume"; exit 1; }
+  ! (echo mark >/kind-mark) 2>/dev/null || { echo "the root is writable"; exit 1; }
+' || fail "the server's volumes are not as they should be"
+echo "ok: the server writes its home, /tmp and Claude Code's folders, each on its volume, and not its root"
+
+# The API shares the sign-in, and nothing else.
+# shellcheck disable=SC2016 # expanded by the container's shell
+in_container api '
+  cat /home/claude/.claude/kind-mark >/dev/null
+  found=$(find /home/claude -name kind-mark ! -path /home/claude/.claude/kind-mark)
+  [ -z "$found" ] || { echo "the API sees $found"; exit 1; }
+' || fail "the API's volumes are not as they should be"
+echo "ok: the API sees the sign-in, neither the code nor the transcripts"
 
 # The endpoints, not a port-forward (which bypasses them): the Service must resolve to the API's port on the pod.
 # The endpoint controller follows readiness within moments: allow it 30 s.
@@ -215,9 +207,66 @@ code=$(status_for_host "$port" /metrics "rebind.attacker.example:$port")
 [[ "$code" == 421 ]] || fail "the metrics answered a rebinding Host with $code, want 421"
 echo "ok: metrics report setup not ready (login), also to a Host naming the pod's IP"
 
+# As klaude-checkout records it, once the server is signed in.
+in_container server '
+  mkdir -p /run/klaude/status
+  echo "{\"ready\": false, \"kept\": 2}" >/run/klaude/status/app.json
+'
+metrics=$(curl -fsS "http://127.0.0.1:$port/metrics")
+grep -qx 'klaude_repository_ready{repository="app"} 0' <<<"$metrics" || fail "metrics lack the repository: $metrics"
+grep -qx 'klaude_kept_sessions{repository="app"} 2' <<<"$metrics" || fail "metrics lack the kept work: $metrics"
+in_container api '! (echo x >/run/klaude/status/app.json) 2>/dev/null' || fail "the API can write a repository's status"
+echo "ok: the API reads the repositories' status and cannot write it"
+
 logs=$(kubectl -n "$namespace" logs "deploy/$release" -c server)
 grep -q 'waiting for setup.*login' <<<"$logs" || fail "the server log has no waiting line: $logs"
 echo "ok: the server waits for setup"
+
+docker_answers() {
+  for _ in $(seq 60); do
+    if in_container server 'docker version >/dev/null 2>&1'; then return; fi
+    sleep 1
+  done
+  fail "Docker does not answer the server"
+}
+# restarts <container>
+restarts() {
+  kubectl -n "$namespace" get pod "$pod" -o jsonpath="{.status.containerStatuses[?(@.name==\"$1\")].restartCount}"
+}
+
+docker_answers
+# An image without a registry: the sidecar's own busybox.
+in_container docker 'tar -C / -c bin usr/bin lib/ld-musl-* lib/libc.musl-* | docker import - example/app:1 >/dev/null'
+# shellcheck disable=SC2016 # expanded by the container's shell
+run_a_container='
+  cd /home/claude/workspace
+  docker run --rm -v "$PWD:/w" example/app:1 /bin/touch /w/made
+  [ "$(stat -c %u:%g made)" = 10001:10001 ]
+  rm made
+'
+in_container server "$run_a_container" || fail "a container does not work in the workspace as the server's user"
+# shellcheck disable=SC2016 # expanded by the container's shell
+in_container docker '
+  id=$(docker run -d --rm example/app:1 /bin/sleep 300)
+  own=$(sed -n "s/^0:://p" /proc/1/cgroup)
+  of_it=$(sed -n "s/^0:://p" "/proc/$(docker inspect -f "{{.State.Pid}}" "$id")/cgroup")
+  docker rm -f "$id" >/dev/null
+  echo "dockerd is in $own, its container in $of_it"
+  case $of_it in "${own%/init}"/?*) ;; *) exit 1 ;; esac
+' || fail "a container is outside the sidecar's limits"
+[[ $(restarts docker) == 0 ]] || fail "the Docker sidecar restarted"
+# The exec itself may be cut off as the container ends.
+# shellcheck disable=SC2016 # expanded by the container's shell
+in_container docker 'kill -KILL $(pidof dockerd)' || true
+for _ in $(seq 60); do
+  [[ $(restarts docker) == 0 ]] || break
+  sleep 1
+done
+[[ $(restarts docker) == 1 ]] || fail "dockerd was not killed"
+docker_answers
+in_container server "$run_a_container" || fail "no container runs after Docker restarted"
+[[ $(restarts server) == 0 ]] || fail "the server restarted with Docker"
+echo "ok: Docker runs containers for the server, within its limits, and comes back without it"
 
 # The sign-in routes on: the chart's wiring (the API's writable home, the shared binary, the switch) in a cluster.
 helm upgrade "$release" "$chart" --namespace "$namespace" --reuse-values --set api.signIn.enabled=true \
@@ -265,3 +314,18 @@ mounted=$(kubectl -n "$namespace" get deploy "$release" \
   -o jsonpath='{.spec.template.spec.volumes[?(@.persistentVolumeClaim)].persistentVolumeClaim.claimName}')
 [[ "$mounted" == "${claims[*]}" ]] || fail "the reinstalled pod mounts $mounted, not ${claims[*]}"
 echo "ok: a same-name reinstall adopts both kept PVCs"
+
+helm upgrade "$release" "$chart" --namespace "$namespace" --reuse-values \
+  --set docker.image.repository=registry.invalid/docker,docker.image.digest=
+waiting=
+for _ in $(seq 120); do
+  # "<docker's reason for waiting> <when the server started>" of the pod that has the new image.
+  waiting=$(kubectl -n "$namespace" get pod -l "app.kubernetes.io/instance=$release" -o json | jq -r '
+    .items[] | select(any(.spec.containers[]; .image | startswith("registry.invalid/"))) | .status.containerStatuses // []
+    | map({key: .name, value: .state}) | from_entries
+    | "\(.docker.waiting.reason) \(.server.running.startedAt)"')
+  [[ ! "$waiting" =~ ^(ErrImagePull|ImagePullBackOff)\ 2 ]] || break
+  sleep 1
+done
+[[ "$waiting" =~ ^(ErrImagePull|ImagePullBackOff)\ 2 ]] || fail "without Docker's image: docker and the server are: $waiting"
+echo "ok: the server runs without Docker's image"
