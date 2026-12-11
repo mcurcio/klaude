@@ -439,6 +439,35 @@ max_over_time(klaude_setup_ready[15m]) == 0 or max_over_time(klaude_setup_check_
 
 The full reference, with alerts for the repositories, is [docs/api.md](docs/api.md#metrics-get-metrics-on-the-metrics-port).
 
+### Usage telemetry
+
+klaude's metrics say whether the pod works. What the sessions use is counted by Claude Code itself, which can send it to
+an OpenTelemetry collector ([Claude Code's monitoring docs](https://code.claude.com/docs/en/monitoring-usage)). The chart
+turns that on:
+
+```yaml
+telemetry:
+  enabled: true
+  otlp:
+    endpoint: http://otel-collector.monitoring:4318
+```
+
+Every server and session then sends metrics (tokens by type and model, cost, sessions, active time, lines of code,
+commits and pull requests) and events (each API request, tool result and error). Traces are off unless `telemetry.traces`
+is on. Each carries `service.name=klaude`, `k8s.namespace.name`, `k8s.pod.name`, `klaude.release` and `klaude.repository`,
+plus Claude Code's `session.id`, and your `telemetry.resourceAttributes`.
+
+- **The numbers are advisory.** The sessions run as the same user as the servers, and one could send false numbers. Base
+  no bill or security decision on them: the claude.ai account's usage page is the authority. For the same reason the
+  sessions can read `telemetry.otlp.headersSecret`: give the collector a key that can only send.
+- **The text stays out by default.** Prompts, Claude's answers and tool arguments are sent only with `telemetry.content`
+  and `telemetry.acceptContent: true`.
+- **Claude Code attaches the account's `user.email`** (and `organization.id`), and klaude cannot turn that off. Drop it in
+  your collector if you do not want it stored. klaude does turn off `user.account_uuid`.
+- **With `networkPolicy.egress` set, admit the collector**, or nothing arrives.
+
+The chart's [values table](charts/klaude/README.md#values) lists every `telemetry` value.
+
 ## Troubleshooting
 
 ```bash

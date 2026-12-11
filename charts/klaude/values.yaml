@@ -212,6 +212,39 @@ metrics:
     interval: ""
     labels: {}
 
+# Claude Code's own usage telemetry over OpenTelemetry (https://code.claude.com/docs/en/monitoring-usage): token counts,
+# cost, sessions, active time and events such as each API request, sent by every server and session to your collector.
+# The numbers are advisory: the sessions run as the same user and could send false ones. Claude Code attaches user.email,
+# which klaude cannot turn off; drop it in your collector. With networkPolicy.egress set, admit the collector there.
+telemetry:
+  enabled: false
+  otlp:
+    # The collector's OTLP endpoint, required when enabled, e.g. http://otel-collector.monitoring:4318 (http) or
+    # http://otel-collector.monitoring:4317 (grpc).
+    endpoint: ""
+    # grpc, http/protobuf or http/json.
+    protocol: http/protobuf
+    # A Secret key holding the exporter's headers, e.g. "Authorization=Bearer <token>" (OTEL_EXPORTER_OTLP_HEADERS).
+    # Unset when name is empty.
+    headersSecret:
+      name: ""
+      key: headers
+  metrics: true
+  logs: true
+  # Spans, through Claude Code's beta enhanced telemetry.
+  traces: false
+  # Private content in the events: the people's prompts, Claude's answers, and tool arguments such as Bash commands. Each
+  # needs acceptContent: true as well: whoever reads the collector reads them.
+  acceptContent: false
+  content:
+    prompts: false
+    responses: false
+    toolDetails: false
+  # Extra resource attributes on everything exported, e.g. {team: platform}. Keys and values: letters, digits and
+  # . _ ~ : / @ + -. klaude always sets service.name, k8s.namespace.name, k8s.pod.name, klaude.release and, per
+  # repository, klaude.repository; those keys are refused here.
+  resourceAttributes: {}
+
 service:
   type: ClusterIP
   port: 80

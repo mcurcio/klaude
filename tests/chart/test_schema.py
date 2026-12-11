@@ -301,3 +301,49 @@ def test_refuses_a_third_volume() -> None:
 @pytest.mark.parametrize("volume", ["config", "workspace"])
 def test_refuses_an_unknown_access_mode(volume: str) -> None:
     _refused({"persistence": {volume: {"accessModes": ["ReadOnlyMany"]}}})
+
+
+TELEMETRY = {"enabled": True, "otlp": {"endpoint": "http://otel-collector.monitoring:4318"}}
+
+
+@pytest.mark.parametrize("endpoint", ["", "otel-collector:4318", "grpc://otel:4317", "http://otel:4318,http://x"])
+def test_refuses_telemetry_without_an_endpoint_it_can_use(endpoint: str) -> None:
+    _refused({"telemetry": {"enabled": True, "otlp": {"endpoint": endpoint}}})
+
+
+def test_refuses_an_unknown_telemetry_protocol() -> None:
+    _refused({"telemetry": {**TELEMETRY, "otlp": {"endpoint": "http://otel:4317", "protocol": "http"}}})
+
+
+@pytest.mark.parametrize("content", ["prompts", "responses", "toolDetails"])
+def test_refuses_private_content_in_telemetry_unless_accepted(content: str) -> None:
+    _refused({"telemetry": {**TELEMETRY, "content": {content: True}}})
+    _refused({"telemetry": {**TELEMETRY, "acceptContent": False, "content": {content: True}}})
+    render({"telemetry": {**TELEMETRY, "acceptContent": True, "content": {content: True}}})
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        {"team": "a,b"},
+        {"team": "a=b"},
+        {"team": "a b"},
+        {"team": "50%25"},
+        {"team": "$(KLAUDE_POD_NAME)"},
+        {"team": ""},
+        {"a b": "x"},
+        {"a=b": "x"},
+        {"team": 1},
+        {"service.name": "other"},
+        {"k8s.namespace.name": "other"},
+        {"k8s.pod.name": "other"},
+        {"klaude.release": "other"},
+        {"klaude.repository": "other"},
+    ],
+)
+def test_refuses_resource_attributes_that_would_break_the_list(attributes: dict[str, object]) -> None:
+    _refused({"telemetry": {**TELEMETRY, "resourceAttributes": attributes}})
+
+
+def test_accepts_resource_attributes_of_the_documented_characters() -> None:
+    render({"telemetry": {**TELEMETRY, "resourceAttributes": {"team.id": "platform-1", "owner": "a_b~c:d/e@f+g"}}})

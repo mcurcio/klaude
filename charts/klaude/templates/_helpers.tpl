@@ -211,3 +211,43 @@ at the API (DNS rebinding).
 {{- $hosts := list $service (printf "%s.%s.svc" $service $namespace) (printf "%s.%s.svc.%s" $service $namespace .Values.clusterDomain) -}}
 {{- concat $hosts .Values.api.allowedHosts | uniq | join "," -}}
 {{- end -}}
+
+{{/*
+The server's environment for Claude Code's own OpenTelemetry export (telemetry.*), as a YAML list of EnvVar objects: empty
+while telemetry.enabled is false. The deployment takes the names the chart sets from this one list. KLAUDE_POD_NAME comes
+first: Kubernetes expands $(VAR) only from variables defined before it. The entrypoint appends klaude.repository to
+OTEL_RESOURCE_ATTRIBUTES for each repository's server. The content switches are always written, as "0" when off: Claude
+Code takes OTEL_LOG_ASSISTANT_RESPONSES from OTEL_LOG_USER_PROMPTS when it is unset.
+*/}}
+{{- define "klaude.telemetryEnv" -}}
+{{- $telemetry := .Values.telemetry -}}
+{{- $env := list -}}
+{{- if $telemetry.enabled -}}
+{{- $attributes := list "service.name=klaude" (printf "k8s.namespace.name=%s" .Release.Namespace) "k8s.pod.name=$(KLAUDE_POD_NAME)" (printf "klaude.release=%s" .Release.Name) -}}
+{{- range $key, $value := $telemetry.resourceAttributes -}}
+{{- $attributes = append $attributes (printf "%s=%s" $key $value) -}}
+{{- end -}}
+{{- $env = append $env (dict "name" "KLAUDE_POD_NAME" "valueFrom" (dict "fieldRef" (dict "fieldPath" "metadata.name"))) -}}
+{{- $env = append $env (dict "name" "CLAUDE_CODE_ENABLE_TELEMETRY" "value" "1") -}}
+{{- $env = append $env (dict "name" "OTEL_EXPORTER_OTLP_ENDPOINT" "value" $telemetry.otlp.endpoint) -}}
+{{- $env = append $env (dict "name" "OTEL_EXPORTER_OTLP_PROTOCOL" "value" $telemetry.otlp.protocol) -}}
+{{- with $telemetry.otlp.headersSecret -}}
+{{- if .name -}}
+{{- $env = append $env (dict "name" "OTEL_EXPORTER_OTLP_HEADERS" "valueFrom" (dict "secretKeyRef" (dict "name" .name "key" .key))) -}}
+{{- end -}}
+{{- end -}}
+{{- $env = append $env (dict "name" "OTEL_METRICS_EXPORTER" "value" (ternary "otlp" "none" $telemetry.metrics)) -}}
+{{- $env = append $env (dict "name" "OTEL_LOGS_EXPORTER" "value" (ternary "otlp" "none" $telemetry.logs)) -}}
+{{- if $telemetry.traces -}}
+{{- $env = append $env (dict "name" "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA" "value" "1") -}}
+{{- $env = append $env (dict "name" "OTEL_TRACES_EXPORTER" "value" "otlp") -}}
+{{- end -}}
+{{- $env = append $env (dict "name" "OTEL_LOG_USER_PROMPTS" "value" (ternary "1" "0" $telemetry.content.prompts)) -}}
+{{- $env = append $env (dict "name" "OTEL_LOG_ASSISTANT_RESPONSES" "value" (ternary "1" "0" $telemetry.content.responses)) -}}
+{{- $env = append $env (dict "name" "OTEL_LOG_TOOL_DETAILS" "value" (ternary "1" "0" $telemetry.content.toolDetails)) -}}
+{{- $env = append $env (dict "name" "OTEL_METRICS_INCLUDE_SESSION_ID" "value" "true") -}}
+{{- $env = append $env (dict "name" "OTEL_METRICS_INCLUDE_ACCOUNT_UUID" "value" "false") -}}
+{{- $env = append $env (dict "name" "OTEL_RESOURCE_ATTRIBUTES" "value" (join "," $attributes)) -}}
+{{- end -}}
+{{- toYaml $env -}}
+{{- end -}}

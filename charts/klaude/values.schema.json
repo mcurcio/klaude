@@ -548,6 +548,159 @@
         }
       }
     },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Claude Code's own OpenTelemetry export, off by default",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "otlp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "endpoint": {
+              "type": "string",
+              "description": "the collector's OTLP endpoint, http:// or https://; required with telemetry.enabled",
+              "pattern": "^(https?://[^\\s,$]+)?$"
+            },
+            "protocol": {
+              "type": "string",
+              "enum": [
+                "grpc",
+                "http/protobuf",
+                "http/json"
+              ]
+            },
+            "headersSecret": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "description": "the Secret key holding OTEL_EXPORTER_OTLP_HEADERS"
+            }
+          }
+        },
+        "metrics": {
+          "type": "boolean"
+        },
+        "logs": {
+          "type": "boolean"
+        },
+        "traces": {
+          "type": "boolean"
+        },
+        "acceptContent": {
+          "type": "boolean",
+          "description": "Required with any of telemetry.content: prompts, answers and tool arguments then reach the collector"
+        },
+        "content": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "prompts": {
+              "type": "boolean"
+            },
+            "responses": {
+              "type": "boolean"
+            },
+            "toolDetails": {
+              "type": "boolean"
+            }
+          }
+        },
+        "resourceAttributes": {
+          "type": "object",
+          "description": "keys and values of letters, digits and . _ ~ : / @ + -; the keys klaude sets itself are refused",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9._~:/@+-]+$",
+            "not": {
+              "enum": [
+                "service.name",
+                "k8s.namespace.name",
+                "k8s.pod.name",
+                "klaude.release",
+                "klaude.repository"
+              ]
+            }
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._~:/@+-]+$"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "otlp"
+            ],
+            "properties": {
+              "otlp": {
+                "required": [
+                  "endpoint"
+                ],
+                "properties": {
+                  "endpoint": {
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "properties": {
+                "acceptContent": {
+                  "const": true
+                }
+              },
+              "required": [
+                "acceptContent"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "content": {
+                "properties": {
+                  "prompts": {
+                    "const": false
+                  },
+                  "responses": {
+                    "const": false
+                  },
+                  "toolDetails": {
+                    "const": false
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
     "service": {
       "type": "object",
       "additionalProperties": false,
