@@ -77,7 +77,7 @@ on a disabled volume (which would silently become an emptyDir).
 {{- define "klaude.checkPersistence" -}}
 {{- range $key := list "existingClaim" "size" "storageClass" "accessModes" }}
 {{- if hasKey $.Values.persistence $key }}
-{{- fail (printf "persistence.%s was removed: the chart has two volumes, persistence.config (the home, with Claude Code's state) and persistence.workspace (the code), each with enabled, existingClaim, size, storageClass and accessModes. See \"Upgrading from 0.1\" in the chart's README" $key) }}
+{{- fail (printf "persistence.%s was removed: the chart has two volumes, persistence.config (the sign-in and Claude Code's state) and persistence.workspace (the home with the code), each with enabled, existingClaim, size, storageClass and accessModes. See \"Upgrading from 0.1\" in the chart's README" $key) }}
 {{- end }}
 {{- end }}
 {{- range $volume := list "config" "workspace" }}
@@ -89,19 +89,51 @@ on a disabled volume (which would silently become an emptyDir).
 {{- end -}}
 
 {{/*
-The prefix of every Remote Control session's name: server.sessionNamePrefix, or the full name.
+The server's name: the template .Values.name filled in. Used as the pod's hostname and as KLAUDE_NAME, so it must be a DNS
+label.
 */}}
-{{- define "klaude.sessionNamePrefix" -}}
-{{- default (include "klaude.fullname" .) .Values.server.sessionNamePrefix -}}
+{{- define "klaude.serverName" -}}
+{{- $name := .Values.name -}}
+{{- range $placeholder := list "{node}" "{pod}" -}}
+{{- if contains $placeholder $name -}}
+{{- fail (printf "name: %s is not known when the chart is rendered; {version}, {release} and {namespace} are" $placeholder) -}}
+{{- end -}}
+{{- end -}}
+{{- range $placeholder, $value := dict "{version}" .Values.claudeCode.version "{release}" .Release.Name "{namespace}" .Release.Namespace -}}
+{{- $name = replace $placeholder (replace "." "-" $value) $name -}}
+{{- end -}}
+{{- with regexFind "\\{[^{}]*\\}" $name -}}
+{{- fail (printf "name: %s is no placeholder; {version}, {release} and {namespace} are" .) -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $name) -}}
+{{- fail (printf "name: %q is no machine name: it must be a DNS label, lower-case letters, digits and dashes, at most 63 characters" $name) -}}
+{{- end -}}
+{{- $name -}}
 {{- end -}}
 
 {{/*
-The pod's hostname, <hostnamePrefix>-<Claude Code version with dots as dashes>; empty when no prefix is set.
+repositories as the server's KLAUDE_REPOSITORIES: [{"name", "url", "setup"}], the defaults filled in. Kubernetes expands
+$(VAR) and $$ in an environment value, so a script's $ is written as JSON's \u0024.
 */}}
-{{- define "klaude.hostname" -}}
-{{- if .Values.server.hostnamePrefix -}}
-{{- printf "%s-%s" .Values.server.hostnamePrefix (.Values.claudeCode.version | replace "." "-") -}}
+{{- define "klaude.repositoriesJson" -}}
+{{- $repositories := list -}}
+{{- $urls := dict -}}
+{{- range .Values.repositories -}}
+{{- $name := default (.url | base | trimSuffix ".git") .name -}}
+{{- if not (regexMatch "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,62}$" $name) -}}
+{{- fail (printf "repositories: the name %q, from %s, is no folder name: set the repository's name" $name .url) -}}
 {{- end -}}
+{{- if or (contains ".." $name) (hasSuffix "." $name) (hasSuffix ".lock" $name) -}}
+{{- fail (printf "repositories: git takes no name like %q (for %s): set another" $name .url) -}}
+{{- end -}}
+{{- if hasKey $urls $name -}}
+{{- fail (printf "repositories: %s and %s are both named %q: set a name on one of them" (get $urls $name) .url $name) -}}
+{{- end -}}
+{{- $_ := set $urls $name .url -}}
+{{- $setup := ternary .setup $.Values.setup (hasKey . "setup") -}}
+{{- $repositories = append $repositories (dict "name" $name "url" .url "setup" $setup) -}}
+{{- end -}}
+{{- toJson $repositories | replace "$" "\\u0024" -}}
 {{- end -}}
 
 {{/*

@@ -36,25 +36,28 @@ LABEL org.opencontainers.image.title="klaude-server" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${VERSION}"
 
-# ca-certificates and curl: the install step's download. git: the sessions' work. jq: the scripts read Claude
-# Code's JSON state with it. tini: reaps the server's children and forwards SIGTERM. inotify-tools: the
-# entrypoint waits for setup on file events.
+# ca-certificates and curl: the install step's download. git: the sessions' work and their folders. jq: the scripts
+# read Claude Code's JSON state and hook input with it. tini: reaps the servers' children and forwards SIGTERM.
+# inotify-tools: the entrypoint waits for setup on file events.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git inotify-tools jq tini \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid "${GID}" claude \
     && useradd --uid "${UID}" --gid "${GID}" --home-dir /home/claude --create-home --shell /bin/bash claude \
-    && mkdir -p "${CLAUDE_DIR}"
+    && mkdir -p "${CLAUDE_DIR}" /usr/local/share/klaude
 
 COPY --chmod=0755 images/server/install-claude.sh /usr/local/bin/klaude-install-claude
 COPY --chmod=0755 images/server/entrypoint.sh /usr/local/bin/klaude-entrypoint
 COPY --chmod=0755 images/server/ready.sh /usr/local/bin/klaude-ready
+COPY --chmod=0755 images/server/prepare-volumes.sh /usr/local/bin/klaude-prepare-volumes
+COPY --chmod=0755 images/server/checkout.sh /usr/local/bin/klaude-checkout
+COPY --chmod=0644 images/server/log-filter.awk images/server/claude-settings.json /usr/local/share/klaude/
 
 # The installed binary is pinned by the chart; a self-update would write a different one into HOME.
 # CLAUDE_CONFIG_DIR: Claude Code keeps all its state there, .claude.json included (without it that file sits in
-# HOME itself). It is the conventional ~/.claude, inside the home the chart's config volume holds, apart from the
-# workspace volume; the API mounts that volume and reads both files there.
+# HOME itself). It is the conventional ~/.claude, where the chart mounts its config volume, apart from the workspace
+# volume that holds the rest of the home; the API mounts the config volume and reads both files there.
 ENV HOME=/home/claude \
     CLAUDE_CONFIG_DIR=/home/claude/.claude \
     DISABLE_AUTOUPDATER=1 \

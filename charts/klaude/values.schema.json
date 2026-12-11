@@ -10,6 +10,45 @@
     "fullnameOverride": {
       "type": "string"
     },
+    "name": {
+      "type": "string",
+      "description": "The server's name, a template: {version}, {release} and {namespace} are filled in. The result must be a DNS label",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "runtimeClassName": {
+      "type": "string"
+    },
+    "repositories": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "https, without credentials",
+            "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._~/%+-]+$"
+          },
+          "name": {
+            "type": "string",
+            "description": "A folder name; default: the last part of the URL without .git",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,62}$"
+          },
+          "setup": {
+            "type": "string",
+            "description": "A bash script that replaces the default setup; empty for none"
+          }
+        },
+        "required": [
+          "url"
+        ]
+      }
+    },
+    "setup": {
+      "type": "string",
+      "description": "The setup script of the repositories without one of their own"
+    },
     "clusterDomain": {
       "type": "string",
       "description": "The cluster's DNS domain, for the Service's fully qualified name",
@@ -83,20 +122,11 @@
             }
           }
         },
-        "sessionNamePrefix": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "hostnamePrefix": {
-          "type": "string",
-          "description": "DNS label; the hostname is <prefix>-<version with dashes>",
-          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
-          "maxLength": 40
-        },
-        "workspaceDir": {
-          "type": "string",
-          "description": "Relative to the home; segments not starting with '.'",
-          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$"
+        "sessionsPerRepository": {
+          "type": "integer",
+          "description": "Open sessions per repository, besides the standing one",
+          "minimum": 1,
+          "maximum": 31
         },
         "extraEnv": {
           "type": "array",
@@ -128,11 +158,6 @@
               "name"
             ]
           }
-        },
-        "tmpSize": {
-          "type": "string",
-          "description": "a Kubernetes quantity with a unit, e.g. 8Gi (a bare number would mean bytes)",
-          "pattern": "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)$"
         },
         "resources": {
           "type": "object",
@@ -436,7 +461,7 @@
     "persistence": {
       "type": "object",
       "additionalProperties": false,
-      "description": "persistence.config (the home, with Claude Code's state) and persistence.workspace (the code), each its own volume",
+      "description": "persistence.config (the sign-in and Claude Code's state) and persistence.workspace (the home with the code), each its own volume",
       "properties": {
         "config": {
           "$ref": "#/definitions/volume"

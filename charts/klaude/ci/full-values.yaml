@@ -1,6 +1,18 @@
 # Every key set, so lint and schema validation see every template branch. Placeholder values only.
 nameOverride: assistant
 fullnameOverride: assistant-example
+name: "{release}-{namespace}-{version}"
+runtimeClassName: isolated-example
+repositories:
+  - url: https://github.com/example/app.git
+  - url: https://git.example.com:8443/example/docs
+    name: handbook
+    setup: |
+      npm ci
+      npm run build
+  - url: https://github.com/example/plain
+    setup: ""
+setup: make setup
 clusterDomain: cluster.example
 
 claudeCode:
@@ -16,9 +28,7 @@ server:
     tag: "1.2.3"
     digest: sha256:0000000000000000000000000000000000000000000000000000000000000001
     pullPolicy: Always
-  sessionNamePrefix: alice
-  hostnamePrefix: claude
-  workspaceDir: Code/projects
+  sessionsPerRepository: 8
   extraEnv:
     - name: TOOLS_API_KEY
       valueFrom:
@@ -27,16 +37,13 @@ server:
           key: api-key
     - name: EXAMPLE_FLAG
       value: "1"
-  tmpSize: 4Gi
   resources:
     requests:
       cpu: 500m
       memory: 2Gi
-      ephemeral-storage: 2Gi
     limits:
       cpu: "4"
       memory: 8Gi
-      ephemeral-storage: 20Gi
 
 git:
   authorName: Alice Example

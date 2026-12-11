@@ -6,15 +6,12 @@ persistence:
   workspace:
     size: 1Gi
 server:
-  tmpSize: 1Gi
   resources:
     requests:
       cpu: 100m
       memory: 256Mi
-      ephemeral-storage: 512Mi
     limits:
       memory: 2Gi
-      ephemeral-storage: 4Gi
 api:
   # A name clients would use besides the Service's own (install.sh checks the API answers it).
   allowedHosts:

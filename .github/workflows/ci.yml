@@ -94,6 +94,7 @@ jobs:
       - run: uv run --locked pytest tests/server
         env:
           KLAUDE_SERVER_IMAGE: klaude-server:ci
+          KLAUDE_API_IMAGE: klaude-api:ci
       - run: sh tests/api/smoke.sh klaude-api:ci
       # The server image's install step fetches the chart's pinned Claude Code into the runner's temporary directory,
       # which the runner discards with the job (licence: see the header).

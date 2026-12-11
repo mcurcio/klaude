@@ -3,7 +3,9 @@
 import os
 import subprocess
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+import time
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -19,6 +21,20 @@ CLAUDE_DIR = "/opt/klaude/claude"
 CLAUDE_BIN = f"{CLAUDE_DIR}/bin/claude"
 # The image's PATH after its first entry (the installed Claude Code), for tests that put a stub directory first.
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# What the server container mounts of the chart's volumes: volume, sub-path, path (tests/chart/test_render.py holds the
+# chart to it). `run` is a memory volume there.
+SERVER_MOUNTS = (
+    ("workspace", "", HOME),
+    ("config", ".claude", CONFIG_DIR),
+    *(
+        ("workspace", f".klaude/claude/{folder}", f"{CONFIG_DIR}/{folder}")
+        for folder in ("projects", "file-history", "uploads", "child-logs", "telemetry")
+    ),
+    ("workspace", ".klaude/tmp", "/tmp"),  # noqa: S108 - the container's own
+    ("run", "", "/run/klaude"),
+)
+# Where a test needs no other volume: the memory volume alone.
+RUN_VOLUME = ("--tmpfs", "/run/klaude:uid=10001,gid=10001")
 # Lets a container reach a server on the test host (Docker Desktop and Linux alike).
 HOST_GATEWAY = ("--add-host", "host.docker.internal:host-gateway")
 
@@ -58,6 +74,54 @@ def run(
         command += ["-v", f"{host_path}:{container_path}"]
     command += [*extra, image, *argv]
     return subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+
+
+def wait_until[T](probe: Callable[[], T | None], timeout: float) -> T | None:
+    """Poll probe until it returns a value other than None, or the timeout passes."""
+    deadline = time.monotonic() + timeout
+    while True:
+        value = probe()
+        if value is not None or time.monotonic() >= deadline:
+            return value
+        time.sleep(0.1)
+
+
+class PodVolumes:
+    """The pod's volumes as Docker volumes, prepared by the image's own init step and mounted as the chart mounts them.
+
+    They outlive a container, as the pod's outlive a restart of one."""
+
+    def __init__(self, image: str) -> None:
+        self.image = image
+        unique = uuid.uuid4().hex[:12]
+        self.names = {volume: f"klaude-test-{volume}-{unique}" for volume in ("config", "workspace", "run")}
+        # Writable by the pod's user, as fsGroup makes them.
+        whole = [option for volume in self.names for option in self._mount(volume, "", f"/volumes/{volume}")]
+        owned = run(image, "chown", "10001:10001", *self._roots(), env={}, volumes={}, extra=(*whole, "--user", "0"))
+        assert owned.returncode == 0, owned.stderr
+        prepared = run(image, "klaude-prepare-volumes", env={}, volumes={}, extra=("--read-only", *whole))
+        assert prepared.returncode == 0, prepared.stderr
+
+    def _roots(self) -> list[str]:
+        return [f"/volumes/{volume}" for volume in self.names]
+
+    def _mount(self, volume: str, sub_path: str, path: str) -> tuple[str, str]:
+        below = f",volume-subpath={sub_path}" if sub_path else ""
+        return ("--mount", f"type=volume,src={self.names[volume]},dst={path},volume-nocopy{below}")
+
+    def server_options(self) -> list[str]:
+        """`docker run` options for the server container: the chart's mounts, and its read-only root."""
+        return ["--read-only", *(option for mount in SERVER_MOUNTS for option in self._mount(*mount))]
+
+    def remove(self) -> None:
+        subprocess.run(["docker", "volume", "rm", "-f", *self.names.values()], capture_output=True, check=False)
+
+
+@pytest.fixture
+def pod_volumes(server_image: str) -> Iterator[PodVolumes]:
+    volumes = PodVolumes(server_image)
+    yield volumes
+    volumes.remove()
 
 
 def write_executable(path: Path, content: str) -> Path:
@@ -140,3 +204,20 @@ def release_site() -> Iterator[ReleaseSite]:
     site = ReleaseSite()
     yield site
     site.stop()
+
+
+@pytest.fixture(scope="session")
+def chart_default_claude(server_image: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The chart's default Claude Code, installed by the image's own install step once for the whole run: the directory
+    to mount at CLAUDE_DIR."""
+    dest = tmp_path_factory.mktemp("real-claude")
+    fetched = subprocess.run(
+        ["sh", str(REPO_ROOT / "tests" / "server" / "fetch_claude.sh"), server_image, str(dest)],
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    assert fetched.returncode == 0, fetched.stderr
+    assert fetched.stdout.splitlines()[-1] == str(dest / "claude" / "bin" / "claude")
+    return dest / "claude"

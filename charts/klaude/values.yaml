@@ -5,6 +5,29 @@
 nameOverride: ""
 fullnameOverride: ""
 
+# The server's name: the machine name Remote Control shows (the pod's hostname), and the start of each standing session's
+# title ("klaude app"). A template: {version} (Claude Code's), {release} and {namespace} are filled in, dots as dashes,
+# for example "klaude-{version}". The result must be a DNS label: lower case, at most 63 characters.
+name: klaude
+
+# The pod's RuntimeClass, for example a VM-isolated runtime's. Empty: the cluster's default.
+runtimeClassName: ""
+
+# The repositories the sessions work on. Each gets an entry of its own in the Claude apps: every session started there
+# works in a folder of its own, on a branch of its own, from the newest default branch. Example:
+#   repositories:
+#     - url: https://github.com/example/app.git
+#     - url: https://github.com/example/docs.git
+#       name: handbook      # default: the last part of the URL, without .git
+#       setup: npm ci       # replaces the default setup below; "" for none
+# URLs are https, without credentials (see git.tokenSecret). Without repositories, one server's sessions share the
+# folder /home/claude/workspace.
+repositories: []
+
+# A bash script for the repositories without a setup of their own. It runs in a session's folder before the session's
+# first message, as the sessions' user, for at most 30 minutes. While it fails, messages are refused and run it again.
+setup: ""
+
 # The cluster's DNS domain, for the Service's fully qualified name (<service>.<namespace>.svc.<clusterDomain>).
 clusterDomain: cluster.local
 
@@ -30,30 +53,20 @@ server:
     # built: when you change repository or tag, set the matching digest, or "" to pull by tag.
     digest: ""
     pullPolicy: IfNotPresent
-  # The name Remote Control sessions carry (each spawned session is named <prefix>-...). Default: the release's
-  # full name.
-  sessionNamePrefix: ""
-  # When set, the pod's hostname (the machine name Remote Control shows) is <prefix>-<version>, the Claude Code
-  # version's dots as dashes, e.g. "claude-2-1-332". Default: the pod name.
-  hostnamePrefix: ""
-  # The sessions' working directory, relative to the home (/home/claude): the workspace volume is mounted there, and
-  # the server declares it trusted.
-  workspaceDir: workspace
+  # The sessions open at once in each repository, besides its standing one (1 to 31). An idle one counts until it is
+  # archived.
+  sessionsPerRepository: 4
   # Extra environment for the server (Kubernetes EnvVar objects), e.g. keys an MCP server's headers reference.
   # The schema refuses CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC and
-  # DISABLE_GROWTHBOOK: each one disables Remote Control.
+  # DISABLE_GROWTHBOOK: each one disables Remote Control. Names that start with KLAUDE_ are the chart's.
   extraEnv: []
-  # The size cap of the server's /tmp (an emptyDir on the node's disk).
-  tmpSize: 8Gi
   resources:
     requests:
       cpu: 250m
       memory: 1Gi
-      ephemeral-storage: 4Gi
     limits:
       cpu: "2"
       memory: 4Gi
-      ephemeral-storage: 10Gi
 
 # Git for the sessions.
 git:
@@ -142,7 +155,8 @@ service:
   type: ClusterIP
   port: 80
 
-# The server's two volumes, each configured on its own: config is the home, workspace the code inside it.
+# The server's two volumes, each configured on its own: config is the sign-in and Claude Code's settings, workspace the
+# home with the code.
 #
 # Each volume: with enabled, the chart mounts existingClaim, or creates a PVC (<fullname>-config,
 # <fullname>-workspace) of size, kept when the release is uninstalled; size can only grow after install (on a
@@ -150,10 +164,9 @@ service:
 # accessModes are fixed at install: to change them, move the data to a new claim and set existingClaim. Without
 # enabled, the volume is an emptyDir: its data lasts only as long as the pod.
 persistence:
-  # The home, /home/claude: Claude Code's state in ~/.claude (CLAUDE_CONFIG_DIR: the sign-in, settings,
-  # .claude.json, MCP servers and the sessions' history), and whatever else the sessions keep in the home (dotfiles
-  # such as ~/.gitconfig, tool caches). Mounted in the server, and in the API, read-only unless api.signIn.enabled.
-  # Claude Code deletes session transcripts older than its cleanupPeriodDays setting (30 days by default).
+  # Claude Code's state, /home/claude/.claude (CLAUDE_CONFIG_DIR): the sign-in, settings, .claude.json and MCP servers,
+  # but not its folders that grow (the sessions' history, uploads), which are on the workspace volume, so full code
+  # storage cannot break the sign-in. Mounted in the server, and in the API, read-only unless api.signIn.enabled.
   config:
     enabled: true
     existingClaim: ""
@@ -161,8 +174,9 @@ persistence:
     storageClass: ""
     accessModes:
       - ReadWriteOnce
-  # The sessions' code: mounted at /home/claude/<server.workspaceDir>, inside the home, in the server only. Two
-  # existing ReadWriteOnce claims must be attachable on the same node.
+  # The rest of the home, /home/claude: the code in ~/workspace, dotfiles and tool caches, the sessions' history (Claude
+  # Code deletes transcripts older than its cleanupPeriodDays setting, 30 days by default) and the server's /tmp, which is
+  # emptied at each start. In the server only. Two existing ReadWriteOnce claims must be attachable on the same node.
   workspace:
     enabled: true
     existingClaim: ""

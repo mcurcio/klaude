@@ -5,7 +5,8 @@
 #   the user is 10001:10001, HOME=/home/claude, CLAUDE_CONFIG_DIR=/home/claude/.claude, DISABLE_AUTOUPDATER=1,
 #   KLAUDE_CLAUDE_BIN=/opt/klaude/claude/bin/claude,
 #   PATH's first entry is /opt/klaude/claude/bin; tini, git, jq, curl, inotifywait and sha256sum resolve;
-#   klaude-install-claude, klaude-entrypoint and klaude-ready are in /usr/local/bin, mode 0755, owned by root;
+#   mawk and flock too; klaude's scripts are in /usr/local/bin, mode 0755, owned by root, and the files they use in
+#   /usr/local/share/klaude, readable; the hooks name a script that is there;
 #   and no file named `claude` is anywhere in the image (Claude Code's licence grants no right to redistribute it).
 set -eu
 
@@ -29,15 +30,22 @@ fail() {
 [ "${KLAUDE_CLAUDE_BIN:-}" = /opt/klaude/claude/bin/claude ] ||
     fail "KLAUDE_CLAUDE_BIN is ${KLAUDE_CLAUDE_BIN:-unset}, want /opt/klaude/claude/bin/claude"
 [ "${PATH%%:*}" = /opt/klaude/claude/bin ] || fail "PATH starts with ${PATH%%:*}, want /opt/klaude/claude/bin"
-for tool in tini git jq curl inotifywait sha256sum; do
+for tool in tini git jq curl inotifywait sha256sum mawk flock; do
     command -v "$tool" >/dev/null || fail "$tool not found"
 done
-for script in klaude-install-claude klaude-entrypoint klaude-ready; do
+for script in klaude-install-claude klaude-entrypoint klaude-ready klaude-prepare-volumes klaude-checkout; do
     path=/usr/local/bin/$script
     [ -f "$path" ] || fail "$path missing"
     attributes=$(stat -c "%a %u %g" "$path")
     [ "$attributes" = "755 0 0" ] || fail "$path is mode/uid/gid $attributes, want 755 0 0"
 done
+share=/usr/local/share/klaude
+[ -r "$share/log-filter.awk" ] || fail "$share/log-filter.awk is not readable"
+for hook in $(jq -r ".hooks[][].hooks[].command | split(\" \")[0]" "$share/claude-settings.json"); do
+    [ -x "$hook" ] || fail "the hook $hook is no program"
+    hooks=1
+done
+[ "${hooks:-}" = 1 ] || fail "$share/claude-settings.json names no hook"
 found=$(find / -xdev -type f -name claude 2>/dev/null || true)
 [ -z "$found" ] || fail "the image contains Claude Code: $found"
 '

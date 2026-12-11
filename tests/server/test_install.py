@@ -19,7 +19,7 @@ from tests.server.conftest import (
     CONFIG_DIR,
     HOME,
     HOST_GATEWAY,
-    REPO_ROOT,
+    RUN_VOLUME,
     SYSTEM_PATH,
     ReleaseSite,
     chart_claude_code,
@@ -324,23 +324,6 @@ def test_chart_default_checksums_match_the_manifest() -> None:
     } == {"amd64": claude_code["amd64"], "arm64": claude_code["arm64"]}
 
 
-@pytest.fixture(scope="module")
-def chart_default_claude(server_image: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The chart's default Claude Code, installed by the image's own install step once for this module: the
-    directory to mount at CLAUDE_DIR."""
-    dest = tmp_path_factory.mktemp("real-claude")
-    fetched = subprocess.run(
-        ["sh", str(REPO_ROOT / "tests" / "server" / "fetch_claude.sh"), server_image, str(dest)],
-        capture_output=True,
-        text=True,
-        timeout=900,
-        check=False,
-    )
-    assert fetched.returncode == 0, fetched.stderr
-    assert fetched.stdout.splitlines()[-1] == str(dest / "claude" / "bin" / "claude")
-    return dest / "claude"
-
-
 @pytest.mark.network
 def test_chart_default_installs(server_image: str, chart_default_claude: Path) -> None:
     result = run(server_image, "claude", "--version", env={}, volumes={chart_default_claude: f"{CLAUDE_DIR}:ro"})
@@ -454,12 +437,11 @@ def test_the_real_claude_is_started_by_the_sign_in_alone(server_image: str, char
         "-c",
         script,
         env={
-            "KLAUDE_WORKSPACE_DIR": "workspace",
-            "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX": "test-server",
+            "KLAUDE_NAME": "test-server",
             "KLAUDE_MCP_SERVERS": json.dumps(servers),
         },
         volumes={chart_default_claude: f"{CLAUDE_DIR}:ro"},
-        extra=("--network", "none"),
+        extra=("--network", "none", *RUN_VOLUME),
     )
 
     assert "Remote Control eligibility" in result.stderr.partition("setup complete")[2], result.stderr

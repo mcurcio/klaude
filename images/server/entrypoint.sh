@@ -1,21 +1,23 @@
-#!/bin/sh
-# klaude-entrypoint: prepare the home, wait for the sign-in, then run Claude Code's Remote Control server in the
-# workspace. Signing in is the only step a person takes: the two questions Claude Code would still ask at a
-# terminal (step 6) are answered here.
+#!/bin/bash
+# klaude-entrypoint: prepare the home, wait for the sign-in, then run Claude Code's Remote Control servers: one per
+# repository, or a single one in the workspace when none is configured. Signing in is the only step a person takes: the
+# two questions Claude Code would still ask at a terminal (step 6) are answered here.
 #
 # Installed as /usr/local/bin/klaude-entrypoint in the server image; the image runs it as
-# `tini -- klaude-entrypoint` (tini reaps the server's children and forwards SIGTERM).
+# `tini -- klaude-entrypoint` (tini reaps the servers' children and forwards SIGTERM).
 #
 # Environment:
 #   HOME                                       set by the image (/home/claude); an absolute path
 #   CLAUDE_CONFIG_DIR                          set by the image (/home/claude/.claude); Claude Code's own variable:
 #                                              all its state, .claude.json and the sign-in included (the chart's
 #                                              config volume)
-#   KLAUDE_WORKSPACE_DIR                       required; relative to HOME: '/'-separated [A-Za-z0-9._-] segments,
-#                                              none starting with '.' (so no leading '/', no '..'); the chart's
-#                                              workspace volume is mounted there
-#   CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX  required; Claude Code reads it as the prefix of every session
-#                                              the server spawns, and it is also the server's --name
+#   KLAUDE_NAME                                required; the servers' --name: alone, or followed by the repository's
+#   KLAUDE_REPOSITORIES                        optional; a JSON array [{"name": ..., "url": ..., "setup": ...}]
+#                                              (default []); a name is [A-Za-z0-9._-]+, not starting with '.', and
+#                                              unique; setup is a bash script, or "" for none. klaude-checkout, which
+#                                              Claude Code's hooks run, reads it too
+#   KLAUDE_SESSIONS_PER_REPOSITORY             required with repositories; a number: the sessions a server takes, besides
+#                                              its standing one
 #   KLAUDE_MCP_SERVERS                         optional; a JSON object {"<name>": <Claude Code MCP server JSON>}
 #                                              (default {}); each is registered at user scope on every start
 #   GH_TOKEN                                   optional; when non-empty, git's https://github.com credential
@@ -25,10 +27,14 @@
 #   GIT_AUTHOR_*, GIT_COMMITTER_*              optional; git reads them itself
 #   PATH                                       set by the image; holds the installed `claude`
 #
+# Directories: /tmp and /run/klaude are writable and this container's alone (the chart's workspace volume and a memory
+# volume). klaude-checkout's header lists what is in /run/klaude.
+#
 # Steps, in order:
-#   1. Validate the required variables (exit 2 naming the variable).
-#   2. Create $HOME/$KLAUDE_WORKSPACE_DIR and $CLAUDE_CONFIG_DIR (each a no-op where a volume is mounted).
-#   3. When GH_TOKEN is non-empty, give the server's environment (GIT_CONFIG_COUNT/KEY/VALUE, which outrank every
+#   1. Validate the variables (exit 2 naming the variable).
+#   2. Empty /tmp (it outlives the container). Create $HOME/workspace and $CLAUDE_CONFIG_DIR (each a no-op where a volume
+#      is mounted).
+#   3. When GH_TOKEN is non-empty, give the servers' environment (GIT_CONFIG_COUNT/KEY/VALUE, which outrank every
 #      config file) the credential helper list for https://github.com: an empty entry, which drops any helper a
 #      config file in the home names (a storing one would write the token to disk), then the helper that
 #      prints username=x-access-token and password=$GH_TOKEN for `get`, read at use time.
@@ -39,17 +45,26 @@
 #   5. Register each KLAUDE_MCP_SERVERS entry: `claude mcp remove --scope user <name>` (its failure ignored),
 #      then `claude mcp add-json --scope user <name> <json>`. Values may hold ${VAR} references, which Claude
 #      Code expands from the environment when it connects. Servers not in the object are left alone. A failed
-#      add-json exits the entrypoint 1, naming the server: the server never runs without a configured MCP server.
+#      add-json exits the entrypoint 1, naming the server: no server ever runs without a configured MCP server.
 #   6. Declare the two answers Claude Code asks for at a terminal before it starts Remote Control, in
 #      $CLAUDE_CONFIG_DIR/.claude.json: remoteDialogSeen = true ("Enable Remote Control?") and
-#      projects["$HOME/$KLAUDE_WORKSPACE_DIR"].hasTrustDialogAccepted = true (workspace trust). One write, only when
+#      projects["$HOME/workspace"].hasTrustDialogAccepted = true (workspace trust). One write, only when
 #      either is not already true, through a temporary file renamed into place, under Claude Code's own lock on that
 #      file; every other key kept. A missing, empty or blank file counts as {}; one that holds anything but a single
 #      JSON object exits the entrypoint 1, naming it, and is left as it is.
-#   7. cd $HOME/$KLAUDE_WORKSPACE_DIR and exec claude remote-control --name "$CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX".
-#
-# The server exits after a lost connection it cannot restore; the kubelet then restarts the container.
-set -eu
+#   7. Run the servers, all at once:
+#        each repository     `klaude-checkout prepare`, then, whether or not that failed, in $HOME/workspace/<repository>:
+#                            claude remote-control --name "$KLAUDE_NAME <repository>" --spawn worktree
+#                              --capacity <sessions + 1> --settings <claude-settings.json: klaude-checkout's hooks>
+#        no repositories     in $HOME/workspace: claude remote-control --name "$KLAUDE_NAME"
+#      A server's stdout is its terminal interface: log-filter.awk keeps the log's lines of it. Its stderr is copied. Each
+#      line starts with the repository's name ("klaude" without repositories).
+#   8. The first server to exit (it does so after a lost connection it cannot restore) ends the container, for the kubelet
+#      to restart: stop the others, then exit with its status, or 1 if that is 0. On SIGTERM: stop them all, exit 0.
+set -euo pipefail
+
+run_dir=/run/klaude
+share_dir=/usr/local/share/klaude
 
 log() {
     echo "klaude-entrypoint: $*"
@@ -104,13 +119,23 @@ case ${HOME:-} in
     /*) ;;
     *) fail 2 "HOME must be set to an absolute path" ;;
 esac
-# One or more '/'-separated segments, none starting with '.', so no '..' and no leading '/'. jq's \A and \z
-# anchor the whole value (a newline cannot slip a second line past them).
-jq -ne --arg dir "${KLAUDE_WORKSPACE_DIR:-}" \
-    '$dir | test("\\A[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*\\z")' >/dev/null ||
-    fail 2 "KLAUDE_WORKSPACE_DIR must be a relative path of [A-Za-z0-9._-] segments, none starting with '.'"
-[ -n "${CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX:-}" ] ||
-    fail 2 "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX must be set"
+[ -n "${KLAUDE_NAME:-}" ] || fail 2 "KLAUDE_NAME must be set"
+repositories=${KLAUDE_REPOSITORIES:-}
+[ -n "$repositories" ] || repositories='[]'
+# jq's \A and \z anchor the whole value (a newline cannot slip a second line past them).
+jq -ne --argjson repositories "$repositories" '$repositories | type == "array" and
+    all(type == "object" and (.name, .url, .setup | type == "string") and .url != ""
+        and (.name | test("\\A[A-Za-z0-9_-][A-Za-z0-9._-]*\\z")))
+    and (map(.name) | length == (unique | length))' >/dev/null 2>&1 ||
+    fail 2 "KLAUDE_REPOSITORIES must be a JSON array of {name, url, setup}, each name unique and of [A-Za-z0-9._-]"
+export KLAUDE_REPOSITORIES="$repositories"
+names=()
+while IFS= read -r name; do
+    names+=("$name")
+done < <(jq -nr --argjson repositories "$repositories" '$repositories[].name')
+if [ "${#names[@]}" -gt 0 ] && ! [[ ${KLAUDE_SESSIONS_PER_REPOSITORY:-} =~ ^[1-9][0-9]{0,3}$ ]]; then
+    fail 2 "KLAUDE_SESSIONS_PER_REPOSITORY must be a number from 1"
+fi
 status=0
 check_setup || status=$?
 [ "$status" -ne 2 ] || fail 2 "invalid environment (see klaude-ready's message above)"
@@ -119,8 +144,11 @@ mcp_servers=${KLAUDE_MCP_SERVERS:-}
 jq -ne --argjson servers "$mcp_servers" '$servers | type == "object"' >/dev/null 2>&1 ||
     fail 2 "KLAUDE_MCP_SERVERS must be a JSON object"
 
-# 2. The workspace and Claude Code's state directory (klaude-ready has checked CLAUDE_CONFIG_DIR is absolute).
-workspace="$HOME/$KLAUDE_WORKSPACE_DIR"
+# 2. A clean /tmp, as a container's own would be; what cannot be deleted is no reason not to start. Then the workspace and
+# Claude Code's state directory (klaude-ready has checked CLAUDE_CONFIG_DIR is absolute).
+find /tmp -mindepth 1 -type d ! -perm -u+rwx -exec chmod u+rwx {} \; 2>/dev/null || true
+find /tmp -mindepth 1 -delete || log "could not empty /tmp"
+workspace="$HOME/workspace"
 config="$CLAUDE_CONFIG_DIR/.claude.json"
 mkdir -p -- "$workspace" "$CLAUDE_CONFIG_DIR"
 
@@ -219,6 +247,83 @@ lock_config
     [ ! -s "$tmp" ] || mv -f -- "$tmp" "$config"
 )
 
-# 7. The Remote Control server, in the workspace.
-cd -- "$workspace"
-exec claude remote-control --name "$CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"
+# 7. The servers. Hooks cannot write to the container's log: Claude Code keeps their output. They write to a FIFO that is
+# held open here, so it never ends and a writer never waits for a reader.
+rm -f -- "$run_dir/stopping"
+mkdir -p -- "$run_dir/locks" "$run_dir/claims"
+rm -f -- "$run_dir/log"
+mkfifo -- "$run_dir/log"
+exec 4<>"$run_dir/log"
+cat -- "$run_dir/log" 4>&- &
+copier=$!
+
+declare -A label_of=()
+filters=()
+
+# start_server <label> <repository, or empty> <directory> <claude remote-control arguments>
+start_server() {
+    local label=$1 repository=$2 directory=$3 out=$run_dir/$1.out err=$run_dir/$1.err
+    shift 3
+    mkdir -p -- "$directory"
+    rm -f -- "$out" "$err"
+    mkfifo -- "$out" "$err"
+    mawk -W interactive -v name="$label" -f "$share_dir/log-filter.awk" <"$out" 4>&- &
+    filters+=("$!")
+    sed -u "s/^/$label: /" <"$err" 4>&- &
+    filters+=("$!")
+    (
+        if [ -n "$repository" ]; then
+            # Its message is in the log. The server starts all the same: the next session tries again.
+            klaude-checkout prepare "$repository" >&2 || true
+        fi
+        cd -- "$directory"
+        exec claude remote-control "$@"
+    ) >"$out" 2>"$err" 4>&- &
+    label_of[$!]=$label
+}
+
+# wait_at_most <seconds> <pid>...: wait for these children; kill those still running then.
+wait_at_most() {
+    local limit=$1 timer
+    shift
+    (
+        sleep "$limit"
+        kill -KILL "$@" 2>/dev/null
+    ) 4>&- &
+    timer=$!
+    wait "$@" || true
+    kill "$timer" 2>/dev/null || true
+}
+
+# Claude Code removes the folders of its sessions as it stops: the file tells klaude-checkout to keep them.
+stop_servers() {
+    : >"$run_dir/stopping"
+    kill -TERM "${!label_of[@]}" 2>/dev/null || true
+}
+
+terminated=
+trap 'terminated=1; stop_servers' TERM INT
+if [ "${#names[@]}" -eq 0 ]; then
+    start_server klaude "" "$workspace" --name "$KLAUDE_NAME"
+fi
+for name in "${names[@]}"; do
+    start_server "$name" "$name" "$workspace/$name" --name "$KLAUDE_NAME $name" --spawn worktree \
+        --capacity "$((KLAUDE_SESSIONS_PER_REPOSITORY + 1))" --settings "$share_dir/claude-settings.json"
+done
+
+# 8. The first server to end, whichever it is.
+status=0
+wait -n -p ended "${!label_of[@]}" || status=$?
+if [ -z "$terminated" ]; then
+    echo "${label_of[$ended]}: server ended (exit $status); restarting the container"
+    [ "$status" -ne 0 ] || status=1
+    stop_servers
+else
+    status=0
+fi
+wait_at_most 20 "${!label_of[@]}"
+# What the servers said last. A process they left behind can hold the pipes open.
+wait_at_most 2 "${filters[@]}"
+exec 4>&-
+wait_at_most 1 "$copier"
+exit "$status"

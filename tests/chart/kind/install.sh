@@ -6,9 +6,9 @@
 # Installs the chart with tests/chart/kind/values.yaml and checks, while the server is signed out:
 #   - the pod becomes Ready (readiness is the API serving, not the sign-in; the kubelet's probe names the pod's IP as
 #     its Host, which the API's Host allowlist must take);
-#   - both volumes' PVCs (config and workspace) are Bound, and the server has the config volume at the home (with
-#     CLAUDE_CONFIG_DIR in it) and the workspace volume at the workspace, two separate mounts; the API has the config
-#     volume only;
+#   - both volumes' PVCs (config and workspace) are Bound; the server can write its home, /tmp and each folder of
+#     CLAUDE_CONFIG_DIR, those that grow on the workspace volume and the rest on the config volume, but not its root;
+#     the API sees neither the code nor the transcripts;
 #   - the Service's EndpointSlice holds the pod with its port resolved to api.port (the API is a native sidecar);
 #   - `claude --version` in the server starts with the chart's Claude Code version, and the binary is read-only;
 #   - the API's status says the next step is login and carries no sign-in attempt; the sign-in route is off (404);
@@ -24,7 +24,7 @@
 #   - after `helm uninstall` both PVCs are still there;
 #   - `helm install` of the same release name, with no existingClaim, adopts those same claims.
 # The pod downloads the real Claude Code at start; it is used on this runner only, never republished.
-# On failure it prints the pod's description and its three containers' logs.
+# On failure it prints the pod's description and its four containers' logs.
 # Needs bash 4.1 or later, kubectl, helm, jq, curl and docker (holding the API image).
 
 # Run by `sh install.sh` too: re-run under bash.
@@ -68,7 +68,7 @@ on_exit() {
   if [[ $status -ne 0 ]]; then
     echo "--- diagnostics (exit $status) ---" >&2
     kubectl -n "$namespace" describe pod -l "app.kubernetes.io/instance=$release" >&2 || true
-    for container in install api server; do
+    for container in volumes install api server; do
       echo "--- logs: $container ---" >&2
       kubectl -n "$namespace" logs "deploy/$release" -c "$container" >&2 || true
     done
@@ -119,7 +119,6 @@ for volume in config workspace; do
   [[ -n "$claim" ]] || claim="$release-$volume"
   claims+=("$claim")
 done
-workspace_dir=$(jq -r '.server.workspaceDir' <<<"$values")
 
 kubectl -n "$namespace" wait pod -l "app.kubernetes.io/instance=$release" --for=condition=Ready --timeout=60s
 echo "ok: pod Ready while signed out"
@@ -130,21 +129,36 @@ for claim in "${claims[@]}"; do
 done
 echo "ok: both PVCs Bound: ${claims[*]}"
 
-# The mounts as the containers see them: the config volume at the home, holding CLAUDE_CONFIG_DIR, and the workspace
-# at the workspace directory, each its own mount point in the server (mountinfo's fifth field); only the config
-# volume in the API.
+# in_container <container> <script>: runs the script with sh in the pod.
+in_container() {
+  kubectl -n "$namespace" exec "deploy/$release" -c "$1" -- sh -euc "$2"
+}
+
+# Writes as the server's user, and where each write landed: a volume the kubelet had to make a directory on would be
+# root's. The marks are read back from the API below.
 # shellcheck disable=SC2016 # expanded by the container's shell
-config_dir=$(kubectl -n "$namespace" exec "deploy/$release" -c server -- sh -c 'echo "$CLAUDE_CONFIG_DIR"')
-[[ "$config_dir" == /home/claude/.claude ]] || fail "the server's CLAUDE_CONFIG_DIR is $config_dir"
-# shellcheck disable=SC2016 # awk's field, not the shell's
-mount_points=$(kubectl -n "$namespace" exec "deploy/$release" -c server -- awk '{print $5}' /proc/self/mountinfo)
-for path in /home/claude "/home/claude/$workspace_dir"; do
-  grep -qx -- "$path" <<<"$mount_points" || fail "no volume is mounted at $path in the server: $mount_points"
-done
-api_volumes=$(kubectl -n "$namespace" get deploy "$release" -o json \
-  | jq -r '.spec.template.spec.initContainers[] | select(.name == "api") | [.volumeMounts[].name] | sort | join(",")')
-[[ "$api_volumes" == "api-tmp,config" ]] || fail "the API mounts $api_volumes, want api-tmp,config"
-echo "ok: config volume at the home ($config_dir in it) and the workspace at ~/$workspace_dir, apart; the API has the config only"
+in_container server '
+  config=/home/claude/.claude
+  for dir in /home/claude /home/claude/workspace /tmp /run/klaude "$config" \
+    "$config/projects" "$config/file-history" "$config/uploads" "$config/child-logs" "$config/telemetry"; do
+    echo mark >"$dir/kind-mark" || { echo "cannot write $dir"; exit 1; }
+  done
+  for dir in projects file-history uploads child-logs telemetry; do
+    [ -f "/home/claude/.klaude/claude/$dir/kind-mark" ] || { echo "$dir is not on the workspace volume"; exit 1; }
+  done
+  ! [ -e /home/claude/.klaude/claude/kind-mark ] || { echo "the sign-in is on the workspace volume"; exit 1; }
+  ! (echo mark >/kind-mark) 2>/dev/null || { echo "the root is writable"; exit 1; }
+' || fail "the server's volumes are not as they should be"
+echo "ok: the server writes its home, /tmp and Claude Code's folders, each on its volume, and not its root"
+
+# The API shares the sign-in, and nothing else.
+# shellcheck disable=SC2016 # expanded by the container's shell
+in_container api '
+  cat /home/claude/.claude/kind-mark >/dev/null
+  found=$(find /home/claude -name kind-mark ! -path /home/claude/.claude/kind-mark)
+  [ -z "$found" ] || { echo "the API sees $found"; exit 1; }
+' || fail "the API's volumes are not as they should be"
+echo "ok: the API sees the sign-in, neither the code nor the transcripts"
 
 # The endpoints, not a port-forward (which bypasses them): the Service must resolve to the API's port on the pod.
 # The endpoint controller follows readiness within moments: allow it 30 s.

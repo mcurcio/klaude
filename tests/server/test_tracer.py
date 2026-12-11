@@ -1,0 +1,150 @@
+"""The real Claude Code, from a session's start in the app to its command in its own folder, against a fake API: the
+hooks, the folders and the log, as the pod has them. No network and no real sign-in (tests/server/real_cli.py)."""
+
+import os
+import re
+import subprocess
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from tests.server.conftest import HOME, REPO_ROOT
+from tests.server.real_cli import NAME, TOKEN, RealCli, docker, make_certificates
+
+# network: the CLI itself is downloaded.
+pytestmark = [pytest.mark.docker, pytest.mark.network]
+
+# Fails until ~/installed exists; then takes a while, and leaves a file git ignores in the session's folder.
+SETUP = """[ -e ~/installed ] || { echo "example: not installed"; exit 3; }
+sleep 3
+echo ran >>node_modules"""
+
+
+@pytest.fixture(scope="module")
+def api_image() -> str:
+    """The API image, for its Python: KLAUDE_API_IMAGE, else built from this checkout."""
+    image = os.environ.get("KLAUDE_API_IMAGE")
+    if image:
+        return image
+    image = "klaude-api:test"
+    subprocess.run(["docker", "build", "--target", "api", "-t", image, "."], cwd=REPO_ROOT, check=True)
+    return image
+
+
+@pytest.fixture(scope="module")
+def certificates(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    directory = tmp_path_factory.mktemp("certificates")
+    make_certificates(directory)
+    return directory
+
+
+@pytest.fixture(scope="module")
+def cli(server_image: str, api_image: str, chart_default_claude: Path, certificates: Path) -> Iterator[RealCli]:
+    """One pod for the module, with a repository for each test."""
+    repositories = {"app": "", "crew": "", "standing": "", "installer": SETUP}
+    cli = RealCli(server_image, api_image, chart_default_claude, certificates, repositories)
+    try:
+        cli.served()
+        yield cli
+    finally:
+        cli.remove()
+
+
+def test_each_session_gets_its_own_folder_from_the_newest_code(cli: RealCli) -> None:
+    cli.sh(
+        "cd ~/elsewhere/app && echo pushed >later && git add . && git commit -qm later && git push -q origin HEAD:main"
+    )
+    sessions = [cli.start_session("app") for _ in range(2)]
+
+    for session in sessions:
+        answer = cli.ask(session, "pwd; git branch --show-current; cat later; echo mine >>README")
+        assert f"{cli.folder('app', session)}\\nklaude/session_{session}\\npushed\\n" in answer
+
+    for session in sessions:
+        assert cli.sh(f"cat {cli.folder('app', session)}/README") == "one\nmine\n"
+
+
+def test_a_subagent_works_inside_its_session(cli: RealCli) -> None:
+    session = cli.start_session("crew")
+    mark = uuid.uuid4().hex
+    # One by one: Claude Code refuses a subagent a git command it cannot see through.
+    commands = (f"echo {mark} >theirs", "git add theirs", "git commit -qm theirs", "echo committed in $(pwd)")
+    task = " ".join(f"RUN[{command}]RUN" for command in commands)
+    cli.call("say", session=session, text=f"AGENT{{{task}}}AGENT")
+    reported = re.compile(r"committed in (/[\w/.-]+)")
+    (folder,) = cli.until(lambda: {folder for text in cli.model() for folder in reported.findall(text)})
+    assert folder.startswith(f"{HOME}/workspace/crew/session_{session}/agent-")
+
+    cli.start_session("crew")
+
+    branch = f"klaude/session_{session}-{folder.rpartition('/')[2]}"
+    assert mark in cli.ask(session, f"git show {branch}:theirs; ls {folder}")
+
+
+def test_the_standing_session_gets_no_folder(cli: RealCli) -> None:
+    session = cli.standing_session("standing")
+    answer = cli.ask(session, "pwd")
+    assert f"{HOME}/workspace/standing\\n" in answer
+    assert any("standing session of standing" in text for text in cli.model())
+
+    cli.call("say", session=session, text="AGENT{RUN[echo it-ran-anyway]RUN}AGENT")
+    cli.until(lambda: any("start a new session for work on the repository" in text for text in cli.model()))
+
+    assert cli.sh("ls -A ~/workspace/standing") == ""
+    assert not any("it-ran-anyway" in text and "tool_result" in text for text in cli.model())
+
+
+def test_setup_comes_before_the_first_message_and_a_failure_blocks_it(cli: RealCli) -> None:
+    session = cli.start_session("installer")
+    cli.call("say", session=session, text="RUN[echo blocked-message]RUN")
+    reason = "the setup script for installer failed (exit 3): example: not installed. Send any message to run it again."
+    cli.until(lambda: any(reason in event for event in cli.call("events")))
+    assert not any("blocked-message" in text for text in cli.model())
+    assert f"installer: setup failed (exit 3) in session {session}" in cli.log()
+
+    cli.sh("touch ~/installed")
+
+    for _ in range(2):
+        assert '"content": "ran\\n' in cli.ask(session, "cat node_modules")
+
+
+def test_the_log_holds_events_and_nothing_anyone_wrote(cli: RealCli) -> None:
+    said = f"private-{uuid.uuid4().hex}"
+    session = cli.start_session("app")
+    cli.ask(session, f"echo {said}")
+
+    lines = cli.log().splitlines()
+
+    for line in ("app: Connecting", "app: Connected", f"app: session {session} started"):
+        assert lines.count(line) == 1, line
+    for private in (said, "A secret title", f"{NAME} app", TOKEN, "Capacity", "\x1b", "RUN["):
+        assert private not in cli.log()
+    assert all(
+        line.partition(": ")[0] in {"klaude-entrypoint", "app", "crew", "standing", "installer"} for line in lines
+    )
+
+
+def test_sessions_survive_a_restart_of_the_container(
+    server_image: str, api_image: str, chart_default_claude: Path, certificates: Path
+) -> None:
+    cli = RealCli(server_image, api_image, chart_default_claude, certificates, {"app": ""})
+    try:
+        cli.served()
+        # One with nothing in it, which Claude Code removes as it stops unless told otherwise, and one with a commit.
+        idle, working = cli.start_session("app"), cli.start_session("app")
+        cli.ask(working, "git switch -qc feature && git commit -q --allow-empty -m mine")
+
+        docker("restart", "-t", "20", cli.server)
+
+        assert "server ended" not in cli.log()
+        for session in (idle, working):
+            assert cli.sh(f"ls {cli.folder('app', session)}") == "README\n"
+        cli.until(lambda: cli.log().count("app: Connected") == 2)
+        cli.call("return", session=working)
+        cli.until(lambda: f"app: session {working} returned" in cli.log())
+        answer = cli.ask(working, "pwd; git branch --show-current; git log -1 --format=%s")
+        assert f"{cli.folder('app', working)}\\nfeature\\nmine\\n" in answer
+    finally:
+        cli.remove()

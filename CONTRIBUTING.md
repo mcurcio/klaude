@@ -38,7 +38,8 @@ The images and their tests:
 docker build --target server -t klaude-server:dev .
 docker build --target api -t klaude-api:dev .
 sh tests/server/smoke.sh klaude-server:dev
-KLAUDE_SERVER_IMAGE=klaude-server:dev uv run pytest tests/server      # docker, and network for the install step
+# docker, and network to download Claude Code; the real one runs against a fake API, without a sign-in:
+KLAUDE_SERVER_IMAGE=klaude-server:dev KLAUDE_API_IMAGE=klaude-api:dev uv run pytest tests/server
 sh tests/api/smoke.sh klaude-api:dev
 # The API against the real Claude Code, signed out, no credentials: fetch it through the install step first.
 bin=$(sh tests/server/fetch_claude.sh klaude-server:dev /path/to/scratch | tail -n 1)
