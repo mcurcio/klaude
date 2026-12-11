@@ -100,6 +100,26 @@ metrics:
     labels:
       release: prometheus
 
+telemetry:
+  enabled: true
+  otlp:
+    endpoint: http://otel-collector.monitoring.svc:4317
+    protocol: grpc
+    headersSecret:
+      name: otel-headers
+      key: headers
+  metrics: true
+  logs: false
+  traces: true
+  acceptContent: true
+  content:
+    prompts: false
+    responses: false
+    toolDetails: true
+  resourceAttributes:
+    deployment.environment: example
+    team: alice
+
 service:
   type: ClusterIP
   port: 8080

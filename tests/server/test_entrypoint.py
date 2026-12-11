@@ -631,6 +631,48 @@ def test_a_failed_clone_is_logged_and_stops_no_server(start_server: StartServer)
     assert "gone: klaude: could not clone the repository: " in server.logs()
 
 
+TELEMETRY_ATTRIBUTES = "service.name=klaude,k8s.pod.name=p"
+
+
+def resource_attributes(server: Server) -> dict[str, str | None]:
+    """Each running server's folder, and its OTEL_RESOURCE_ATTRIBUTES (None when unset)."""
+    script = (
+        'for p in /proc/[0-9]*; do [ "$(tr "\\0" " " < "$p/cmdline" 2>/dev/null)" = "sleep 3600 " ] || continue; '
+        'printf "%s\\t%s\\n" "$(readlink "$p/cwd")" '
+        '"$(tr "\\0" "\\n" < "$p/environ" | sed -n "s/^OTEL_RESOURCE_ATTRIBUTES=/=/p")"; done'
+    )
+    found: dict[str, str | None] = {}
+    for line in server.sh(script).stdout.splitlines():
+        directory, _, value = line.partition("\t")
+        found[directory] = value[1:] if value else None
+    return found
+
+
+def test_each_repository_server_names_its_repository_in_the_telemetry(start_server: StartServer) -> None:
+    server = start_server(
+        env={**repositories("app", "docs"), "OTEL_RESOURCE_ATTRIBUTES": TELEMETRY_ATTRIBUTES}, setup=ORIGINS
+    )
+    served(server, "app", "docs")
+
+    assert resource_attributes(server) == {
+        f"{HOME}/{WORKSPACE}/{name}": f"{TELEMETRY_ATTRIBUTES},klaude.repository={name}" for name in ("app", "docs")
+    }
+
+
+def test_no_telemetry_attributes_are_made_up(start_server: StartServer) -> None:
+    server = start_server(env=repositories("app"), setup=ORIGINS)
+    served(server, "app")
+
+    assert resource_attributes(server) == {f"{HOME}/{WORKSPACE}/app": None}
+
+
+def test_the_server_without_repositories_keeps_the_attributes_as_they_are(start_server: StartServer) -> None:
+    server = start_server(env={**BASE_ENV, "OTEL_RESOURCE_ATTRIBUTES": TELEMETRY_ATTRIBUTES}, setup=SIGN_IN)
+    started(server)
+
+    assert server.server_env()["OTEL_RESOURCE_ATTRIBUTES"] == TELEMETRY_ATTRIBUTES
+
+
 def test_the_locks_a_killed_git_left_are_gone_after_a_restart(start_server: StartServer) -> None:
     server = start_server(env=repositories("app"), setup=ORIGINS)
     served(server, "app")

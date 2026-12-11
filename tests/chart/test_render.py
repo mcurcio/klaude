@@ -321,6 +321,13 @@ def test_one_port_for_api_and_metrics_is_refused() -> None:
         ({"git": {"authorName": "alice"}}, "GIT_COMMITTER_NAME"),
         ({"git": {"authorEmail": "alice@example.com"}}, "GIT_AUTHOR_EMAIL"),
         ({"git": {"tokenSecret": {"name": "gh", "key": "pat"}}}, "GH_TOKEN"),
+        ({"telemetry": {"enabled": True, "otlp": {"endpoint": "http://otel:4318"}}}, "OTEL_RESOURCE_ATTRIBUTES"),
+        ({"telemetry": {"enabled": True, "otlp": {"endpoint": "http://otel:4318"}}}, "CLAUDE_CODE_ENABLE_TELEMETRY"),
+        ({"telemetry": {"enabled": True, "otlp": {"endpoint": "http://otel:4318"}}}, "OTEL_LOG_USER_PROMPTS"),
+        (
+            {"telemetry": {"enabled": True, "otlp": {"endpoint": "http://otel:4318", "headersSecret": {"name": "o"}}}},
+            "OTEL_EXPORTER_OTLP_HEADERS",
+        ),
     ],
 )
 def test_extra_env_cannot_override_what_the_chart_sets(values: dict[str, object], name: str) -> None:
@@ -963,6 +970,109 @@ def test_no_scheduling_extras_by_default() -> None:
     pod = _pod(render())
     assert "affinity" not in pod
     assert "priorityClassName" not in pod
+
+
+# -- Usage telemetry (Claude Code's own OpenTelemetry export) -------------------------------------
+
+
+COLLECTOR = "http://otel-collector.monitoring:4318"
+
+
+def _telemetry(otlp: dict[str, object] | None = None, **values: object) -> dict[str, object]:
+    return {"telemetry": {"enabled": True, "otlp": {"endpoint": COLLECTOR, **(otlp or {})}, **values}}
+
+
+def _server_env(values: dict[str, object], **options: str) -> list[dict[str, Any]]:
+    env: list[dict[str, Any]] = _container(_pod(render(values, **options)), "server")["env"]
+    return env
+
+
+def _telemetry_env(values: dict[str, object]) -> dict[str, Any]:
+    return _env(_container(_pod(render(values)), "server"))
+
+
+def test_no_telemetry_by_default() -> None:
+    names = [e["name"] for e in _server_env({})]
+    assert not [name for name in names if name.startswith(("OTEL_", "CLAUDE_CODE_"))]
+    assert "KLAUDE_POD_NAME" not in names
+
+
+def test_telemetry_renders_exactly_this_environment() -> None:
+    env = _server_env(_telemetry(), release="demo", namespace="agents")
+    assert env[6:] == [
+        {"name": "KLAUDE_POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+        {"name": "CLAUDE_CODE_ENABLE_TELEMETRY", "value": "1"},
+        {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": COLLECTOR},
+        {"name": "OTEL_EXPORTER_OTLP_PROTOCOL", "value": "http/protobuf"},
+        {"name": "OTEL_METRICS_EXPORTER", "value": "otlp"},
+        {"name": "OTEL_LOGS_EXPORTER", "value": "otlp"},
+        {"name": "OTEL_LOG_USER_PROMPTS", "value": "0"},
+        {"name": "OTEL_LOG_ASSISTANT_RESPONSES", "value": "0"},
+        {"name": "OTEL_LOG_TOOL_DETAILS", "value": "0"},
+        {"name": "OTEL_METRICS_INCLUDE_SESSION_ID", "value": "true"},
+        {"name": "OTEL_METRICS_INCLUDE_ACCOUNT_UUID", "value": "false"},
+        {
+            "name": "OTEL_RESOURCE_ATTRIBUTES",
+            "value": "service.name=klaude,k8s.namespace.name=agents,"
+            "k8s.pod.name=$(KLAUDE_POD_NAME),klaude.release=demo",
+        },
+    ]
+
+
+def test_telemetry_signals_protocol_and_content() -> None:
+    values = _telemetry(
+        otlp={"protocol": "grpc"},
+        metrics=False,
+        logs=False,
+        traces=True,
+        acceptContent=True,
+        content={"prompts": True, "responses": True, "toolDetails": True},
+    )
+    env = _telemetry_env(values)
+    assert env["OTEL_EXPORTER_OTLP_PROTOCOL"] == "grpc"
+    assert env["OTEL_METRICS_EXPORTER"] == "none"
+    assert env["OTEL_LOGS_EXPORTER"] == "none"
+    assert env["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"] == "1"
+    assert env["OTEL_TRACES_EXPORTER"] == "otlp"
+    for name in ("OTEL_LOG_USER_PROMPTS", "OTEL_LOG_ASSISTANT_RESPONSES", "OTEL_LOG_TOOL_DETAILS"):
+        assert env[name] == "1"
+
+
+def test_telemetry_content_switches_one_by_one() -> None:
+    values = _telemetry(acceptContent=True, content={"toolDetails": True})
+    env = _telemetry_env(values)
+    assert env["OTEL_LOG_USER_PROMPTS"] == "0"
+    assert env["OTEL_LOG_ASSISTANT_RESPONSES"] == "0"
+    assert env["OTEL_LOG_TOOL_DETAILS"] == "1"
+
+
+def test_telemetry_headers_from_a_secret() -> None:
+    env = _telemetry_env(_telemetry(otlp={"headersSecret": {"name": "otel", "key": "auth"}}))
+    assert env["OTEL_EXPORTER_OTLP_HEADERS"] == {"secretKeyRef": {"name": "otel", "key": "auth"}}
+    assert "OTEL_EXPORTER_OTLP_HEADERS" not in _telemetry_env(_telemetry())
+
+
+def test_telemetry_resource_attributes_follow_klaudes_own() -> None:
+    values = _telemetry(resourceAttributes={"team": "platform", "deployment.environment": "prod"})
+    attributes = _telemetry_env(values)["OTEL_RESOURCE_ATTRIBUTES"].split(",")
+    assert attributes[4:] == ["deployment.environment=prod", "team=platform"]
+    assert attributes[0] == "service.name=klaude"
+
+
+def test_the_pod_name_is_defined_before_the_attributes_that_expand_it() -> None:
+    names = [e["name"] for e in _server_env(_telemetry())]
+    assert names.index("KLAUDE_POD_NAME") < names.index("OTEL_RESOURCE_ATTRIBUTES")
+
+
+def test_telemetry_goes_to_the_server_alone() -> None:
+    pod = _pod(render(_telemetry()))
+    for container in pod["initContainers"]:
+        assert "OTEL_" not in json.dumps(container)
+
+
+def test_extra_env_may_configure_opentelemetry_while_telemetry_is_off() -> None:
+    extra = {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": "http://elsewhere:4318"}
+    assert _server_env({"server": {"extraEnv": [extra]}})[-1] == extra
 
 
 # -- NOTES.txt -----------------------------------------------------------------------------------

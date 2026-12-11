@@ -192,9 +192,9 @@ Adapt both rules to your cluster:
 - `except` must cover your cluster's own pod, service and node ranges. If one of them is not in the list, add it: what
   listens there on port 443 is reachable otherwise.
 
-An MCP server, a git host or a proxy on a private address then needs a rule of its own; so does git over SSH (port 22).
-Containers that Docker runs are in the pod's network, under the same rules. Your network plugin must support egress rules:
-without that, they do nothing. klaude's tests check the rendered policy, not a plugin.
+An MCP server, a git host or a proxy on a private address then needs a rule of its own; so does git over SSH (port 22),
+and the collector of `telemetry.otlp.endpoint`. Containers that Docker runs are in the pod's network, under the same rules.
+Your network plugin must support egress rules: without that, they do nothing. klaude's tests check the rendered policy, not a plugin.
 
 To allow single hosts, filter by name in your network plugin or a proxy. These are the hosts, taken from each project's
 documentation or seen in a test. **It is not a complete list**:
@@ -275,6 +275,19 @@ The pages of the sign-in open in your browser, not in the pod. Block the telemet
 | `metrics.podMonitor.enabled` | boolean | `false` | Renders a Prometheus Operator PodMonitor (needs its CRD). With `networkPolicy.enabled`, also admit your Prometheus in `networkPolicy.metricsFrom`, or the scrape is dropped. |
 | `metrics.podMonitor.interval` | string | `""` | The scrape interval; empty uses Prometheus' own. |
 | `metrics.podMonitor.labels` | map | `{}` | Extra labels on the PodMonitor, e.g. for your Prometheus' selector. |
+| `telemetry.enabled` | boolean | `false` | Claude Code's own usage telemetry over OpenTelemetry (`CLAUDE_CODE_ENABLE_TELEMETRY=1`), from every server and session. See [Usage telemetry](../../README.md#usage-telemetry). With `networkPolicy.egress` set, admit the collector there. |
+| `telemetry.otlp.endpoint` | string | `""` | The collector's OTLP endpoint, `http://` or `https://` (`OTEL_EXPORTER_OTLP_ENDPOINT`). Required with `telemetry.enabled`. |
+| `telemetry.otlp.protocol` | string | `http/protobuf` | `grpc`, `http/protobuf` or `http/json` (`OTEL_EXPORTER_OTLP_PROTOCOL`). |
+| `telemetry.otlp.headersSecret.name` | string | `""` | A Secret holding the exporter's headers, e.g. `Authorization=Bearer <token>` (`OTEL_EXPORTER_OTLP_HEADERS`). Unset when empty. |
+| `telemetry.otlp.headersSecret.key` | string | `headers` | The key in that Secret. |
+| `telemetry.metrics` | boolean | `true` | Metrics such as `claude_code.token.usage` and `claude_code.cost.usage` (`OTEL_METRICS_EXPORTER`: `otlp`, else `none`). |
+| `telemetry.logs` | boolean | `true` | Events such as `claude_code.api_request` (`OTEL_LOGS_EXPORTER`: `otlp`, else `none`). |
+| `telemetry.traces` | boolean | `false` | Spans, through Claude Code's beta enhanced telemetry (`CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1`, `OTEL_TRACES_EXPORTER=otlp`). |
+| `telemetry.acceptContent` | boolean | `false` | Must be `true` for any of `telemetry.content`: you accept that whoever reads the collector reads that content. |
+| `telemetry.content.prompts` | boolean | `false` | The prompts' text in the events (`OTEL_LOG_USER_PROMPTS`; `0` when off). |
+| `telemetry.content.responses` | boolean | `false` | Claude's answers in the events (`OTEL_LOG_ASSISTANT_RESPONSES`; `0` when off). |
+| `telemetry.content.toolDetails` | boolean | `false` | Tool arguments in the events, Bash commands included (`OTEL_LOG_TOOL_DETAILS`; `0` when off). |
+| `telemetry.resourceAttributes` | map | `{}` | Extra resource attributes on everything exported, after klaude's own: `service.name=klaude`, `k8s.namespace.name`, `k8s.pod.name`, `klaude.release` and, per repository, `klaude.repository` (those keys are refused). Keys and values use letters, digits and `. _ ~ : / @ + -`. |
 | `service.type` | string | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`. |
 | `service.port` | integer | `80` | The Service port (to the API). |
 | `persistence.config.enabled` | boolean | `true` | Claude Code's state, with the sign-in, on a PVC; `false`: an `emptyDir`, signed out on every new pod. See [The volumes](#the-volumes). |
