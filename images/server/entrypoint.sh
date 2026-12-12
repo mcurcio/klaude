@@ -16,8 +16,7 @@
 #                                              (default []); a name is [A-Za-z0-9._-]+, not starting with '.', and
 #                                              unique; setup is a bash script, or "" for none. klaude-checkout, which
 #                                              Claude Code's hooks run, reads it too
-#   KLAUDE_SESSIONS_PER_REPOSITORY             required with repositories; a number: the sessions a server takes, besides
-#                                              its standing one
+#   KLAUDE_SESSIONS_PER_REPOSITORY             required with repositories; a number: the sessions a server takes
 #   KLAUDE_MIN_FREE_SPACE                      required with repositories; a number and Mi, Gi or Ti: below it on the
 #                                              workspace volume, klaude-checkout refuses new sessions
 #   KLAUDE_MCP_SERVERS                         optional; a JSON object {"<name>": <Claude Code MCP server JSON>}
@@ -72,9 +71,11 @@
 #   8. Run the servers, all at once:
 #        each repository     delete the lock files that a killed git left in its shared clone: no git runs yet. Then
 #                            `klaude-checkout prepare`, then, whether or not that failed, in $HOME/workspace/<repository>:
-#                            claude remote-control --name "$KLAUDE_NAME <repository>" --spawn worktree
-#                              --capacity <sessions + 1> --settings <claude-settings.json: klaude-checkout's hooks>
-#        no repositories     in $HOME/workspace: claude remote-control --name "$KLAUDE_NAME"
+#                            claude remote-control --name "$KLAUDE_NAME <repository>" --no-create-session-in-dir
+#                              --spawn worktree --capacity <sessions>
+#                              --settings <claude-settings.json: klaude-checkout's hooks>
+#        no repositories     in $HOME/workspace: claude remote-control --name "$KLAUDE_NAME" --no-create-session-in-dir
+#      No server opens a session by itself: each session is one that someone started.
 #      With OTEL_RESOURCE_ATTRIBUTES set, a repository's server (and so its sessions) gets ",klaude.repository=<name>"
 #      appended to it.
 #      At most three repositories without a shared clone are cloned at a time; the others wait for their turn, and each
@@ -405,11 +406,11 @@ stop_servers() {
 terminated=
 trap 'terminated=1; stop_servers' TERM INT
 if [ "${#names[@]}" -eq 0 ]; then
-    start_server klaude "" "$workspace" --name "$KLAUDE_NAME"
+    start_server klaude "" "$workspace" --name "$KLAUDE_NAME" --no-create-session-in-dir
 fi
 for name in "${names[@]}"; do
-    start_server "$name" "$name" "$workspace/$name" --name "$KLAUDE_NAME $name" --spawn worktree \
-        --capacity "$((KLAUDE_SESSIONS_PER_REPOSITORY + 1))" --settings "$share_dir/claude-settings.json"
+    start_server "$name" "$name" "$workspace/$name" --name "$KLAUDE_NAME $name" --no-create-session-in-dir \
+        --spawn worktree --capacity "$KLAUDE_SESSIONS_PER_REPOSITORY" --settings "$share_dir/claude-settings.json"
 done
 
 # 9. The first server to end, whichever it is.

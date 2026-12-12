@@ -63,9 +63,15 @@ def test_refuses_a_repository_without_a_url() -> None:
     _refused({"repositories": [{"name": "app"}]})
 
 
-@pytest.mark.parametrize("sessions", [0, 32, 1.5, "4"])
+@pytest.mark.parametrize("sessions", [0, 33, 1.5, "4"])
 def test_refuses_a_number_of_sessions_out_of_range(sessions: object) -> None:
     _refused({"server": {"sessionsPerRepository": sessions}})
+
+
+@pytest.mark.parametrize("sessions", [1, 32])
+def test_accepts_up_to_claude_codes_capacity(sessions: int) -> None:
+    """32 is Claude Code's default `--capacity`, kept as the chart's cap; the server opens no session of its own."""
+    render({"server": {"sessionsPerRepository": sessions}})
 
 
 @pytest.mark.parametrize("space", ["2", "2G", "1.5Gi", "-1Gi", "2Gib", "", 2])

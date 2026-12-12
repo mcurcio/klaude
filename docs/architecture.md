@@ -18,8 +18,7 @@ sign-in with a claude.ai account. On this page `~` is `/home/claude`, the home i
 | Server | A `claude remote-control` process. Each repository has one, and all of them run in the pod's `server` container |
 | Entry | What a server looks like in the Claude apps: the place where you start a session in its repository |
 | Shared clone | The one clone of a repository, bare (without files to edit), that all its sessions' folders are made from |
-| Session | One conversation, with a `claude` process of its own, started by you in an entry |
-| Standing session | The session that Claude Code opens by itself in each entry. It has no checkout; it looks after what other sessions left (kept work, below) |
+| Session | One conversation, with a `claude` process of its own, started by you in an entry. No server opens one by itself |
 | Session folder and branch | A [git worktree](https://git-scm.com/docs/git-worktree), a folder with files checked out of the shared clone, on the branch `klaude/session_<id>`: where the session works |
 | Setup | The repository's script, or else the chart's default one, if you set either. It must succeed once in each session folder before Claude sees a message there |
 | Claim | A small record that says which process holds a session. While that process runs, the session is running. (Not a Kubernetes volume claim) |
@@ -33,14 +32,12 @@ flowchart TD
     repository -->|has one| server
     repository -->|is cloned once| clone[Shared clone]
     server -->|appears in the apps as| entry[Entry]
-    server -->|opens by itself| standing[Standing session]
     server -->|runs several| session[Session]
     session -->|works in| folder[Session folder and branch]
     clone -->|holds the history of| folder
     claim[Claim] -->|names the process of| session
     setup[Setup] -->|runs first in| folder
     folder -->|may leave| kept[Kept work]
-    standing -->|lists, pushes, deletes| kept
 ```
 
 Without `repositories` there is one server in `~/workspace`, and nothing on this page about clones, folders, setup, claims
@@ -140,10 +137,14 @@ While the servers run, klaude acts on a session only in three hooks, through whi
    folder that holds only the reason, and blocks every message in it with that reason.
 3. **Each message** (`UserPromptSubmit`). The claim passes to the session's own process. The first message runs the setup,
    which leaves a mark when it succeeds (a file in the data git keeps for that folder); until then the next message runs it
-   again. The standing session is told, with each message, which work is kept.
-4. **Restart.** As it stops, Claude Code has folders removed; klaude refuses that while the container is stopping. A session
-   that returns gets the folder it had, and no second setup. If the folder is gone, it is made again on the branch the session
-   was last on, or from the newest code if it left no commits; setup then runs again.
+   again.
+4. **Restart.** On an orderly stop (SIGTERM), Claude Code archives the server's sessions, as it does for a server that
+   opened none by itself (`--no-create-session-in-dir`), and has folders removed; klaude refuses that while the container
+   is stopping. So the sessions end and their folders stay, as kept work when anything in them is uncommitted. A session
+   can still return when its process ended while its server ran, or after a stop that gave Claude Code no chance to
+   archive (a lost node, SIGKILL); the second has not been tested. A session that returns gets the folder it had, and no
+   second setup. If the folder is gone, it is made again on the branch the session was last on, or from the newest code if
+   it left no commits; setup then runs again.
 5. **Clean-up,** when Claude Code ends a session (`WorktreeRemove`) and whenever the next one in the same repository starts.
    One check decides for both: a folder with [anything uncommitted](../README.md#sessions-and-repositories) stays, any other
    goes, with the files git ignores. A branch without commits of its own goes too. One with commits stays in the shared clone,

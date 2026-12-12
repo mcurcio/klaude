@@ -34,7 +34,8 @@ BASE_ENV = {"KLAUDE_NAME": NAME}
 CREDENTIALS = {"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}}
 WAITING_FOR_LOGIN = "klaude-entrypoint: waiting for setup (next step: login)"
 SETUP_COMPLETE = "klaude-entrypoint: setup complete"
-REMOTE_CONTROL = ["remote-control", "--name", NAME]
+# No server opens a session by itself: every session is one that someone started.
+REMOTE_CONTROL = ["remote-control", "--name", NAME, "--no-create-session-in-dir"]
 CONFIG = f"{CONFIG_DIR}/.claude.json"
 # What Claude Code saves when someone accepts its two prompts: workspace trust and "Enable Remote Control?".
 TRUSTED = {f"{HOME}/{WORKSPACE}": {"hasTrustDialogAccepted": True}}
@@ -604,7 +605,8 @@ def served(server: Server, *names: str) -> None:
         (
             f"{HOME}/{WORKSPACE}/{name}",
             [
-                *("remote-control", "--name", f"{NAME} {name}", "--spawn", "worktree", "--capacity", "5"),
+                *("remote-control", "--name", f"{NAME} {name}", "--no-create-session-in-dir"),
+                *("--spawn", "worktree", "--capacity", "4"),
                 *("--settings", "/usr/local/share/klaude/claude-settings.json"),
             ],
         )

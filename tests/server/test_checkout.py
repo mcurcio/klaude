@@ -135,12 +135,6 @@ class Repository:
     def status(self) -> object:
         return json.loads(self.sh("cat /run/klaude/status/$REPO.json"))
 
-    def standing(self) -> str:
-        """What the standing session is told with a message."""
-        result = self.hook("prompt", cwd=self.server)
-        assert result.status == 0, result.err
-        return str(json.loads(result.out)["hookSpecificOutput"]["additionalContext"])
-
     def inside(self, folder: str, name: str) -> str:
         result = self.hook("create", cwd=folder, name=name)
         assert result.status == 0, result.err
@@ -434,18 +428,39 @@ def test_a_later_process_with_the_same_pid_does_not_hold_the_session(repository:
     assert not repository.exists(folder)
 
 
-def test_the_standing_session_never_passes_for_the_one_it_looks_into(repository: Repository) -> None:
+def test_a_session_never_passes_for_the_one_it_looks_into(repository: Repository) -> None:
     """Claude's `cd` moves the hook's cwd, not the project directory."""
     folder = repository.session(1)
-    standing = {"CLAUDE_PROJECT_DIR": repository.server}
+    own = {"CLAUDE_PROJECT_DIR": repository.session(2, live=True)}
 
-    prompted = repository.hook("prompt", live=True, env=standing, cwd=folder)
-    created = repository.hook("create", env=standing, cwd=folder, name="agent-1")
+    prompted = repository.hook("prompt", live=True, env=own, cwd=folder)
+    created = repository.hook("create", env=own, cwd=folder, name="agent-1")
 
-    assert "start a new session" in json.loads(prompted.out)["hookSpecificOutput"]["additionalContext"]
-    assert (created.status, created.out) == (1, "")
-    repository.session(2)
+    assert (prompted.status, prompted.out) == (0, "")
+    assert created.out.startswith(f"{repository.server}/session_2/agent-1"), created.err
+    repository.session(3)
     assert not repository.exists(folder)
+
+
+def test_a_message_outside_every_sessions_folder_goes_on_untouched(repository: Repository) -> None:
+    """No server opens a session by itself, so no session sits in a server's folder: nothing there is told anything."""
+    result = repository.hook("prompt", cwd=repository.server)
+
+    assert (result.status, result.out, result.err) == (0, "", "")
+
+
+def test_a_message_in_a_sessions_folder_that_is_no_worktree_goes_on_without_setup(pod: Pod) -> None:
+    """Its folder was replaced by hand: nothing to run the setup in, and nothing to claim."""
+    repository = Repository(pod, "touch ~/setup-ran-$REPO")
+    # A number no other test uses: the claims are the pod's, not the repository's.
+    folder = repository.session(4242)
+    repository.sh(f"rm -r {folder} && mkdir {folder} && rm -f /run/klaude/claims/session_4242")
+
+    result = repository.hook("prompt", cwd=folder)
+
+    assert (result.status, result.out, result.err) == (0, "", "")
+    assert not repository.exists(f"{HOME}/setup-ran-{repository.name}")
+    assert not repository.exists("/run/klaude/claims/session_4242")
 
 
 # -- create ------------------------------------------------------------------------------------------------------------
@@ -524,7 +539,7 @@ def test_a_folder_deleted_by_hand_is_made_again(repository: Repository) -> None:
 
 
 REFUSED = {
-    "a subagent of the standing session": ("{server}", "agent-1", 1, "start a new session"),
+    "a subagent outside every session": ("{server}", "agent-1", 1, "start a new session"),
     "outside the workspace": ("/etc", "agent-1", 1, "start a new session"),
     "an unknown repository": (f"{HOME}/workspace/other", "bridge-session_9", 2, "unknown repository other"),
     "a name that climbs": ("{server}", "bridge-../../x", 2, "not a name"),
@@ -662,7 +677,8 @@ def test_a_full_workspace_refuses_the_session_and_says_what_is_large(repository:
     assert re.fullmatch(
         rf"klaude: {size} free on the workspace volume, below the 900000Ti a new session needs\."
         rf" Largest: ~/large-{repository.name} \(30[01]Mi\), ~/\S+ \({size}\), ~/\S+ \({size}\)\."
-        rf'{AGAIN} The "example {repository.name}" session can free space\.',
+        rf"{AGAIN} Free space from a running session or the server's container"
+        rf" \(`klaude-checkout kept {repository.name}` lists the kept work\), or grow the workspace volume\.",
         reason,
     ), reason
     assert repository.status() == {"ready": False, "kept": 0}
@@ -716,7 +732,6 @@ def test_the_large_folders_go_by_the_names_they_are_used_under(repository: Repos
 
     assert re.search(r" Largest: /tmp \(60\dMi\), ~/\.claude/projects \(50\dMi\), ", reason), reason
     assert ".klaude" not in reason
-    assert "Never delete ~/.klaude" in repository.standing()
 
 
 def test_the_end_of_a_refused_session_removes_what_it_got(repository: Repository) -> None:
@@ -783,7 +798,6 @@ def test_kept_lists_the_stashes_of_ended_sessions(repository: Repository) -> Non
     repository.session(3)
 
     assert repository.kept() == ["stash@{1} On klaude/session_1: by-1"]
-    assert "by-1" in repository.standing()
     assert repository.status() == {"ready": True, "kept": 1}
 
 
@@ -795,12 +809,9 @@ def test_nothing_is_called_safe_when_git_cannot_read_the_clone(repository: Repos
 
     assert (result.returncode, result.stdout) == (1, "")
     assert f"could not tell what is kept in {repository.name}: fatal: not a git repository" in result.stderr
-    told = repository.standing()
-    assert "No kept work" not in told
-    assert "take every session's folder and the shared clone for work that is nowhere else" in told
-    assert repository.status() == {"ready": True, "kept": None}
     repository.refused(2)
     assert repository.exists(f"{folder}/new")
+    assert repository.status() == {"ready": False, "kept": None}
 
 
 def test_kept_fails_when_git_cannot_list_the_worktrees(repository: Repository) -> None:
@@ -839,35 +850,6 @@ def test_a_branch_git_cannot_read_is_not_left_out(repository: Repository) -> Non
     assert "refs/heads/broken" in result.stderr
 
 
-def test_the_standing_session_is_told_of_the_kept_work_afresh(repository: Repository) -> None:
-    assert f"No kept work in {repository.name}." in repository.standing()
-    folder = repository.session(1)
-    repository.sh(f"cd {folder} && {COMMIT} && for i in $(seq 51); do git branch b$i; done")
-
-    told = repository.standing()
-
-    heading = f"\nKept work in {repository.name}:\n"
-    assert heading in told
-    *items, more = told.partition(heading)[2].splitlines()
-    assert len(items) == 50
-    assert all(re.fullmatch(r"branch \S+: 1 commits not pushed", item) for item in items)
-    assert more == "and 2 more"
-    assert repository.status() == {"ready": True, "kept": 52}
-    repository.sh(f"git -C {folder} push -q origin HEAD:theirs")
-    assert "No kept work" in repository.standing()
-    assert repository.status() == {"ready": True, "kept": 0}
-
-
-def test_the_standing_session_answers_while_a_session_is_being_made(repository: Repository) -> None:
-    """Its maker holds the lock, for minutes when a clone is slow."""
-    hold = "setsid flock /run/klaude/locks/$REPO sleep 30 >/dev/null 2>&1 & sleep 0.5"
-    repository.sh(hold)
-
-    assert "No kept work" in repository.standing()
-
-    assert repository.run("flock -n /run/klaude/locks/$REPO true").returncode == 1, "the lock was free by then"
-
-
 @pytest.mark.parametrize("left_on", ["git switch -q --detach", "git switch -q -c feature"], ids=["commit", "branch"])
 def test_a_folder_stays_when_where_it_was_cannot_be_recorded(repository: Repository, left_on: str) -> None:
     folder = repository.session(1)
@@ -882,10 +864,11 @@ def test_a_folder_stays_when_where_it_was_cannot_be_recorded(repository: Reposit
 
 
 def test_a_failed_fetch_stays_on_record_until_the_next_success(repository: Repository) -> None:
+    folder = repository.session(1)
     repository.sh("mv ~/origins/$REPO.git ~/origins/$REPO.away")
-    repository.refused(1)
+    repository.refused(2)
 
-    repository.standing()
+    assert repository.hook("remove", worktree_path=folder).status == 0
 
     assert repository.status() == {"ready": False, "kept": 0}
 

@@ -43,7 +43,7 @@ def certificates(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.fixture(scope="module")
 def cli(server_image: str, api_image: str, chart_default_claude: Path, certificates: Path) -> Iterator[RealCli]:
     """One pod for the module, with a repository for each test."""
-    repositories = {"app": "", "crew": "", "standing": "", "installer": SETUP, "away": "", "hookless": SETUP}
+    repositories = {"app": "", "crew": "", "fresh": "", "installer": SETUP, "away": "", "hookless": SETUP}
     cli = RealCli(server_image, api_image, chart_default_claude, certificates, repositories)
     try:
         cli.served()
@@ -96,17 +96,32 @@ def test_a_subagent_works_inside_its_session(cli: RealCli) -> None:
     assert mark in cli.ask(session, f"git show {branch}:theirs; ls {folder}")
 
 
-def test_the_standing_session_gets_no_folder(cli: RealCli) -> None:
-    session = cli.standing_session("standing")
-    answer = cli.ask(session, "pwd")
-    assert f"{HOME}/workspace/standing\\n" in answer
-    assert any("standing session of standing" in text for text in cli.model())
+def test_no_session_is_open_until_someone_starts_one(cli: RealCli) -> None:
+    """The server has been up since the module began: one it had opened by itself would be there by now."""
+    assert cli.sh("ls -A ~/workspace/fresh") == ""
 
-    cli.call("say", session=session, text="AGENT{RUN[echo it-ran-anyway]RUN}AGENT")
-    cli.until(lambda: any("start a new session for work on the repository" in text for text in cli.model()))
+    session = cli.start_session("fresh")
 
-    assert cli.sh("ls -A ~/workspace/standing") == ""
-    assert not any("it-ran-anyway" in text and "tool_result" in text for text in cli.model())
+    assert cli.sessions("fresh") == {session}
+    assert cli.sh("ls -A ~/workspace/fresh") == f"session_{session}\n"
+
+
+def test_without_repositories_no_session_is_open_until_someone_starts_one(
+    server_image: str, api_image: str, chart_default_claude: Path, certificates: Path
+) -> None:
+    """The one server in ~/workspace, as with the repositories' servers."""
+    cli = RealCli(server_image, api_image, chart_default_claude, certificates, {})
+    try:
+        workspace = f"{HOME}/workspace"
+        (environment,) = cli.until(lambda: [e for e, d in cli.call("environments").items() if d == workspace])
+
+        session = str(cli.call("start", directory=workspace))
+        # Served: it runs a command, in ~/workspace itself (no folder of its own without a repository).
+        assert f"{workspace}\\n" in cli.ask(session, "pwd")
+
+        assert {s for s, v in cli.call("sessions").items() if v["environment"] == environment} == {session}
+    finally:
+        cli.remove()
 
 
 def test_setup_comes_before_the_first_message_and_a_failure_blocks_it(cli: RealCli) -> None:
@@ -163,20 +178,20 @@ def test_the_log_holds_events_and_nothing_anyone_wrote(cli: RealCli) -> None:
     for private in (said, "A secret title", f"{NAME} app", TOKEN, "Capacity", "\x1b", "RUN["):
         assert private not in cli.log()
     assert all(
-        line.partition(": ")[0] in {"klaude-entrypoint", "app", "crew", "standing", "installer", "away", "hookless"}
+        line.partition(": ")[0] in {"klaude-entrypoint", "app", "crew", "fresh", "installer", "away", "hookless"}
         for line in lines
     )
 
 
-def test_sessions_survive_a_restart_of_the_container(
+def test_a_restart_ends_the_sessions_and_keeps_their_work(
     server_image: str, api_image: str, chart_default_claude: Path, certificates: Path
 ) -> None:
     cli = RealCli(server_image, api_image, chart_default_claude, certificates, {"app": ""})
     try:
         cli.served()
-        # One with nothing in it, which Claude Code removes as it stops unless told otherwise, and one with a commit.
-        idle, working = cli.start_session("app"), cli.start_session("app")
-        cli.ask(working, "git switch -qc feature && git commit -q --allow-empty -m mine")
+        working = cli.start_session("app")
+        folder = cli.folder("app", working)
+        cli.ask(working, "git switch -qc feature && git commit -q --allow-empty -m mine && echo draft >notes")
 
         # A session can write here. With the hooks off no server could start: they make the folders.
         cli.sh(f"cd {CONFIG_DIR} && jq '.disableAllHooks = true' settings.json >/tmp/s && cp /tmp/s settings.json")
@@ -184,25 +199,31 @@ def test_sessions_survive_a_restart_of_the_container(
         docker("restart", "-t", "20", cli.server)
 
         assert "server ended" not in cli.log()
-        for session in (idle, working):
-            assert cli.sh(f"ls {cli.folder('app', session)}") == "README\n"
-        cli.until(lambda: cli.log().count("app: Connected") == 2)
-        cli.call("return", session=working)
-        cli.until(lambda: f"app: session {working} returned" in cli.log())
-        answer = cli.ask(working, "pwd; git branch --show-current; git log -1 --format=%s")
-        assert f"{cli.folder('app', working)}\\nfeature\\nmine\\n" in answer
+        # Claude Code archived the session as its server stopped, so the new server does not take it back.
+        assert any(re.match(rf"\S*_{working}/archive ", event) for event in cli.call("events"))
+        cli.until(lambda: cli.log().count("app: Ready") == 2)
+        assert f"app: session {working} returned" not in cli.log()
+        # Its work stays, also once a new session has started and reclaimed what was not kept.
+        new = cli.start_session("app")
+        assert cli.sh(f"cd {folder} && git branch --show-current && git log -1 --format=%s && cat notes") == (
+            "feature\nmine\ndraft\n"
+        )
+        assert cli.sh("klaude-checkout kept app") == (
+            f"folder ~/workspace/app/session_{working}: uncommitted changes, branch feature\n"
+        )
+        assert "README" in cli.ask(new, "ls")
     finally:
         cli.remove()
 
 
-def test_a_full_workspace_refuses_new_sessions_and_the_standing_one_frees_it(
+def test_a_full_workspace_refuses_new_sessions_and_a_running_one_frees_it(
     server_image: str, api_image: str, chart_default_claude: Path, certificates: Path
 ) -> None:
     """The home, the transcripts and /tmp are one volume, and full to the last byte."""
     cli = RealCli(server_image, api_image, chart_default_claude, certificates, {"app": ""}, workspace_size="200m")
     try:
         cli.served()
-        standing = cli.standing_session("app")
+        running = cli.start_session("app")
         login = cli.sh("md5sum ~/.claude/.credentials.json")
         cli.sh("mkdir ~/large && ! cat /dev/zero >~/large/zeros 2>/dev/null")
         cli.sh("! echo x >/tmp/more")
@@ -211,11 +232,11 @@ def test_a_full_workspace_refuses_new_sessions_and_the_standing_one_frees_it(
 
         assert refusal.startswith(f"klaude: 0 free on the workspace volume, below the {MIN_FREE_SPACE} a new session")
         assert " Largest: ~/large (" in refusal
-        assert f'The \\"{NAME} app\\" session can free space.' in refusal
+        assert "Free space from a running session or the server's container" in refusal
+        assert "klaude-checkout kept app" in refusal
 
-        cli.ask(standing, "rm ~/large/zeros")
+        cli.ask(running, "rm ~/large/zeros")
 
-        assert any("No kept work in app." in text for text in cli.model())
         assert cli.sh("ls ~/large") == ""
         assert cli.sh("md5sum ~/.claude/.credentials.json") == login
         cli.ask(cli.start_session("app"), "cat README")

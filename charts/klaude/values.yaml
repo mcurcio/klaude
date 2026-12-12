@@ -5,9 +5,9 @@
 nameOverride: ""
 fullnameOverride: ""
 
-# The server's name: the machine name Remote Control shows (the pod's hostname), and the start of each standing session's
-# title ("klaude app"). A template: {version} (Claude Code's), {release} and {namespace} are filled in, dots as dashes,
-# for example "klaude-{version}". The result must be a DNS label: lower case, at most 63 characters.
+# The server's name: the machine name Remote Control shows (the pod's hostname). A template: {version} (Claude Code's),
+# {release} and {namespace} are filled in, dots as dashes, for example "klaude-{version}". The result must be a DNS
+# label: lower case, at most 63 characters.
 name: klaude
 
 # The pod's RuntimeClass, for example a VM-isolated runtime's. Empty: the cluster's default.
@@ -53,8 +53,7 @@ server:
     # built: when you change repository or tag, set the matching digest, or "" to pull by tag.
     digest: ""
     pullPolicy: IfNotPresent
-  # The sessions open at once in each repository, besides its standing one (1 to 31). An idle one counts until it is
-  # archived.
+  # The sessions open at once in each repository (1 to 32). An idle one counts until it is archived.
   sessionsPerRepository: 4
   # With less than this free on the workspace volume (Mi, Gi or Ti), new sessions in the repositories are refused, and the
   # refusal names the largest folders. Open sessions go on. Must be less than persistence.workspace.size. It is the free space
@@ -66,9 +65,9 @@ server:
   # DISABLE_GROWTHBOOK: each one disables Remote Control. Names that start with KLAUDE_ are the chart's.
   extraEnv: []
   # One container runs every server and session, so its memory limit holds for all together, and going over it can end them
-  # all. Plan about 160 MB for each repository (its server and its standing session), 96 MB for each open session that is
-  # idle, and 0.5 to 1 GiB for each that works. The 4Gi below suits one or two repositories. Twelve of them, idle, use
-  # about 2 GiB: with 16Gi, that leaves room for some 12 to 14 sessions at work, though sessionsPerRepository allows 48.
+  # all. Plan about 64 MB for each repository (its server), 96 MB for each open session that is idle, and 0.5 to 1 GiB
+  # for each that works. The 4Gi below suits one or two repositories. Twelve of them, idle, use about 0.8 GiB: with 16Gi,
+  # that leaves room for some 14 to 15 sessions at work, though sessionsPerRepository allows 48.
   # Raise the requests with the limits: they are what the scheduler keeps for the pod, and a pod above its memory request is
   # among the first to go when its node runs short.
   resources:

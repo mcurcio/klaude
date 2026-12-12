@@ -191,12 +191,10 @@ class RealCli:
         assert not any(mark in text for text in self.model())
         return found
 
-    def standing_session(self, repository: str) -> str:
-        """The session the server created itself."""
-        title = f"{NAME} {repository}"
-        sessions = self.until(lambda: {s: v for s, v in self.call("sessions").items() if v["title"] == title})
-        (session,) = sessions
-        return str(session)
+    def sessions(self, repository: str) -> set[str]:
+        """Every session of this repository's server, as the API has them."""
+        (environment,) = [e for e, d in self.call("environments").items() if d == f"{HOME}/workspace/{repository}"]
+        return {s for s, v in self.call("sessions").items() if v["environment"] == environment}
 
     def folder(self, repository: str, session: str) -> str:
         return f"{HOME}/workspace/{repository}/session_{session}/{repository}"
