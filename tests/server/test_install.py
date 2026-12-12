@@ -23,6 +23,7 @@ from tests.server.conftest import (
     SYSTEM_PATH,
     ReleaseSite,
     chart_claude_code,
+    entrypoint_stop_limit,
     run,
     write_executable,
 )
@@ -330,6 +331,25 @@ def test_chart_default_installs(server_image: str, chart_default_claude: Path) -
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.startswith(chart_claude_code()["version"])
+
+
+# What Claude Code may still send once its wait for a stopping server's sessions has ended: each request it makes then
+# gives up after 10 s (2.1.332), and the one that frees the folder is the last.
+RELEASE_REQUEST_SECONDS = 10
+
+
+@pytest.mark.network
+def test_the_entrypoint_gives_the_chart_default_claude_time_to_free_its_folder(chart_default_claude: Path) -> None:
+    """A server stopping waits up to shutdownGraceMs for its sessions before it frees its folder (its environment) with
+    Anthropic. Killed sooner by the entrypoint's stop_limit, it may leave the folder refused at the next start.
+
+    The number is read from the installed Claude Code itself, so a bump that waits longer fails here. When the pattern
+    is gone, find the server's wait again in the new release and update it."""
+    found = re.findall(rb"shutdownGraceMs\?\?(\d+)", (chart_default_claude / "bin" / "claude").read_bytes())
+    assert len(found) == 1, f"shutdownGraceMs defaults found: {found}"
+    shutdown_grace_seconds = int(found[0]) / 1000
+
+    assert entrypoint_stop_limit() >= shutdown_grace_seconds + RELEASE_REQUEST_SECONDS
 
 
 @pytest.mark.network

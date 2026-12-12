@@ -19,6 +19,8 @@ from tests.server.conftest import (
     REPO_ROOT,
     SERVER_MOUNTS,
     SETUP_SIGNAL_DIR,
+    entrypoint_stop_limit,
+    entrypoint_stop_waits,
 )
 
 if TYPE_CHECKING:
@@ -160,18 +162,14 @@ def test_one_replica_recreated() -> None:
 
 
 def test_the_pod_outlasts_every_wait_of_the_entrypoint_s_stop() -> None:
-    """A server killed before Claude Code frees its folder leaves that folder refused at the next start.
+    """A server killed before Claude Code frees its folder may leave that folder refused at the next start.
 
-    The entrypoint's stop waits, in order, are each top-level `wait_at_most`: the servers' (its stop_limit), then the
-    log's. The pod's grace period must outlast their sum, or the kubelet kills what the entrypoint still waits for.
+    The entrypoint's stop waits, in order, are each a `wait_at_most`: the servers' (its stop_limit), then the log's. The
+    pod's grace period must outlast their sum, or the kubelet kills what the entrypoint still waits for.
     """
-    entrypoint = (REPO_ROOT / "images" / "server" / "entrypoint.sh").read_text()
-    stop_limit = re.search(r"^stop_limit=(\d+)$", entrypoint, re.MULTILINE)
-    assert stop_limit is not None
-    waits = re.findall(r'^wait_at_most "?(\$stop_limit|\d+)"? ', entrypoint, re.MULTILINE)
-    assert "$stop_limit" in waits
-    total = sum(int(stop_limit[1]) if wait == "$stop_limit" else int(wait) for wait in waits)
-    assert _pod(render())["terminationGracePeriodSeconds"] > total
+    waits = entrypoint_stop_waits()
+    assert entrypoint_stop_limit() in waits
+    assert _pod(render())["terminationGracePeriodSeconds"] > sum(waits)
 
 
 def test_pod_security() -> None:

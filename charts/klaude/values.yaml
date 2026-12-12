@@ -35,7 +35,9 @@ clusterDomain: cluster.local
 # the node's architecture from downloadBaseUrl, checks its SHA-256 and places it on a volume both containers
 # mount read-only. The defaults are the version this klaude release was tested with. To run another version,
 # set version and both checksums (from <downloadBaseUrl>/<version>/manifest.json, platforms linux-x64 and
-# linux-arm64); only the running node's checksum is required.
+# linux-arm64); only the running node's checksum is required. klaude gives each server 40 seconds to stop, for
+# 2.1.332's 30-second wait for its sessions (shutdownGraceMs): a version that waits longer may leave folders
+# refused after a restart.
 claudeCode:
   version: "2.1.332"
   sha256:

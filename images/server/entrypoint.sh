@@ -85,7 +85,8 @@
 #   9. The first server to exit (it does so after a lost connection it cannot restore) ends the container, for the kubelet
 #      to restart: stop the others, then exit with its status, or 1 if that is 0. On SIGTERM: stop them all, exit 0. One that has not
 #      stopped 40 seconds later is killed. A server stopping waits up to 30 seconds for its sessions, then frees its folder (its
-#      environment) with Anthropic; killed before that, the folder stays served and the next start's server for it is refused.
+#      environment) with Anthropic; killed before that, the folder may stay served and the next start's server for it be
+#      refused. A SIGTERM while the container stops after a server's exit cuts none of that time short.
 #      The chart's terminationGracePeriodSeconds exceeds everything this waits for (tests/chart/test_render.py).
 set -euo pipefail
 
@@ -96,7 +97,10 @@ docker_dir=/run/klaude-docker
 setup_dir=/run/klaude-setup
 share_dir=/usr/local/share/klaude
 # Above Claude Code's own wait for its sessions as a server stops (shutdownGraceMs: 30000 in 2.1.332) plus the requests that
-# then free its folder. Recheck it on every bump of Claude Code.
+# then free its folder, quick on a healthy network. Each of those requests may take up to 10 s
+# before it gives up (2.1.332: stop the work, archive the sessions, then deregister), about 61 s in the worst case: a server
+# whose requests are that slow is killed before it frees its folder. tests/server/test_install.py reads shutdownGraceMs
+# from the real Claude Code and fails when this is not 10 s above it. Recheck it on every bump of Claude Code.
 stop_limit=40
 
 log() {
@@ -388,16 +392,21 @@ start_server() {
     label_of[$!]=$label
 }
 
-# wait_at_most <seconds> <pid>...: wait for these children; kill those still running then.
+# wait_at_most <seconds> <pid>...: wait for these children; kill those still running then. A trapped signal ends a
+# `wait` early, so each child is waited for again until it has gone: a SIGTERM during the stop cuts no time short.
 wait_at_most() {
-    local limit=$1 timer
+    local limit=$1 timer pid
     shift
     (
         sleep "$limit"
         kill -KILL "$@" 2>/dev/null
     ) 4>&- &
     timer=$!
-    wait "$@" || true
+    for pid in "$@"; do
+        while kill -0 "$pid" 2>/dev/null; do
+            wait "$pid" || true
+        done
+    done
     kill "$timer" 2>/dev/null || true
 }
 
