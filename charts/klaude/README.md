@@ -33,7 +33,10 @@ order:
    is not Ready then, so `helm --wait` fails and an alert on availability fires, although klaude works.
 6. **server** (server image): waits until Claude Code is signed in, then runs one `claude remote-control` for each
    repository, or one in `~/workspace` when none is configured, with nothing more to answer. It has no probes: when one
-   of them exits, on a connection it cannot restore, the container ends and the kubelet restarts it.
+   of them exits, on a connection it cannot restore, the container ends and the kubelet restarts it. On SIGTERM it gives
+   each server 40 seconds to stop, and the pod has 60 (`terminationGracePeriodSeconds`), so a pod takes up to a minute
+   to stop. Claude Code needs that time to free each server's folder with Anthropic: a server killed sooner leaves its
+   folder refused when the pod starts again, until Anthropic lets it go.
 
 All but the two Docker ones run as UID/GID 10001. Every container but `docker` has a read-only root filesystem, every
 capability dropped and no privilege escalation. `docker` is privileged and runs as root; `docker-disk` runs as root without

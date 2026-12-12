@@ -759,9 +759,9 @@ def test_sigterm_stops_every_server_at_once(start_server: StartServer, pod_volum
 def test_a_server_that_does_not_stop_is_killed(start_server: StartServer, stub_claude_dir: Path) -> None:
     stubborn = "#!/bin/bash\ntrap '' TERM\necho running >&2\nwhile :; do sleep 1; done\n"
     write_executable(stub_claude_dir / "bin" / "claude", stubborn)
-    # With 2 seconds for the entrypoint's 20.
+    # With 2 seconds for the entrypoint's stop_limit.
     copy = f"{HOME}/impatient"
-    impatient = f"sed 's/^stop_limit=20$/stop_limit=2/' /usr/local/bin/klaude-entrypoint >{copy}\n"
+    impatient = f"sed 's/^stop_limit=[0-9]*$/stop_limit=2/' /usr/local/bin/klaude-entrypoint >{copy}\n"
     server = start_server(setup=f"{SIGN_IN}\n{impatient}grep -qx stop_limit=2 {copy}\nexec bash {copy}")
     assert wait_until(lambda: True if "klaude: running" in server.logs() else None, timeout=20), server.logs()
 

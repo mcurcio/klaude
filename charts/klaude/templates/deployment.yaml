@@ -79,6 +79,9 @@ spec:
       runtimeClassName: {{ . | quote }}
       {{- end }}
       hostname: {{ $serverName | quote }}
+      # Above everything the server's entrypoint waits for on SIGTERM (its stop_limit for the servers, then their last log
+      # lines): a server killed before Claude Code frees its folder leaves that folder refused at the next start.
+      terminationGracePeriodSeconds: 60
       # The images' non-root identity (both use UID/GID 10001).
       securityContext:
         runAsUser: 10001

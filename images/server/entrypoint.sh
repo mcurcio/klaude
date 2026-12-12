@@ -84,7 +84,9 @@
 #      line starts with the repository's name ("klaude" without repositories).
 #   9. The first server to exit (it does so after a lost connection it cannot restore) ends the container, for the kubelet
 #      to restart: stop the others, then exit with its status, or 1 if that is 0. On SIGTERM: stop them all, exit 0. One that has not
-#      stopped 20 seconds later is killed.
+#      stopped 40 seconds later is killed. A server stopping waits up to 30 seconds for its sessions, then frees its folder (its
+#      environment) with Anthropic; killed before that, the folder stays served and the next start's server for it is refused.
+#      The chart's terminationGracePeriodSeconds exceeds everything this waits for (tests/chart/test_render.py).
 set -euo pipefail
 
 session_path=$PATH
@@ -93,7 +95,9 @@ run_dir=/run/klaude
 docker_dir=/run/klaude-docker
 setup_dir=/run/klaude-setup
 share_dir=/usr/local/share/klaude
-stop_limit=20
+# Above Claude Code's own wait for its sessions as a server stops (shutdownGraceMs: 30000 in 2.1.332) plus the requests that
+# then free its folder. Recheck it on every bump of Claude Code.
+stop_limit=40
 
 log() {
     echo "klaude-entrypoint: $*"

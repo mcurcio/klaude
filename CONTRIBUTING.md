@@ -134,6 +134,9 @@ chart's default Claude Code version (`claudeCode.version` with both checksums fr
 dependencies, the release tooling and GitHub Actions use `build(deps-dev)` and `ci(deps)`, which release nothing
 (`.github/dependabot.yml`).
 
+On a bump of Claude Code, recheck its `shutdownGraceMs` (30000 in 2.1.332) and keep `stop_limit` in
+`images/server/entrypoint.sh` above it.
+
 ## Releases
 
 Releases are automatic: on every merge to `main` that passes CI, [semantic-release](https://semantic-release.gitbook.io)
