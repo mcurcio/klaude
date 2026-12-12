@@ -155,8 +155,9 @@ dependencies, the release tooling and GitHub Actions use `build(deps-dev)` and `
 (`.github/dependabot.yml`).
 
 On a bump of Claude Code, recheck its `shutdownGraceMs` (30000 in 2.1.332) and keep `stop_limit` in
-`images/server/entrypoint.sh` above it. `tests/server/test_install.py` reads the number from the release and fails
-when `stop_limit` is not 10 seconds above it, or when it can no longer find the number.
+`images/server/entrypoint.sh` above it plus the requests that follow it (three of 10 seconds each and a 1.5-second
+pointer wait in 2.1.332). `tests/server/test_install.py` reads the number from the release and fails when `stop_limit`
+is below that worst case, or when it can no longer find the number. Recheck those requests too.
 
 ## Releases
 

@@ -333,9 +333,10 @@ def test_chart_default_installs(server_image: str, chart_default_claude: Path) -
     assert result.stdout.startswith(chart_claude_code()["version"])
 
 
-# What Claude Code may still send once its wait for a stopping server's sessions has ended: each request it makes then
-# gives up after 10 s (2.1.332), and the one that frees the folder is the last.
-RELEASE_REQUEST_SECONDS = 10
+# What a stopping server may still spend once its wait for its sessions (shutdownGraceMs) has ended, in 2.1.332: three
+# requests (stop the work, archive the sessions, deregister, the last one freeing the folder), each giving up after
+# 10 s, and a 1.5 s pointer wait.
+AFTER_SHUTDOWN_GRACE_SECONDS = 3 * 10 + 1.5
 
 
 @pytest.mark.network
@@ -349,7 +350,7 @@ def test_the_entrypoint_gives_the_chart_default_claude_time_to_free_its_folder(c
     assert len(found) == 1, f"shutdownGraceMs defaults found: {found}"
     shutdown_grace_seconds = int(found[0]) / 1000
 
-    assert entrypoint_stop_limit() >= shutdown_grace_seconds + RELEASE_REQUEST_SECONDS
+    assert entrypoint_stop_limit() >= shutdown_grace_seconds + AFTER_SHUTDOWN_GRACE_SECONDS
 
 
 @pytest.mark.network
