@@ -1,6 +1,7 @@
 """Shared fixtures for the server image's tests: every script runs inside the built image, never on the host."""
 
 import os
+import re
 import subprocess
 import threading
 import time
@@ -197,6 +198,28 @@ def chart_claude_code() -> dict[str, str]:
         "arm64": str(values["sha256"]["arm64"]),
         "downloadBaseUrl": str(values["downloadBaseUrl"]),
     }
+
+
+ENTRYPOINT = REPO_ROOT / "images" / "server" / "entrypoint.sh"
+
+
+def entrypoint_stop_limit() -> int:
+    """The entrypoint's stop_limit: the seconds a server has to stop before it is killed."""
+    found = re.search(r"^stop_limit=(\d+)$", ENTRYPOINT.read_text(), re.MULTILINE)
+    assert found is not None, "no stop_limit=<seconds> line in the entrypoint"
+    return int(found[1])
+
+
+def entrypoint_stop_waits() -> list[int]:
+    """The seconds of each `wait_at_most` the entrypoint calls, in order. Fails on one whose limit it cannot read."""
+    waits = []
+    for limit in re.findall(r"^\s*wait_at_most (\S+)", ENTRYPOINT.read_text(), re.MULTILINE):
+        if limit in ('"$stop_limit"', "$stop_limit"):
+            waits.append(entrypoint_stop_limit())
+        else:
+            assert limit.isdigit(), f"wait_at_most {limit}: neither a number of seconds nor $stop_limit"
+            waits.append(int(limit))
+    return waits
 
 
 class ReleaseSite:

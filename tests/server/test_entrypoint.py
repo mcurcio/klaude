@@ -785,6 +785,29 @@ def test_the_first_server_to_end_ends_the_container(start_server: StartServer, s
     assert f"docs: server ended (exit {status}); restarting the container" in server.logs()
 
 
+def test_a_sigterm_while_the_container_stops_cuts_no_servers_stop_short(
+    start_server: StartServer, stub_claude_dir: Path
+) -> None:
+    """docs' server ends; app's, asked to stop, takes 5 s to free its folder. The pod's SIGTERM comes in between."""
+    script = f"""#!/bin/bash
+[ "$1" = remote-control ] || exit 0
+[ "$PWD" = {HOME}/{WORKSPACE}/app ] || {{ sleep 3; exit 3; }}
+trap 'stopping=1' TERM
+while [ -z "${{stopping:-}}" ]; do sleep 0.2; done
+sleep 5
+echo stopped >&2
+"""
+    write_executable(stub_claude_dir / "bin" / "claude", script)
+    server = start_server(env=repositories("app", "docs"), setup=ORIGINS)
+    ended = "docs: server ended (exit 3); restarting the container"
+    assert wait_until(lambda: True if ended in server.logs() else None, timeout=20), server.logs()
+
+    subprocess.run(["docker", "stop", "-t", "15", server.name], capture_output=True, timeout=60, check=True)
+
+    assert server.exit_status() == 3
+    assert "app: stopped" in server.logs().splitlines()
+
+
 def test_a_server_that_ends_well_still_restarts_the_container(start_server: StartServer, stub_claude_dir: Path) -> None:
     """Its last words reach the log, each line with the repository's name."""
     script = "#!/bin/sh\necho 'on stdout'\necho 'on stderr' >&2\n"
