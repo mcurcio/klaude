@@ -84,7 +84,7 @@
 #      line starts with the repository's name ("klaude" without repositories).
 #   9. The first server to exit (it does so after a lost connection it cannot restore) ends the container, for the kubelet
 #      to restart: stop the others, then exit with its status, or 1 if that is 0. On SIGTERM: stop them all, exit 0. One that has not
-#      stopped 40 seconds later is killed. A server stopping waits up to 30 seconds for its sessions, then frees its folder (its
+#      stopped 65 seconds later is killed. A server stopping waits up to 30 seconds for its sessions, then frees its folder (its
 #      environment) with Anthropic; killed before that, the folder may stay served and the next start's server for it be
 #      refused. A SIGTERM while the container stops after a server's exit cuts none of that time short.
 #      The chart's terminationGracePeriodSeconds exceeds everything this waits for (tests/chart/test_render.py).
@@ -96,12 +96,12 @@ run_dir=/run/klaude
 docker_dir=/run/klaude-docker
 setup_dir=/run/klaude-setup
 share_dir=/usr/local/share/klaude
-# Above Claude Code's own wait for its sessions as a server stops (shutdownGraceMs: 30000 in 2.1.332) plus the requests that
-# then free its folder, quick on a healthy network. Each of those requests may take up to 10 s
-# before it gives up (2.1.332: stop the work, archive the sessions, then deregister), about 61 s in the worst case: a server
-# whose requests are that slow is killed before it frees its folder. tests/server/test_install.py reads shutdownGraceMs
-# from the real Claude Code and fails when this is not 10 s above it. Recheck it on every bump of Claude Code.
-stop_limit=40
+# Above the worst case of a server's stop in Claude Code 2.1.332: its own wait for its sessions (shutdownGraceMs: 30000),
+# then the three requests that free its folder (stop the work, archive the sessions, deregister), each giving up after
+# 10 s, and a 1.5 s pointer wait: about 61.5 s. On a healthy network the requests are quick. tests/server/test_install.py
+# reads shutdownGraceMs from the real Claude Code and fails when this is below that worst case. Recheck it on every bump
+# of Claude Code.
+stop_limit=65
 
 log() {
     echo "klaude-entrypoint: $*"

@@ -140,7 +140,7 @@ While the servers run, klaude acts on a session only in three hooks, through whi
    again.
 4. **Restart.** On an orderly stop (SIGTERM), Claude Code archives the server's sessions, as it does for a server that
    opened none by itself (`--no-create-session-in-dir`), frees the server's folder with Anthropic (up to 30 seconds after
-   SIGTERM, plus the requests; `klaude-entrypoint` allows 40, the pod 60), and has folders removed; klaude refuses that
+   SIGTERM, plus the requests; `klaude-entrypoint` allows 65, the pod 75), and has folders removed; klaude refuses that
    while the container is stopping. So the sessions end and their folders stay, as kept work when anything in them is
    uncommitted. A session can still return when its process ended while its server ran, or after a stop that gave Claude
    Code no chance to archive (a lost node, SIGKILL); the second has not been tested. A session that returns gets the

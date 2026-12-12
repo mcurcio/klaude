@@ -347,12 +347,12 @@ An upgrade, a lost node or a lost connection restarts the server. When the serve
 it SIGTERM, as on an upgrade, a drain or a deleted pod), every open session ends there: as a server stops, Claude Code
 archives its sessions, because no server opens a session by itself
 ([`--no-create-session-in-dir`](https://code.claude.com/docs/en/remote-control#resume-sessions-after-stopping-the-server)).
-Stopping takes up to a minute: each server waits up to 30 seconds for its sessions, then frees its folder with Anthropic
-(klaude gives it 40 seconds, the pod 60). When the server gets no chance to stop (a lost node, a container killed
-outright), nothing archives the sessions, and they may be served again when it starts; that case has not been tested.
-Nor is its folder freed: the next server for it may be refused ("This folder is already served") and end the container.
-A command that was running is lost, and so are Docker's containers and images when
-the pod was replaced.
+Stopping takes a little over a minute at most: each server waits up to 30 seconds for its sessions, then frees its
+folder with Anthropic (klaude gives it 65 seconds, enough even when each of those requests takes as long as Claude Code
+allows; the pod 75). When the server gets no chance to stop (a lost node, a container killed outright), nothing
+archives the sessions, and they may be served again when it starts; that case has not been tested. Nor is its folder
+freed: the next server for it may be refused ("This folder is already served") and end the container. A command that
+was running is lost, and so are Docker's containers and images when the pod was replaced.
 
 Their work stays on the workspace volume as [kept work](#sessions-and-repositories): a folder with uncommitted files is
 kept, and a branch with commits stays in the shared clone. To pick it up, start a new session and ask it to carry on from
@@ -547,8 +547,8 @@ claudeCode:
 The pod restarts with the new version on the next `helm upgrade`. Claude Code's own auto-updater is turned off:
 the pinned, checked binary is the only one that runs. A klaude release's default moves only when a maintainer
 bumps it by hand (no bot watches Claude Code's releases), so set the version yourself to take a newer one sooner.
-klaude gives each server 40 seconds to stop, for Claude Code 2.1.332's 30-second wait for its sessions
-(`shutdownGraceMs`): a version that waits longer may leave folders refused after a restart.
+klaude gives each server 65 seconds to stop, for Claude Code 2.1.332's 30-second wait for its sessions
+(`shutdownGraceMs`) and the requests after it: a version that waits longer may leave folders refused after a restart.
 
 ## Security model
 
