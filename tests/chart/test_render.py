@@ -160,6 +160,21 @@ def test_one_replica_recreated() -> None:
     assert deployment["spec"]["strategy"] == {"type": "Recreate"}
 
 
+def test_the_pod_outlasts_every_wait_of_the_entrypoint_s_stop() -> None:
+    """A server killed before Claude Code frees its folder leaves that folder refused at the next start.
+
+    The entrypoint's stop waits, in order, are each top-level `wait_at_most`: the servers' (its stop_limit), then the
+    log's. The pod's grace period must outlast their sum, or the kubelet kills what the entrypoint still waits for.
+    """
+    entrypoint = (REPO_ROOT / "images" / "server" / "entrypoint.sh").read_text()
+    stop_limit = re.search(r"^stop_limit=(\d+)$", entrypoint, re.MULTILINE)
+    assert stop_limit is not None
+    waits = re.findall(r'^wait_at_most "?(\$stop_limit|\d+)"? ', entrypoint, re.MULTILINE)
+    assert "$stop_limit" in waits
+    total = sum(int(stop_limit[1]) if wait == "$stop_limit" else int(wait) for wait in waits)
+    assert _pod(render())["terminationGracePeriodSeconds"] > total
+
+
 def test_pod_security() -> None:
     pod = _pod(render())
     assert pod["securityContext"] == {

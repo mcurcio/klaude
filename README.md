@@ -349,9 +349,12 @@ An upgrade, a lost node or a lost connection restarts the server. When the serve
 it SIGTERM, as on an upgrade, a drain or a deleted pod), every open session ends there: as a server stops, Claude Code
 archives its sessions, because no server opens a session by itself
 ([`--no-create-session-in-dir`](https://code.claude.com/docs/en/remote-control#resume-sessions-after-stopping-the-server)).
-When the server gets no chance to stop (a lost node, a container killed outright), nothing archives the sessions, and
-they may be served again when it starts; that case has not been tested. A command that was running is lost, and so are
-Docker's containers and images when the pod was replaced.
+Stopping takes up to a minute: each server waits up to 30 seconds for its sessions, then frees its folder with Anthropic
+(klaude gives it 40 seconds, the pod 60). When the server gets no chance to stop (a lost node, a container killed
+outright), nothing archives the sessions, and they may be served again when it starts; that case has not been tested.
+Nor is its folder freed: the next server for it may be refused ("This folder is already served") and end the container,
+until Anthropic lets the folder go. A command that was running is lost, and so are Docker's containers and images when
+the pod was replaced.
 
 Their work stays on the workspace volume as [kept work](#sessions-and-repositories): a folder with uncommitted files is
 kept, and a branch with commits stays in the shared clone. To pick it up, start a new session and ask it to carry on from

@@ -140,12 +140,13 @@ While the servers run, klaude acts on a session only in three hooks, through whi
    which leaves a mark when it succeeds (a file in the data git keeps for that folder); until then the next message runs it
    again.
 4. **Restart.** On an orderly stop (SIGTERM), Claude Code archives the server's sessions, as it does for a server that
-   opened none by itself (`--no-create-session-in-dir`), and has folders removed; klaude refuses that while the container
-   is stopping. So the sessions end and their folders stay, as kept work when anything in them is uncommitted. A session
-   can still return when its process ended while its server ran, or after a stop that gave Claude Code no chance to
-   archive (a lost node, SIGKILL); the second has not been tested. A session that returns gets the folder it had, and no
-   second setup. If the folder is gone, it is made again on the branch the session was last on, or from the newest code if
-   it left no commits; setup then runs again.
+   opened none by itself (`--no-create-session-in-dir`), frees the server's folder with Anthropic (up to 30 seconds after
+   SIGTERM, plus the requests; `klaude-entrypoint` allows 40, the pod 60), and has folders removed; klaude refuses that
+   while the container is stopping. So the sessions end and their folders stay, as kept work when anything in them is
+   uncommitted. A session can still return when its process ended while its server ran, or after a stop that gave Claude
+   Code no chance to archive (a lost node, SIGKILL); the second has not been tested. A session that returns gets the
+   folder it had, and no second setup. If the folder is gone, it is made again on the branch the session was last on, or
+   from the newest code if it left no commits; setup then runs again.
 5. **Clean-up,** when Claude Code ends a session (`WorktreeRemove`) and whenever the next one in the same repository starts.
    One check decides for both: a folder with [anything uncommitted](../README.md#sessions-and-repositories) stays, any other
    goes, with the files git ignores. A branch without commits of its own goes too. One with commits stays in the shared clone,
