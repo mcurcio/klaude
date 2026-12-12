@@ -112,6 +112,26 @@ done by hand:
 
 After any of these, also a bump by Dependabot, correct the versions in the README's [Tools](README.md#tools) table.
 
+### The OpenTelemetry Collector
+
+The chart's `telemetry.collector.image` (the sidecar of `telemetry.export: prometheus`) is pinned by tag and by the digest of
+its multi-architecture index, and bumped by hand, as `docker.image` is. Take a stable release of
+`otel/opentelemetry-collector-contrib` (not a `-nightly` tag) and its index digest, from the registry itself:
+
+```bash
+v=<collector version>
+docker buildx imagetools inspect "otel/opentelemetry-collector-contrib:$v" --format '{{json .Manifest.Digest}}'
+```
+
+Set both in `values.yaml` and the chart README's row, and check that the collector still takes the chart's configuration (its
+components change between releases):
+
+```bash
+helm template t charts/klaude -f charts/klaude/ci/telemetry-prometheus-values.yaml --show-only templates/telemetry-configmap.yaml \
+  | uv run python -c 'import sys, yaml; print(yaml.safe_load(sys.stdin)["data"]["config.yaml"])' > /tmp/collector.yaml
+docker run --rm -v /tmp/collector.yaml:/c.yaml "otel/opentelemetry-collector-contrib:$v" validate --config=/c.yaml
+```
+
 ## Commits and pull requests
 
 Commits and pull request titles follow [Conventional Commits](https://www.conventionalcommits.org). Pull requests

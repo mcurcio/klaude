@@ -15,6 +15,13 @@
 {{- if eq (int .Values.api.port) (int .Values.metrics.port) }}
 {{- fail "api.port and metrics.port must differ: the API serves its routes and its metrics on separate ports" }}
 {{- end }}
+{{- $collector := include "klaude.telemetryCollector" . }}
+{{- if $collector }}
+{{- $port := int .Values.telemetry.prometheus.port }}
+{{- if or (eq $port (int .Values.api.port)) (eq $port (int .Values.metrics.port)) }}
+{{- fail (printf "telemetry.prometheus.port (%d) must differ from api.port and metrics.port: every container of the pod shares its ports" $port) }}
+{{- end }}
+{{- end }}
 {{- /* The server env the chart sets: server.extraEnv comes last, so a duplicate would silently win over it. */}}
 {{- $telemetryEnv := include "klaude.telemetryEnv" . | fromYamlArray }}
 {{- $chartEnv := list "CLAUDE_CONFIG_DIR" }}
@@ -67,6 +74,10 @@ spec:
       {{- /* kubectl would take the first container, Docker's. */}}
       {{- $annotations = merge (dict) $annotations (dict "kubectl.kubernetes.io/default-container" "server") }}
       {{- end }}
+      {{- if $collector }}
+      {{- /* A new collector configuration rolls the pod. */}}
+      {{- $annotations = merge (dict "checksum/telemetry" (include "klaude.collectorConfig" . | sha256sum)) $annotations }}
+      {{- end }}
       {{- with $annotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
@@ -109,6 +120,33 @@ spec:
       {{- end }}
       # Memory limits never step down from one container to the next: some VM runtimes resize the VM as each starts.
       initContainers:
+        {{- if $collector }}
+        # Claude Code's metrics for Prometheus (telemetry.export: prometheus): a native sidecar, first, so it listens before
+        # any server starts (and its small memory limit comes first). It takes OTLP on loopback alone; only the scrape port
+        # is open to the pod's network.
+        - name: telemetry
+          image: {{ include "klaude.image" (dict "image" .Values.telemetry.collector.image "root" .) }}
+          imagePullPolicy: {{ .Values.telemetry.collector.image.pullPolicy }}
+          restartPolicy: Always
+          args:
+            - --config=/etc/klaude-telemetry/config.yaml
+          ports:
+            - name: telemetry
+              containerPort: {{ .Values.telemetry.prometheus.port }}
+              protocol: TCP
+          volumeMounts:
+            - name: telemetry-config
+              mountPath: /etc/klaude-telemetry
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.telemetry.collector.resources | nindent 12 }}
+        {{- end }}
         # Makes the directories the other containers mount: the kubelet would make a missing one as root.
         - name: volumes
           image: {{ include "klaude.image" (dict "image" .Values.server.image "root" .) }}
@@ -437,6 +475,11 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+        {{- if $collector }}
+        - name: telemetry-config
+          configMap:
+            name: {{ $fullname }}-telemetry
+        {{- end }}
         {{- if $docker.enabled }}
         # Docker's socket.
         - name: docker-run

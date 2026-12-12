@@ -347,3 +347,43 @@ def test_refuses_resource_attributes_that_would_break_the_list(attributes: dict[
 
 def test_accepts_resource_attributes_of_the_documented_characters() -> None:
     render({"telemetry": {**TELEMETRY, "resourceAttributes": {"team.id": "platform-1", "owner": "a_b~c:d/e@f+g"}}})
+
+
+PROMETHEUS = {"enabled": True, "export": "prometheus", "logs": False}
+
+
+def test_accepts_prometheus_mode_without_an_endpoint() -> None:
+    render({"telemetry": PROMETHEUS})
+
+
+def test_refuses_an_unknown_telemetry_export() -> None:
+    _refused({"telemetry": {**TELEMETRY, "export": "statsd"}})
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"logs": True},
+        {"traces": True},
+        {"metrics": False},
+        {"otlp": {"endpoint": "http://otel-collector.monitoring:4318"}},
+        {"otlp": {"headersSecret": {"name": "otel"}}},
+    ],
+    ids=["logs", "traces", "no-metrics", "otlp.endpoint", "otlp.headersSecret"],
+)
+def test_refuses_what_prometheus_mode_would_not_send(values: dict[str, object]) -> None:
+    """The collector takes metrics alone, and nothing leaves the pod for an OTLP endpoint."""
+    _refused({"telemetry": {**PROMETHEUS, **values}})
+
+
+def test_takes_prometheus_mode_switched_off_with_the_other_defaults() -> None:
+    render({"telemetry": {"enabled": False, "export": "prometheus"}})
+
+
+@pytest.mark.parametrize("port", [80, 1023, 4318, 65536, "9464"])
+def test_refuses_a_scrape_port_the_collector_cannot_take(port: object) -> None:
+    _refused({"telemetry": {**PROMETHEUS, "prometheus": {"port": port}}})
+
+
+def test_refuses_a_collector_image_digest_that_is_no_digest() -> None:
+    _refused({"telemetry": {"collector": {"image": {"digest": "latest"}}}})

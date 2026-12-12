@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import TYPE_CHECKING, Any
@@ -60,7 +61,7 @@ def test_defaults_render_exactly_the_base_objects() -> None:
 @pytest.mark.parametrize("values_file", CI_VALUES, ids=[p.name for p in CI_VALUES])
 def test_ci_values_render_only_known_kinds(values_file: Path) -> None:
     kinds = {d["kind"] for d in render(yaml.safe_load(values_file.read_text()))}
-    assert kinds <= DEFAULT_KINDS | {"PodMonitor"}
+    assert kinds <= DEFAULT_KINDS | {"PodMonitor", "ConfigMap"}
     assert not kinds & {"Ingress", "HTTPRoute", "Gateway", "PrometheusRule"}
 
 
@@ -1073,6 +1074,188 @@ def test_telemetry_goes_to_the_server_alone() -> None:
 def test_extra_env_may_configure_opentelemetry_while_telemetry_is_off() -> None:
     extra = {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": "http://elsewhere:4318"}
     assert _server_env({"server": {"extraEnv": [extra]}})[-1] == extra
+
+
+# -- Usage telemetry for Prometheus (telemetry.export: prometheus, the collector sidecar) ---------
+
+
+SCRAPER = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}}
+
+
+def _prometheus(**values: object) -> dict[str, object]:
+    return {"telemetry": {"enabled": True, "export": "prometheus", "logs": False, **values}}
+
+
+def _collector_config(values: dict[str, object]) -> dict[str, Any]:
+    (config_map,) = by_kind(render(values), "ConfigMap")
+    assert config_map["metadata"]["name"] == "t-klaude-telemetry"
+    config: dict[str, Any] = yaml.safe_load(config_map["data"]["config.yaml"])
+    return config
+
+
+@pytest.mark.parametrize("values", [{}, _telemetry()], ids=["default", "otlp"])
+def test_no_collector_unless_prometheus_mode(values: dict[str, object]) -> None:
+    docs = render(values)
+    assert not by_kind(docs, "ConfigMap")
+    pod = _pod(docs)
+    assert [c["name"] for c in pod["initContainers"]] == ["volumes", "install", "api"]
+    assert "telemetry-config" not in {v["name"] for v in pod["volumes"]}
+
+
+def test_the_collector_sidecar() -> None:
+    pod = _pod(render(_prometheus()))
+    # First: it listens before any server starts, and its memory limit is the smallest.
+    assert [c["name"] for c in pod["initContainers"]] == ["telemetry", "volumes", "install", "api"]
+    image = CHART_VALUES["telemetry"]["collector"]["image"]
+    assert _container(pod, "telemetry") == {
+        "name": "telemetry",
+        "image": f"otel/opentelemetry-collector-contrib:{image['tag']}@{image['digest']}",
+        "imagePullPolicy": "IfNotPresent",
+        "restartPolicy": "Always",
+        "args": ["--config=/etc/klaude-telemetry/config.yaml"],
+        "ports": [{"name": "telemetry", "containerPort": 9464, "protocol": "TCP"}],
+        "volumeMounts": [{"name": "telemetry-config", "mountPath": "/etc/klaude-telemetry", "readOnly": True}],
+        "securityContext": {
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+        },
+        "resources": {"requests": {"cpu": "50m", "memory": "256Mi"}, "limits": {"memory": "256Mi"}},
+    }
+    assert {v["name"]: v for v in pod["volumes"]}["telemetry-config"] == {
+        "name": "telemetry-config",
+        "configMap": {"name": "t-klaude-telemetry"},
+    }
+
+
+def test_the_collector_keeps_the_memory_limits_from_stepping_down() -> None:
+    pod = _pod(render(_prometheus()))
+    limits = [c["resources"]["limits"]["memory"] for c in pod["initContainers"] + pod["containers"]]
+    assert limits == ["256Mi", "256Mi", "256Mi", "1Gi", "4Gi"]
+
+
+def test_the_collector_image_is_pinned_by_tag_and_digest() -> None:
+    image = CHART_VALUES["telemetry"]["collector"]["image"]
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", image["tag"])
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", image["digest"])
+
+
+def test_the_collector_takes_otlp_on_loopback_and_serves_prometheus() -> None:
+    config = _collector_config(_prometheus())
+    assert config["receivers"] == {"otlp": {"protocols": {"http": {"endpoint": "127.0.0.1:4318"}}}}
+    assert config["exporters"] == {"prometheus": {"endpoint": ":9464", "resource_constant_labels": {"included": ["*"]}}}
+    # Its own metrics are off: nothing else of it listens.
+    assert config["service"]["telemetry"] == {"metrics": {"level": "none"}}
+    assert config["service"]["pipelines"] == {
+        "metrics": {
+            "receivers": ["otlp"],
+            "processors": ["filter/claude-code", "transform/identity"],
+            "exporters": ["prometheus"],
+        }
+    }
+    assert _collector_config(_prometheus(prometheus={"port": 9500}))["exporters"]["prometheus"]["endpoint"] == ":9500"
+
+
+def test_the_collector_keeps_only_claude_codes_metrics() -> None:
+    assert _collector_config(_prometheus())["processors"]["filter/claude-code"] == {
+        "error_mode": "propagate",
+        "metrics": {"metric": [r'not IsMatch(metric.name, "^claude_code\\.")']},
+    }
+
+
+def test_the_collector_deletes_the_accounts_identity_everywhere() -> None:
+    transform = _collector_config(_prometheus())["processors"]["transform/identity"]
+    assert transform["error_mode"] == "propagate"
+    assert transform["metric_statements"] == [
+        {
+            "context": context,
+            "statements": [
+                rf'delete_matching_keys({context}.attributes, "^(user|enduser)\\.")',
+                f'delete_key({context}.attributes, "organization.id")',
+            ],
+        }
+        for context in ("resource", "scope", "datapoint")
+    ]
+
+
+def test_a_new_collector_configuration_rolls_the_pod() -> None:
+    def checksum(values: dict[str, object]) -> str:
+        docs = render(values)
+        (config_map,) = by_kind(docs, "ConfigMap")
+        (deployment,) = by_kind(docs, "Deployment")
+        found: str = deployment["spec"]["template"]["metadata"]["annotations"]["checksum/telemetry"]
+        assert found == hashlib.sha256(config_map["data"]["config.yaml"].rstrip("\n").encode()).hexdigest()
+        return found
+
+    assert checksum(_prometheus()) != checksum(_prometheus(prometheus={"port": 9500}))
+
+
+def test_prometheus_mode_sends_the_collector_metrics_alone() -> None:
+    env = _server_env(_prometheus(), release="demo", namespace="agents")
+    assert env[6:] == [
+        {"name": "KLAUDE_POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+        {"name": "CLAUDE_CODE_ENABLE_TELEMETRY", "value": "1"},
+        {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": "http://127.0.0.1:4318"},
+        {"name": "OTEL_EXPORTER_OTLP_PROTOCOL", "value": "http/protobuf"},
+        {"name": "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "value": "cumulative"},
+        {"name": "OTEL_METRICS_EXPORTER", "value": "otlp"},
+        {"name": "OTEL_LOGS_EXPORTER", "value": "none"},
+        {"name": "OTEL_TRACES_EXPORTER", "value": "none"},
+        {"name": "OTEL_LOG_USER_PROMPTS", "value": "0"},
+        {"name": "OTEL_LOG_ASSISTANT_RESPONSES", "value": "0"},
+        {"name": "OTEL_LOG_TOOL_DETAILS", "value": "0"},
+        {"name": "OTEL_METRICS_INCLUDE_SESSION_ID", "value": "true"},
+        {"name": "OTEL_METRICS_INCLUDE_ACCOUNT_UUID", "value": "false"},
+        {
+            "name": "OTEL_RESOURCE_ATTRIBUTES",
+            "value": "service.name=klaude,k8s.namespace.name=agents,"
+            "k8s.pod.name=$(KLAUDE_POD_NAME),klaude.release=demo",
+        },
+    ]
+
+
+def test_the_temporality_is_the_charts_only_in_prometheus_mode() -> None:
+    extra = {"server": {"extraEnv": [{"name": "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "value": "delta"}]}}
+    error = render_error({**extra, **_prometheus()})
+    assert "server.extraEnv must not set OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE" in error
+    render({**extra, **_telemetry()})
+
+
+def test_the_scrape_port_is_admitted_from_the_metrics_peers_alone() -> None:
+    proxy = {"podSelector": {"matchLabels": {"app": "proxy"}}}
+    values = {**_prometheus(), "networkPolicy": {"apiFrom": [proxy], "metricsFrom": [SCRAPER]}}
+    (policy,) = by_kind(render(values), "NetworkPolicy")
+    assert policy["spec"]["ingress"] == [
+        {"from": [proxy], "ports": [{"protocol": "TCP", "port": 8080}]},
+        {"from": [SCRAPER], "ports": [{"protocol": "TCP", "port": 9090}, {"protocol": "TCP", "port": 9464}]},
+    ]
+    (policy,) = by_kind(render({**_prometheus(), "networkPolicy": {"apiFrom": [proxy]}}), "NetworkPolicy")
+    assert policy["spec"]["ingress"] == [{"from": [proxy], "ports": [{"protocol": "TCP", "port": 8080}]}]
+
+
+def test_the_pod_monitor_scrapes_the_collector_too() -> None:
+    values = {**_prometheus(), "metrics": {"podMonitor": {"enabled": True, "interval": "30s"}}}
+    (monitor,) = by_kind(render(values), "PodMonitor")
+    assert monitor["spec"]["podMetricsEndpoints"] == [
+        {"port": "metrics", "path": "/metrics", "interval": "30s"},
+        {"port": "telemetry", "path": "/metrics", "interval": "30s"},
+    ]
+
+
+def test_the_service_carries_the_api_alone_in_prometheus_mode() -> None:
+    (service,) = by_kind(render(_prometheus()), "Service")
+    assert [p["name"] for p in service["spec"]["ports"]] == ["http"]
+
+
+@pytest.mark.parametrize("key", ["api", "metrics"])
+def test_refuses_a_scrape_port_another_listener_has(key: str) -> None:
+    port = 8080 if key == "api" else 9090
+    error = render_error(_prometheus(prometheus={"port": port}))
+    assert f"telemetry.prometheus.port ({port}) must differ from api.port and metrics.port" in error
+
+
+def test_a_scrape_port_of_another_listener_is_no_matter_in_otlp_mode() -> None:
+    render(_telemetry(prometheus={"port": 9090}))
 
 
 # -- NOTES.txt -----------------------------------------------------------------------------------

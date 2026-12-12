@@ -4,7 +4,12 @@
 {{- $rules = append $rules (dict "from" . "ports" (list (dict "protocol" "TCP" "port" $.Values.api.port))) }}
 {{- end }}
 {{- with .Values.networkPolicy.metricsFrom }}
-{{- $rules = append $rules (dict "from" . "ports" (list (dict "protocol" "TCP" "port" $.Values.metrics.port))) }}
+{{- $ports := list (dict "protocol" "TCP" "port" $.Values.metrics.port) }}
+{{- if include "klaude.telemetryCollector" $ }}
+{{- /* The collector sidecar's scrape port (telemetry.export: prometheus): the same peers as the API's metrics. */}}
+{{- $ports = append $ports (dict "protocol" "TCP" "port" $.Values.telemetry.prometheus.port) }}
+{{- end }}
+{{- $rules = append $rules (dict "from" . "ports" $ports) }}
 {{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -21,7 +26,8 @@ spec:
     {{- if .Values.networkPolicy.egress }}
     - Egress
     {{- end }}
-  # Only the peers in networkPolicy.apiFrom and metricsFrom reach the pod; with both empty, nothing does.
+  # Only the peers in networkPolicy.apiFrom and metricsFrom reach the pod; with both empty, nothing does. metricsFrom reaches
+  # the API's metrics and, in telemetry's prometheus mode, the collector's.
   {{- if $rules }}
   ingress:
     {{- toYaml $rules | nindent 4 }}

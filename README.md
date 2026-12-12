@@ -28,7 +28,9 @@ Everything runs in one pod:
 - the **server** container runs one `claude remote-control` for each repository, and all their sessions. At a fresh install it
   waits until you have signed in;
 - the **api** container reports the status and the metrics, and serves the optional sign-in page;
-- the **docker** container, only with `docker.enabled`, runs [Docker](#docker) for the sessions.
+- the **docker** container, only with `docker.enabled`, runs [Docker](#docker) for the sessions;
+- the **telemetry** container, only with `telemetry.export: prometheus`, serves Claude Code's usage to Prometheus
+  ([Usage telemetry](#usage-telemetry)).
 
 Before they start, the pod downloads the pinned Claude Code and checks it. The connection to the Claude apps goes out from
 the pod: nothing needs to reach it.
@@ -473,6 +475,47 @@ plus Claude Code's `session.id`, and your `telemetry.resourceAttributes`.
 - **Claude Code attaches the account's `user.email`** (and `organization.id`), and klaude cannot turn that off. Drop it in
   your collector if you do not want it stored. klaude does turn off `user.account_uuid`.
 - **With `networkPolicy.egress` set, admit the collector**, or nothing arrives.
+
+#### For Prometheus to scrape, without egress
+
+A pod whose egress you fence (`networkPolicy.egress`) need not reach a collector: let Prometheus pull instead.
+
+```yaml
+telemetry:
+  enabled: true
+  export: prometheus
+  logs: false
+metrics:
+  podMonitor:
+    enabled: true
+networkPolicy:
+  metricsFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+```
+
+Claude Code cannot serve Prometheus itself here: each repository's server and each session is a `claude` process of its
+own, and each would take the same port. So the chart adds a sidecar, the upstream
+[OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) (contrib distribution, pinned in
+`telemetry.collector.image`). Every server and session sends it its metrics over OTLP on the pod's loopback, as running
+totals; the collector takes OTLP on `127.0.0.1` only and serves one Prometheus endpoint on `telemetry.prometheus.port`
+(9464), which `networkPolicy.metricsFrom` admits (never `apiFrom`) and the PodMonitor scrapes beside klaude's own metrics.
+It is not on the Service.
+
+- **Metrics only.** The collector takes no events or spans, so the schema refuses `telemetry.logs` and
+  `telemetry.traces` here; set `logs: false`. It keeps only Claude Code's own `claude_code.*` metrics.
+- **The account's identity is deleted** before Prometheus sees anything: `user.*` (the account's email among them),
+  `enduser.*` and `organization.id`, from the resource, the scope and every data point. `session.id` stays: one series
+  per session.
+- **The names Prometheus sees** follow the collector's Prometheus naming, with the unit and `_total`:
+  `claude_code_token_usage_tokens_total`, `claude_code_cost_usage_USD_total`, `claude_code_session_count_total`,
+  `claude_code_active_time_seconds_total`, `claude_code_lines_of_code_count_total`, and so on. Every resource attribute is a
+  label too, dots as underscores: `klaude_repository`, `klaude_release`, `k8s_pod_name`, your `telemetry.resourceAttributes`.
+  A series disappears five minutes after its process last reported it, the exporter's default.
+- **The sidecar adds its memory to the pod**, 256Mi by default (`telemetry.collector.resources`). Under a VM-isolated
+  runtime such as Kata Containers that is 256Mi more for the pod's VM.
+- **The numbers stay advisory**, as above: the sessions can send the collector what they like.
 
 The chart's [values table](charts/klaude/README.md#values) lists every `telemetry` value.
 

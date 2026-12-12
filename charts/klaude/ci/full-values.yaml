@@ -102,6 +102,7 @@ metrics:
 
 telemetry:
   enabled: true
+  export: otlp
   otlp:
     endpoint: http://otel-collector.monitoring.svc:4317
     protocol: grpc
@@ -119,6 +120,21 @@ telemetry:
   resourceAttributes:
     deployment.environment: example
     team: alice
+  # Unused in otlp mode; ci/telemetry-prometheus-values.yaml renders them.
+  prometheus:
+    port: 9464
+  collector:
+    image:
+      repository: registry.example.com/otel/opentelemetry-collector-contrib
+      tag: "0.167.0"
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000003
+      pullPolicy: Always
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        memory: 128Mi
 
 service:
   type: ClusterIP
