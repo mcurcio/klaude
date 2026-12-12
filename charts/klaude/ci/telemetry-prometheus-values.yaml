@@ -1,0 +1,33 @@
+# Usage telemetry in prometheus mode: the collector sidecar, its ConfigMap, its port in the NetworkPolicy and the PodMonitor.
+# Placeholder values only.
+telemetry:
+  enabled: true
+  export: prometheus
+  logs: false
+  prometheus:
+    port: 9465
+  collector:
+    image:
+      repository: registry.example.com/otel/opentelemetry-collector-contrib
+      tag: "0.167.0"
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000003
+      pullPolicy: Always
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 256Mi
+  resourceAttributes:
+    team: alice
+
+metrics:
+  podMonitor:
+    enabled: true
+    interval: 30s
+
+networkPolicy:
+  metricsFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring

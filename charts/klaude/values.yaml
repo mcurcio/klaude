@@ -92,7 +92,8 @@ server:
 # the image's root.) Where the kernel has no user namespaces, such files belong to root; the sidecar's log says so.
 #
 # Images, containers and Docker's volumes are lost when the pod restarts. A port a container publishes opens in the pod's
-# network: sessions reach it on localhost; api.port and metrics.port are taken. When Docker is down, or its image cannot be
+# network: sessions reach it on localhost; api.port and metrics.port are taken (and, in telemetry's prometheus mode, 4318
+# and telemetry.prometheus.port). When Docker is down, or its image cannot be
 # pulled, sessions go on without it, but the pod is not Ready: `helm --wait` and alerts on availability see that.
 docker:
   enabled: false
@@ -216,11 +217,18 @@ metrics:
 # Claude Code's own usage telemetry over OpenTelemetry (https://code.claude.com/docs/en/monitoring-usage): token counts,
 # cost, sessions, active time and events such as each API request, sent by every server and session to your collector.
 # The numbers are advisory: the sessions run as the same user and could send false ones. Claude Code attaches user.email,
-# which klaude cannot turn off; drop it in your collector. With networkPolicy.egress set, admit the collector there.
+# which klaude cannot turn off; drop it in your collector (prometheus mode's does). With networkPolicy.egress set, admit the
+# collector there (otlp mode).
 telemetry:
   enabled: false
+  # Where it goes. otlp: out of the pod to your collector (telemetry.otlp). prometheus: metrics alone, to a collector in the
+  # pod (telemetry.collector) that serves them on telemetry.prometheus.port for your Prometheus to scrape, so the pod needs no
+  # egress for them. It keeps only Claude Code's claude_code.* metrics and deletes user.*, enduser.* and organization.id. Set
+  # logs: false with it: the collector takes metrics only, and the schema refuses logs, traces and telemetry.otlp's endpoint
+  # and headersSecret.
+  export: otlp
   otlp:
-    # The collector's OTLP endpoint, required when enabled, e.g. http://otel-collector.monitoring:4318 (http) or
+    # The collector's OTLP endpoint, required in otlp mode, e.g. http://otel-collector.monitoring:4318 (http) or
     # http://otel-collector.monitoring:4317 (grpc).
     endpoint: ""
     # grpc, http/protobuf or http/json.
@@ -245,6 +253,30 @@ telemetry:
   # . _ ~ : / @ + -. klaude always sets service.name, k8s.namespace.name, k8s.pod.name, klaude.release and, per
   # repository, klaude.repository; those keys are refused here.
   resourceAttributes: {}
+  # prometheus mode only.
+  prometheus:
+    # The collector's Prometheus endpoint (/metrics), on every interface of the pod. Admitted from networkPolicy.metricsFrom,
+    # and scraped by metrics.podMonitor. Must differ from api.port, metrics.port and 4318 (the collector's OTLP receiver,
+    # on loopback).
+    port: 9464
+  # prometheus mode only: the collector sidecar, the upstream OpenTelemetry Collector (contrib distribution).
+  collector:
+    # Pinned by tag and digest (the multi-architecture index). Bumped by hand: see CONTRIBUTING.md.
+    image:
+      repository: otel/opentelemetry-collector-contrib
+      tag: "0.167.0"
+      digest: "sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0"
+      pullPolicy: IfNotPresent
+    # Its memory is mostly its own program: about 40 MB in use and 150 MB of the binary's pages, which the kernel may drop
+    # but which count towards the limit (0.167.0, idle, with a few series). Requests equal limits, so the scheduler keeps what
+    # it may use. Under a VM-isolated runtime this adds to the pod's VM. It starts first: where the runtime resizes the VM for
+    # each container in start order, keep its memory limit at most install.resources'.
+    resources:
+      requests:
+        cpu: 50m
+        memory: 256Mi
+      limits:
+        memory: 256Mi
 
 service:
   type: ClusterIP

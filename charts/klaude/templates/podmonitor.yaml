@@ -13,9 +13,16 @@ spec:
     matchLabels:
       {{- include "klaude.selectorLabels" . | nindent 6 }}
   podMetricsEndpoints:
-    - port: metrics
+    {{- $ports := list "metrics" }}
+    {{- if include "klaude.telemetryCollector" . }}
+    {{- /* Claude Code's usage, from the collector sidecar (telemetry.export: prometheus). */}}
+    {{- $ports = append $ports "telemetry" }}
+    {{- end }}
+    {{- range $ports }}
+    - port: {{ . }}
       path: /metrics
-      {{- with .Values.metrics.podMonitor.interval }}
+      {{- with $.Values.metrics.podMonitor.interval }}
       interval: {{ . | quote }}
       {{- end }}
+    {{- end }}
 {{- end }}

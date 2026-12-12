@@ -17,21 +17,24 @@ Every value is optional: the defaults work for a plain `helm install`. You will 
 One pod (a Deployment with one replica, recreated on change, since Claude Code's state has one writer) runs, in
 order:
 
-1. **volumes** (init container, server image): makes the folders that the other containers mount from the two volumes.
-2. **install** (init container, server image): downloads the pinned Claude Code release for the node's
+1. **telemetry** (native sidecar, the upstream OpenTelemetry Collector image), only with `telemetry.export: prometheus`:
+   takes Claude Code's metrics over OTLP on the pod's loopback and serves them to Prometheus on `telemetry.prometheus.port`
+   ([Usage telemetry](../../README.md#usage-telemetry)). First, so it listens before any server starts.
+2. **volumes** (init container, server image): makes the folders that the other containers mount from the two volumes.
+3. **install** (init container, server image): downloads the pinned Claude Code release for the node's
    architecture from `claudeCode.downloadBaseUrl`, checks its SHA-256 against `claudeCode.sha256` and places it
    on a pod-local volume at `/opt/klaude/claude`. No klaude image contains Claude Code: its licence grants no
    right to redistribute it, so every pod start downloads it.
-3. **docker-disk** (init container, server image), only with `docker.storage.volumeMode: Block`: formats Docker's volume.
-4. **api** (native sidecar, API image): health, setup status and metrics. The pod is Ready when the API
+4. **docker-disk** (init container, server image), only with `docker.storage.volumeMode: Block`: formats Docker's volume.
+5. **api** (native sidecar, API image): health, setup status and metrics. The pod is Ready when the API
    serves, signed in or not: whether the server is signed in is the API's status (`/api/v1/status`) and the
    `klaude_setup_ready` metric, never readiness. The Service publishes the pod's address even while the pod is
    not Ready (`publishNotReadyAddresses`), so the API stays reachable while the server container restarts. It mounts
    `~/.claude`, read-only unless the sign-in routes are on, and never the code or the sessions' history.
-5. **docker** (beside the server, the official `docker:dind` image), only with `docker.enabled`: Docker for the sessions.
+6. **docker** (beside the server, the official `docker:dind` image), only with `docker.enabled`: Docker for the sessions.
    The server does not need it: when its image cannot be pulled or it keeps failing, the sessions go on without it. The pod
    is not Ready then, so `helm --wait` fails and an alert on availability fires, although klaude works.
-6. **server** (server image): waits until Claude Code is signed in, then runs one `claude remote-control` for each
+7. **server** (server image): waits until Claude Code is signed in, then runs one `claude remote-control` for each
    repository, or one in `~/workspace` when none is configured, with nothing more to answer. It has no probes: when one
    of them exits, on a connection it cannot restore, the container ends and the kubelet restarts it.
 
@@ -193,7 +196,8 @@ Adapt both rules to your cluster:
   listens there on port 443 is reachable otherwise.
 
 An MCP server, a git host or a proxy on a private address then needs a rule of its own; so does git over SSH (port 22),
-and the collector of `telemetry.otlp.endpoint`. Containers that Docker runs are in the pod's network, under the same rules.
+and the collector of `telemetry.otlp.endpoint` (in `telemetry.export: prometheus` the pod sends its metrics nowhere:
+Prometheus scrapes them). Containers that Docker runs are in the pod's network, under the same rules.
 Your network plugin must support egress rules: without that, they do nothing. klaude's tests check the rendered policy, not a plugin.
 
 To allow single hosts, filter by name in your network plugin or a proxy. These are the hosts, taken from each project's
@@ -272,22 +276,29 @@ The pages of the sign-in open in your browser, not in the pod. Block the telemet
 | `api.resources` | ResourceRequirements | requests 50m CPU, 128Mi memory; limit 1Gi memory | The API container's resources (a sign-in runs Claude Code inside it). |
 | `install.resources` | ResourceRequirements | requests 50m CPU, 64Mi memory; limit 256Mi memory | The resources of the init containers: the install step, and those that prepare the volumes. |
 | `metrics.port` | integer | `9090` | The API's Prometheus metrics, on their own port ([docs/api.md](../../docs/api.md#metrics-get-metrics-on-the-metrics-port) lists them). |
-| `metrics.podMonitor.enabled` | boolean | `false` | Renders a Prometheus Operator PodMonitor (needs its CRD). With `networkPolicy.enabled`, also admit your Prometheus in `networkPolicy.metricsFrom`, or the scrape is dropped. |
+| `metrics.podMonitor.enabled` | boolean | `false` | Renders a Prometheus Operator PodMonitor (needs its CRD); with `telemetry.export: prometheus` it scrapes the collector's port too. With `networkPolicy.enabled`, also admit your Prometheus in `networkPolicy.metricsFrom`, or the scrape is dropped. |
 | `metrics.podMonitor.interval` | string | `""` | The scrape interval; empty uses Prometheus' own. |
 | `metrics.podMonitor.labels` | map | `{}` | Extra labels on the PodMonitor, e.g. for your Prometheus' selector. |
-| `telemetry.enabled` | boolean | `false` | Claude Code's own usage telemetry over OpenTelemetry (`CLAUDE_CODE_ENABLE_TELEMETRY=1`), from every server and session. See [Usage telemetry](../../README.md#usage-telemetry). With `networkPolicy.egress` set, admit the collector there. |
-| `telemetry.otlp.endpoint` | string | `""` | The collector's OTLP endpoint, `http://` or `https://` (`OTEL_EXPORTER_OTLP_ENDPOINT`). Required with `telemetry.enabled`. |
-| `telemetry.otlp.protocol` | string | `http/protobuf` | `grpc`, `http/protobuf` or `http/json` (`OTEL_EXPORTER_OTLP_PROTOCOL`). |
-| `telemetry.otlp.headersSecret.name` | string | `""` | A Secret holding the exporter's headers, e.g. `Authorization=Bearer <token>` (`OTEL_EXPORTER_OTLP_HEADERS`). Unset when empty. |
+| `telemetry.enabled` | boolean | `false` | Claude Code's own usage telemetry over OpenTelemetry (`CLAUDE_CODE_ENABLE_TELEMETRY=1`), from every server and session. See [Usage telemetry](../../README.md#usage-telemetry). In `otlp` mode with `networkPolicy.egress` set, admit the collector there. |
+| `telemetry.export` | string | `otlp` | Where it goes. `otlp`: out of the pod to `telemetry.otlp.endpoint`. `prometheus`: metrics alone, to the collector sidecar in the pod, which keeps only `claude_code.*` metrics, deletes `user.*`, `enduser.*` and `organization.id`, and serves them on `telemetry.prometheus.port` for Prometheus to scrape; no egress needed. With `prometheus`, set `telemetry.logs: false`: `logs`, `traces`, `metrics: false`, `telemetry.otlp.endpoint` and `telemetry.otlp.headersSecret.name` are refused. |
+| `telemetry.otlp.endpoint` | string | `""` | The collector's OTLP endpoint, `http://` or `https://` (`OTEL_EXPORTER_OTLP_ENDPOINT`). Required in `otlp` mode, refused in `prometheus` mode. |
+| `telemetry.otlp.protocol` | string | `http/protobuf` | `grpc`, `http/protobuf` or `http/json` (`OTEL_EXPORTER_OTLP_PROTOCOL`). Not used in `prometheus` mode. |
+| `telemetry.otlp.headersSecret.name` | string | `""` | A Secret holding the exporter's headers, e.g. `Authorization=Bearer <token>` (`OTEL_EXPORTER_OTLP_HEADERS`). Unset when empty; refused in `prometheus` mode. |
 | `telemetry.otlp.headersSecret.key` | string | `headers` | The key in that Secret. |
-| `telemetry.metrics` | boolean | `true` | Metrics such as `claude_code.token.usage` and `claude_code.cost.usage` (`OTEL_METRICS_EXPORTER`: `otlp`, else `none`). |
-| `telemetry.logs` | boolean | `true` | Events such as `claude_code.api_request` (`OTEL_LOGS_EXPORTER`: `otlp`, else `none`). |
-| `telemetry.traces` | boolean | `false` | Spans, through Claude Code's beta enhanced telemetry (`CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1`, `OTEL_TRACES_EXPORTER=otlp`). |
+| `telemetry.metrics` | boolean | `true` | Metrics such as `claude_code.token.usage` and `claude_code.cost.usage` (`OTEL_METRICS_EXPORTER`: `otlp`, else `none`). Must stay `true` in `prometheus` mode. |
+| `telemetry.logs` | boolean | `true` | Events such as `claude_code.api_request` (`OTEL_LOGS_EXPORTER`: `otlp`, else `none`). Must be `false` in `prometheus` mode. |
+| `telemetry.traces` | boolean | `false` | Spans, through Claude Code's beta enhanced telemetry (`CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1`, `OTEL_TRACES_EXPORTER=otlp`). Refused in `prometheus` mode. |
 | `telemetry.acceptContent` | boolean | `false` | Must be `true` for any of `telemetry.content`: you accept that whoever reads the collector reads that content. |
 | `telemetry.content.prompts` | boolean | `false` | The prompts' text in the events (`OTEL_LOG_USER_PROMPTS`; `0` when off). |
 | `telemetry.content.responses` | boolean | `false` | Claude's answers in the events (`OTEL_LOG_ASSISTANT_RESPONSES`; `0` when off). |
 | `telemetry.content.toolDetails` | boolean | `false` | Tool arguments in the events, Bash commands included (`OTEL_LOG_TOOL_DETAILS`; `0` when off). |
-| `telemetry.resourceAttributes` | map | `{}` | Extra resource attributes on everything exported, after klaude's own: `service.name=klaude`, `k8s.namespace.name`, `k8s.pod.name`, `klaude.release` and, per repository, `klaude.repository` (those keys are refused). Keys and values use letters, digits and `. _ ~ : / @ + -`. |
+| `telemetry.resourceAttributes` | map | `{}` | Extra resource attributes on everything exported, after klaude's own: `service.name=klaude`, `k8s.namespace.name`, `k8s.pod.name`, `klaude.release` and, per repository, `klaude.repository` (those keys are refused). Keys and values use letters, digits and `. _ ~ : / @ + -`. In `prometheus` mode each is a label of every series (dots as underscores). |
+| `telemetry.prometheus.port` | integer | `9464` | `prometheus` mode: the collector's Prometheus endpoint (`/metrics`), on every interface of the pod, admitted from `networkPolicy.metricsFrom`. 1024 or above; not `api.port`, `metrics.port` or 4318 (the collector's OTLP receiver, on loopback). Not on the Service. |
+| `telemetry.collector.image.repository` | string | `otel/opentelemetry-collector-contrib` | `prometheus` mode: the upstream OpenTelemetry Collector, contrib distribution. |
+| `telemetry.collector.image.tag` | string | `"0.167.0"` | The collector's release. |
+| `telemetry.collector.image.digest` | string | that tag's | As `server.image.digest`; the multi-architecture index. |
+| `telemetry.collector.image.pullPolicy` | string | `IfNotPresent` | `Always`, `IfNotPresent` or `Never`. |
+| `telemetry.collector.resources` | ResourceRequirements | requests 50m CPU, 256Mi memory; limit 256Mi memory | The collector's resources. Its memory is mostly its own program's pages. Under a VM-isolated runtime it adds to the pod's VM; it starts first, so where the runtime resizes the VM in start order keep its limit at most `install.resources`'. |
 | `service.type` | string | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`. |
 | `service.port` | integer | `80` | The Service port (to the API). |
 | `persistence.config.enabled` | boolean | `true` | Claude Code's state, with the sign-in, on a PVC; `false`: an `emptyDir`, signed out on every new pod. See [The volumes](#the-volumes). |
@@ -302,7 +313,7 @@ The pages of the sign-in open in your browser, not in the pod. Block the telemet
 | `persistence.workspace.accessModes` | list | `[ReadWriteOnce]` | As `persistence.config.accessModes`. |
 | `networkPolicy.enabled` | boolean | `true` | A NetworkPolicy for the pod. |
 | `networkPolicy.apiFrom` | list of NetworkPolicyPeer | `[]` | Peers admitted to the API port, e.g. your authenticating proxy. |
-| `networkPolicy.metricsFrom` | list of NetworkPolicyPeer | `[]` | Peers admitted to the metrics port, e.g. your Prometheus. With both lists empty, nothing reaches the pod. |
+| `networkPolicy.metricsFrom` | list of NetworkPolicyPeer | `[]` | Peers admitted to the metrics port, and in `telemetry.export: prometheus` to `telemetry.prometheus.port`, e.g. your Prometheus. With both lists empty, nothing reaches the pod. |
 | `networkPolicy.egress` | list of NetworkPolicyEgressRule | `[]` | What the pod may reach: only what these rules name, or everything when empty. Refused while `networkPolicy.enabled` is `false`. See [Outbound traffic](#outbound-traffic). |
 | `deploymentAnnotations` | map | `{}` | Annotations on the Deployment, e.g. a reloader's, so a rotated Secret rolls the pod. |
 | `podAnnotations` | map | `{}` | Annotations on the pod. |

@@ -556,13 +556,21 @@
         "enabled": {
           "type": "boolean"
         },
+        "export": {
+          "type": "string",
+          "enum": [
+            "otlp",
+            "prometheus"
+          ],
+          "description": "otlp: out of the pod to telemetry.otlp.endpoint; prometheus: metrics alone, to the collector sidecar that Prometheus scrapes"
+        },
         "otlp": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "endpoint": {
               "type": "string",
-              "description": "the collector's OTLP endpoint, http:// or https://; required with telemetry.enabled",
+              "description": "the collector's OTLP endpoint, http:// or https://; required in otlp mode, refused in prometheus mode",
               "pattern": "^(https?://[^\\s,$]+)?$"
             },
             "protocol": {
@@ -636,6 +644,89 @@
             "type": "string",
             "pattern": "^[A-Za-z0-9._~:/@+-]+$"
           }
+        },
+        "prometheus": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "prometheus mode only",
+          "properties": {
+            "port": {
+              "type": "integer",
+              "description": "the collector's Prometheus endpoint; a container port it binds as a non-root user without capabilities: 1024 or above, not 4318 (its OTLP receiver)",
+              "minimum": 1024,
+              "maximum": 65535,
+              "not": {
+                "const": 4318
+              }
+            }
+          }
+        },
+        "collector": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "prometheus mode only: the OpenTelemetry Collector sidecar",
+          "properties": {
+            "image": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "repository": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "tag": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "digest": {
+                  "type": "string",
+                  "description": "sha256:<64 hex>; when set the image is pulled by digest",
+                  "pattern": "^(sha256:[0-9a-f]{64})?$"
+                },
+                "pullPolicy": {
+                  "type": "string",
+                  "enum": [
+                    "Always",
+                    "IfNotPresent",
+                    "Never"
+                  ]
+                }
+              }
+            },
+            "resources": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "requests": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ]
+                  }
+                },
+                "limits": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ]
+                  }
+                }
+              },
+              "description": "Kubernetes ResourceRequirements (requests and limits)"
+            }
+          }
         }
       },
       "allOf": [
@@ -644,6 +735,9 @@
             "properties": {
               "enabled": {
                 "const": true
+              },
+              "export": {
+                "const": "otlp"
               }
             },
             "required": [
@@ -662,6 +756,52 @@
                 "properties": {
                   "endpoint": {
                     "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              },
+              "export": {
+                "const": "prometheus"
+              }
+            },
+            "required": [
+              "enabled",
+              "export"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metrics": {
+                "const": true,
+                "description": "prometheus mode exports metrics alone"
+              },
+              "logs": {
+                "const": false,
+                "description": "prometheus mode exports metrics alone: set logs: false"
+              },
+              "traces": {
+                "const": false,
+                "description": "prometheus mode exports metrics alone"
+              },
+              "otlp": {
+                "properties": {
+                  "endpoint": {
+                    "maxLength": 0
+                  },
+                  "headersSecret": {
+                    "properties": {
+                      "name": {
+                        "maxLength": 0
+                      }
+                    }
                   }
                 }
               }

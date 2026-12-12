@@ -217,7 +217,8 @@ The server's environment for Claude Code's own OpenTelemetry export (telemetry.*
 while telemetry.enabled is false. The deployment takes the names the chart sets from this one list. KLAUDE_POD_NAME comes
 first: Kubernetes expands $(VAR) only from variables defined before it. The entrypoint appends klaude.repository to
 OTEL_RESOURCE_ATTRIBUTES for each repository's server. The content switches are always written, as "0" when off: Claude
-Code takes OTEL_LOG_ASSISTANT_RESPONSES from OTEL_LOG_USER_PROMPTS when it is unset.
+Code takes OTEL_LOG_ASSISTANT_RESPONSES from OTEL_LOG_USER_PROMPTS when it is unset. In prometheus mode the server sends
+metrics alone to the collector sidecar on loopback, cumulative: the Prometheus exporter serves running totals.
 */}}
 {{- define "klaude.telemetryEnv" -}}
 {{- $telemetry := .Values.telemetry -}}
@@ -229,6 +230,14 @@ Code takes OTEL_LOG_ASSISTANT_RESPONSES from OTEL_LOG_USER_PROMPTS when it is un
 {{- end -}}
 {{- $env = append $env (dict "name" "KLAUDE_POD_NAME" "valueFrom" (dict "fieldRef" (dict "fieldPath" "metadata.name"))) -}}
 {{- $env = append $env (dict "name" "CLAUDE_CODE_ENABLE_TELEMETRY" "value" "1") -}}
+{{- if include "klaude.telemetryCollector" . -}}
+{{- $env = append $env (dict "name" "OTEL_EXPORTER_OTLP_ENDPOINT" "value" (printf "http://127.0.0.1:%s" (include "klaude.collectorOtlpPort" .))) -}}
+{{- $env = append $env (dict "name" "OTEL_EXPORTER_OTLP_PROTOCOL" "value" "http/protobuf") -}}
+{{- $env = append $env (dict "name" "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE" "value" "cumulative") -}}
+{{- $env = append $env (dict "name" "OTEL_METRICS_EXPORTER" "value" "otlp") -}}
+{{- $env = append $env (dict "name" "OTEL_LOGS_EXPORTER" "value" "none") -}}
+{{- $env = append $env (dict "name" "OTEL_TRACES_EXPORTER" "value" "none") -}}
+{{- else -}}
 {{- $env = append $env (dict "name" "OTEL_EXPORTER_OTLP_ENDPOINT" "value" $telemetry.otlp.endpoint) -}}
 {{- $env = append $env (dict "name" "OTEL_EXPORTER_OTLP_PROTOCOL" "value" $telemetry.otlp.protocol) -}}
 {{- with $telemetry.otlp.headersSecret -}}
@@ -242,6 +251,7 @@ Code takes OTEL_LOG_ASSISTANT_RESPONSES from OTEL_LOG_USER_PROMPTS when it is un
 {{- $env = append $env (dict "name" "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA" "value" "1") -}}
 {{- $env = append $env (dict "name" "OTEL_TRACES_EXPORTER" "value" "otlp") -}}
 {{- end -}}
+{{- end -}}
 {{- $env = append $env (dict "name" "OTEL_LOG_USER_PROMPTS" "value" (ternary "1" "0" $telemetry.content.prompts)) -}}
 {{- $env = append $env (dict "name" "OTEL_LOG_ASSISTANT_RESPONSES" "value" (ternary "1" "0" $telemetry.content.responses)) -}}
 {{- $env = append $env (dict "name" "OTEL_LOG_TOOL_DETAILS" "value" (ternary "1" "0" $telemetry.content.toolDetails)) -}}
@@ -250,4 +260,66 @@ Code takes OTEL_LOG_ASSISTANT_RESPONSES from OTEL_LOG_USER_PROMPTS when it is un
 {{- $env = append $env (dict "name" "OTEL_RESOURCE_ATTRIBUTES" "value" (join "," $attributes)) -}}
 {{- end -}}
 {{- toYaml $env -}}
+{{- end -}}
+
+{{/*
+Whether Claude Code's metrics go to the collector sidecar in the pod, which Prometheus scrapes (telemetry.export:
+prometheus), rather than out to an OTLP endpoint. "true" or "".
+*/}}
+{{- define "klaude.telemetryCollector" -}}
+{{- if and .Values.telemetry.enabled (eq .Values.telemetry.export "prometheus") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Where the server sends its metrics in prometheus mode: the collector sidecar's OTLP receiver, on the pod's loopback only.
+*/}}
+{{- define "klaude.collectorOtlpPort" -}}4318{{- end -}}
+
+{{/*
+The collector sidecar's configuration (telemetry.export: prometheus). OTLP over HTTP on loopback only, from the servers and
+sessions in the pod; Claude Code's own claude_code.* metrics and nothing else; the account's identity (user.*, enduser.*,
+organization.id) deleted wherever Claude Code puts it; out as one Prometheus endpoint on telemetry.prometheus.port, on every
+interface for the scrape. Every resource attribute is also a label of each series, so klaude.repository is on every
+series and the processes' series stay apart. The collector's own metrics are off: nothing else of it listens.
+*/}}
+{{- define "klaude.collectorConfig" -}}
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: {{ printf "127.0.0.1:%s" (include "klaude.collectorOtlpPort" .) | quote }}
+processors:
+  filter/claude-code:
+    error_mode: propagate
+    metrics:
+      metric:
+        - {{ `not IsMatch(metric.name, "^claude_code\\.")` | quote }}
+  transform/identity:
+    error_mode: propagate
+    metric_statements:
+      {{- range $context := list "resource" "scope" "datapoint" }}
+      - context: {{ $context }}
+        statements:
+          - {{ printf `delete_matching_keys(%s.attributes, "^(user|enduser)\\.")` $context | quote }}
+          - {{ printf `delete_key(%s.attributes, "organization.id")` $context | quote }}
+      {{- end }}
+exporters:
+  prometheus:
+    endpoint: {{ printf ":%d" (int .Values.telemetry.prometheus.port) | quote }}
+    resource_constant_labels:
+      included:
+        - "*"
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    metrics:
+      receivers:
+        - otlp
+      processors:
+        - filter/claude-code
+        - transform/identity
+      exporters:
+        - prometheus
 {{- end -}}
