@@ -27,7 +27,7 @@ ARG VERSION=0.0.0-dev
 # The tools of the sessions that Debian does not package, or not in a current version. Each is MIT or Apache-2.0.
 FROM ghcr.io/astral-sh/uv:0.13.14@sha256:c27ad011934a5ce853963fef628d402706dac38f6621bf9ccdae416e8fb225e8 AS uv
 # The Node that is ready to use: an LTS release (.github/dependabot.yml ignores other major versions).
-FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS node
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS node
 # The Docker client. The same version as the chart's docker.image, the daemon: bump both together.
 FROM docker:29.10.2-cli@sha256:04cbc2724f4e80bad1647a05ba727c85e1dc6f48a75022438d5865a593109798 AS docker
 
