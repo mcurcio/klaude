@@ -55,7 +55,7 @@ ADD --checksum=sha256:b7dca0a6b01fa7365e4892877a6321179ee343d72ee87a96cfc222141b
     https://raw.githubusercontent.com/docker/compose/v5.8.1/NOTICE /docker-compose.NOTICE
 
 # ---------------------------------------------------------------------------------------------------------------
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS server
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS server
 
 ARG UID
 ARG GID
