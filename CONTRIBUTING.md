@@ -134,10 +134,12 @@ docker run --rm -v /tmp/collector.yaml:/c.yaml "otel/opentelemetry-collector-con
 
 ## Commits and pull requests
 
-Commits and pull request titles follow [Conventional Commits](https://www.conventionalcommits.org). Pull requests
-are **squash-merged with the pull request's title as the commit message**, so the title decides the release:
+Commits follow [Conventional Commits](https://www.conventionalcommits.org). Pull requests are merged with a
+**merge commit, which keeps every commit of the branch**, so the commits decide the release: the highest one below
+wins, and the release notes list each. The pull request's title decides nothing. Tidy the branch's commits before the
+merge, with one message per change worth a line in the notes.
 
-| Title type | Release |
+| Commit type | Release |
 |---|---|
 | `feat:` | Minor |
 | `fix:`, `perf:`, `build(deps):` | Patch |

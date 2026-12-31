@@ -1,4 +1,4 @@
-// What each pull request title releases, and the release notes it gets: .releaserc.json's rules run through the
+// What each commit message releases, and the release notes it gets: .releaserc.json's rules run through the
 // commit-analyzer and release-notes-generator that the release job loads.
 // CI's check job runs this with `node --test 'tests/release/*.test.mjs'`; pytest does not collect it.
 import assert from "node:assert/strict";
@@ -31,6 +31,8 @@ const cases = [
   ["ci(deps): bump an action", null],
   ["chore: tidy", null],
   ["docs: explain the install", null],
+  // A merge commit, with the pull request's title in its body: only the branch's own commits count.
+  ["Merge pull request #1 from mcurcio/branch\n\nfeat: add a flag", null],
 ];
 
 // Nothing is committed back to the branch: the tag holds the version (no manifest carries one) and the release notes
